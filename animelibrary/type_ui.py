@@ -14,7 +14,7 @@ from .database import connect
 from .indexer import ScanControl
 from .model_registry import exclusive_inference
 from .siglip import SiglipModel
-from .siglip_assets import MODEL_ID, TOTAL_BYTES, install_siglip, installed_siglip
+from .siglip_assets import REAL_MODEL_NAMES, TOTAL_BYTES, install_siglip, installed_siglip
 from .type_jobs import TypeJob, count_candidates
 
 
@@ -56,6 +56,7 @@ class TypePane(QWidget):
     changed = Signal()
     idle = Signal()
     download_percent = Signal(int)
+    model_changed = Signal()
 
     def __init__(self, paths, can_start, selected_ids, notify):
         super().__init__()
@@ -63,6 +64,8 @@ class TypePane(QWidget):
         self.worker = None
         self.installing = self.closing = self.paused = self.cancelling = False
         self.folder = None
+        self.active_source = paths.load_real_model()
+        self.installation_error = ""
         self.job_progress = None
         self.seconds, self.started = 0.0, None
         self.pool = TaskPool(self)
@@ -70,9 +73,8 @@ class TypePane(QWidget):
         self.timer.timeout.connect(self._show_bar)
         layout = QVBoxLayout(self)
         form = QFormLayout()
-        self.model = QComboBox()
-        self.model.addItem("Google SigLIP 2 Base · 224 px", MODEL_ID)
-        self.model.setToolTip("Clasificador general de tipos de imagen.")
+        self.model = QLabel()
+        self.model.setToolTip("Clasificador general seleccionado en Configuración → Perfil.")
         form.addRow("Clasificador general", self.model)
         self.device = QComboBox()
         self.device.addItem("Automático (CUDA si está disponible)", "auto")
@@ -131,22 +133,30 @@ class TypePane(QWidget):
         self.log.setMaximumBlockCount(300)
         layout.addWidget(self.log, 1)
         self.download_percent.connect(self.bar.setValue)
-        self._refresh_installation()
+        self.refresh_model_status()
 
     def busy(self):
         return self.installing or self.worker is not None
 
-    def _refresh_installation(self):
+    def select_model(self, source):
+        self.paths.save_real_model(source)
+        self.active_source = source
+        self.refresh_model_status()
+
+    def refresh_model_status(self):
+        self.model.setText(REAL_MODEL_NAMES[self.active_source])
         self.installable = False
+        self.installation_error = ""
         try:
             self.folder = installed_siglip(self.paths)
             self.installable = self.folder is None
             message = "Modelo pendiente de instalar" if self.folder is None else "Modelo instalado y verificado"
         except (OSError, ValueError) as error:
             self.folder = None
-            message = str(error)
+            self.installation_error = message = str(error)
         self.installed_status.setText(message)
         self._buttons()
+        self.model_changed.emit()
 
     def _buttons(self):
         active = self.worker is not None
@@ -198,7 +208,7 @@ class TypePane(QWidget):
             self.bar.setRange(0, 1)
             self.bar.setValue(0)
             self.bar.setFormat("Sin clasificación")
-            self._refresh_installation()
+            self.refresh_model_status()
             self.idle.emit()
 
         submit(self.pool, work, lambda _: finish("SigLIP 2 está instalado y verificado."),

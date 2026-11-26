@@ -6,7 +6,7 @@ from time import monotonic
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
     QPlainTextEdit, QProgressBar, QPushButton, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QAbstractItemView, QHeaderView,
 )
@@ -82,6 +82,7 @@ class AiWorker(QThread):
 class AiSettingsPane(QWidget):
     changed = Signal()
     idle = Signal()
+    model_status_changed = Signal()
 
     def __init__(self, paths, *, art_enabled=True):
         super().__init__()
@@ -93,7 +94,8 @@ class AiSettingsPane(QWidget):
         self.pool = TaskPool(self)
         self.pool.setMaxThreadCount(1)
         self.bundle = None
-        self.active_source = AI_SOURCE
+        self.bundles = {}
+        self.bundle_errors = {}
         self.observations = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 15, 18, 15)
@@ -101,28 +103,28 @@ class AiSettingsPane(QWidget):
         layout = QVBoxLayout(self.art_model_panel)
         layout.setContentsMargins(0, 0, 0, 0)
         root.addWidget(self.art_model_panel)
-        self.real_model_note = QLabel(REAL_UNAVAILABLE)
+        self.real_model_note = QLabel("La instalación y comprobación de SigLIP 2 están en "
+                                     "Etiquetas → Clasificar tipo de imagen.")
         self.real_model_note.setWordWrap(True)
         self.real_model_note.hide()
         root.addWidget(self.real_model_note)
         heading = QLabel("Modelos de IA local")
         heading.setObjectName("sectionTitle")
         layout.addWidget(heading)
-        model_row = QFormLayout()
-        self.source = QComboBox()
-        self.source.setToolTip("Elige el modelo local que usará el etiquetado general.")
-        for key, title in MODEL_NAMES.items():
-            self.source.addItem(title, key)
-        model_row.addRow("Modelo para etiquetado", self.source)
-        layout.addLayout(model_row)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
         self.model_status.setWordWrap(True)
         layout.addWidget(self.model_status)
         import_row = QHBoxLayout()
         self.import_button = QPushButton("Importar modelo local…")
-        self.import_button.setToolTip("Selecciona los archivos del modelo instalado en tu equipo.")
-        self.import_button.clicked.connect(self._pick_model)
+        self.import_button.setToolTip("Selecciona el modelo cuyos archivos locales quieres importar o verificar.")
+        import_menu = QMenu(self.import_button)
+        self.import_actions = {}
+        for source, title in MODEL_NAMES.items():
+            action = import_menu.addAction(title)
+            action.triggered.connect(lambda _, source=source: self._pick_model(source))
+            self.import_actions[source] = action
+        self.import_button.setMenu(import_menu)
         import_row.addWidget(self.import_button)
         self.test_button = QPushButton("Probar una imagen…")
         self.test_button.setToolTip("Ejecuta una inferencia local de prueba sobre una imagen elegida.")
@@ -173,41 +175,42 @@ class AiSettingsPane(QWidget):
 
         save_row = QHBoxLayout()
         save = QPushButton("Guardar ajustes")
-        save.setToolTip("Conserva el modelo, dispositivo y umbrales elegidos.")
+        save.setToolTip("Conserva el dispositivo y los umbrales elegidos.")
         save.clicked.connect(self._save)
         save_row.addWidget(save)
         save_row.addStretch()
         layout.addLayout(save_row)
-        layout = root
-        self.completion_sound = QCheckBox("Reproducir sonido al finalizar procesos")
-        self.completion_sound.setToolTip("Reproduce una notificación breve al finalizar el etiquetado o el escaneo de Ubicaciones.")
-        self.completion_sound.setChecked(paths.load_completion_sound())
-        self.completion_sound.toggled.connect(self._save_completion_sound)
-        layout.addWidget(self.completion_sound)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
-        layout.addWidget(self.notice)
-        layout.addStretch(1)
+        root.addWidget(self.notice)
+        root.addStretch(1)
         try:
             options = load_options(paths)
         except Exception as error:
             options = AiOptions(model=PIXAI_SOURCE)
             self.notice.setText(f"No se pudo leer la configuración. {error}")
+        self.saved_options = options
         self.active_source = options.model
-        self.source.setCurrentIndex(self.source.findData(options.model))
         self.device.setCurrentIndex(self.device.findData(options.device))
         for category, value in options.pixai_thresholds.items():
             self.thresholds[category].setValue(value)
         self.general.setValue(options.general)
         self.character.setValue(options.character)
         self.batch.setCurrentIndex(self.batch.findData(options.batch))
-        self.source.currentIndexChanged.connect(self._show_bundle)
-        self._show_bundle()
+        self.refresh_model_status()
+
+    def select_model(self, source):
+        options = replace(self.saved_options, model=source)
+        save_options(self.paths, options)
+        self.saved_options = options
+        self.active_source = source
+        self.refresh_model_status()
+        self.changed.emit()
 
     def set_profile(self, profile):
         self.art_model_panel.setVisible(profile != "real")
         self.real_model_note.setVisible(profile == "real")
-        self._show_bundle()
+        self.refresh_model_status()
 
     @staticmethod
     def _threshold():
@@ -217,24 +220,26 @@ class AiSettingsPane(QWidget):
         widget.setSingleStep(0.05)
         return widget
 
-    def _show_bundle(self):
-        source = self.source.currentData()
+    def refresh_model_status(self):
+        source = self.active_source
         entries = []
         bundles = {}
+        errors = {}
         for key, title in MODEL_NAMES.items():
             try:
                 bundles[key] = model_bundle(self.paths, key)
                 state = "Instalado" if bundles[key] else "Pendiente de importar"
             except Exception as error:
                 bundles[key] = None
-                state = str(error)
+                errors[key] = state = str(error)
             active = " · seleccionado para etiquetar" if key == self.active_source else ""
             observed = self.observations.get(key)
             entries.append(f"{title} · {state}{active}" + (f" · {observed}" if observed else ""))
         if not self.art_enabled:
             entries.insert(0, "Análisis de arte desactivado en Perfil.")
         self.model_status.setText("\n".join(entries))
-        self.bundle = bundles[self.active_source]
+        self.bundles, self.bundle_errors = bundles, errors
+        self.bundle = bundles[source]
         pixai = source == PIXAI_SOURCE
         self.wd_fields.setVisible(not pixai)
         self.pixai_fields.setVisible(pixai)
@@ -243,16 +248,20 @@ class AiSettingsPane(QWidget):
             if pixai else "Importa la carpeta con model.onnx y selected_tags.csv de WD."
         )
         busy = self.importing or self.testing
-        self.import_button.setEnabled(not busy and bundles[source] is None)
-        self.test_button.setEnabled(self.art_enabled and not busy and bundles[source] is not None)
+        for key, action in self.import_actions.items():
+            action.setEnabled(not busy and bundles[key] is None)
+        self.import_button.setEnabled(any(action.isEnabled() for action in self.import_actions.values()))
+        self.test_button.setEnabled(self.art_enabled and not busy and self.bundle is not None)
+        self.model_status_changed.emit()
 
     def record_observation(self, source, message):
         if self.observations.get(source) != message:
             self.observations[source] = message
-            self._show_bundle()
+            self.refresh_model_status()
 
-    def _pick_model(self):
-        source = self.source.currentData()
+    def _pick_model(self, source):
+        if self.importing or self.testing:
+            return
         if source == PIXAI_SOURCE:
             target = self.paths.models / PIXAI_FOLDER / WEIGHTS
             if target.is_file():
@@ -266,7 +275,7 @@ class AiSettingsPane(QWidget):
         if not chosen:
             return
         self.importing = True
-        self._show_bundle()
+        self.refresh_model_status()
         self.notice.setText("Verificando y preparando los archivos del modelo…")
         submit(self.pool, lambda: import_model(self.paths, source, Path(chosen)),
                self._imported, self._import_error)
@@ -281,14 +290,14 @@ class AiSettingsPane(QWidget):
 
     def _finish_import(self):
         self.importing = False
-        self._show_bundle()
+        self.refresh_model_status()
         self.changed.emit()
         self.idle.emit()
 
     def _options(self):
         return AiOptions(
             device=self.device.currentData(), general=self.general.value(), character=self.character.value(),
-            batch=self.batch.currentData(), model=self.source.currentData(),
+            batch=self.batch.currentData(), model=self.active_source,
             **{f"pixai_{key}": widget.value() for key, widget in self.thresholds.items()},
         )
 
@@ -308,7 +317,7 @@ class AiSettingsPane(QWidget):
         options = self._options()
         self.testing = True
         self.notice.setText("Cargando el modelo para la prueba local…")
-        self._show_bundle()
+        self.refresh_model_status()
         submit(self.pool, lambda: self._probe(Path(filename), options),
                lambda result: self._finish_test(options.model, result),
                lambda error: self._finish_test(options.model, f"Error de prueba. {error}"))
@@ -330,13 +339,13 @@ class AiSettingsPane(QWidget):
 
     def _finish_test(self, source, message):
         self.testing = False
-        self.record_observation(source, message)
-        self._show_bundle()
+        self.observations[source] = message
+        self.refresh_model_status()
         self.notice.setText(message)
         self.idle.emit()
 
     def notify_completion(self):
-        if not self.completion_sound.isChecked():
+        if not self.paths.load_completion_sound():
             return
         try:
             winsound.PlaySound(
@@ -346,20 +355,14 @@ class AiSettingsPane(QWidget):
         except RuntimeError:
             pass  # Windows may have no sound configured for this event.
 
-    def _save_completion_sound(self, enabled):
-        try:
-            self.paths.save_completion_sound(enabled)
-        except OSError as error:
-            self.notice.setText(f"No se pudo guardar la preferencia de sonido. {error}")
-
     def _save(self):
         try:
             options = self._options()
             save_options(self.paths, options)
-            self.active_source = options.model
-            self._show_bundle()
+            self.saved_options = options
+            self.refresh_model_status()
             self.changed.emit()
-            self.notice.setText("Modelo y ajustes guardados para el siguiente etiquetado.")
+            self.notice.setText("Ajustes guardados para el siguiente etiquetado.")
         except (ValueError, OSError) as error:
             self.notice.setText(f"No se pudieron guardar los ajustes. {error}")
 

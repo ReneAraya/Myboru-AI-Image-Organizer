@@ -10,6 +10,7 @@ from .files import quick_record, require_plain_directory, signature
 
 
 MODEL_ID = "google/siglip2-base-patch16-224"
+REAL_MODEL_NAMES = {MODEL_ID: "SigLIP 2 Base"}
 MODEL_REVISION = "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2"
 MODEL_FOLDER = "siglip2-base-patch16-224"
 # Git blob IDs for small files and upstream LFS SHA-256 for binary objects.
@@ -38,7 +39,8 @@ def installed_siglip(paths):
     manifest = folder / "verified.json"
     quick_record(manifest)
     receipt = json.loads(manifest.read_text(encoding="utf-8"))
-    if receipt.get("revision") != MODEL_REVISION or receipt.get("files") != _signatures(folder):
+    if (not isinstance(receipt, dict) or receipt.get("revision") != MODEL_REVISION
+            or receipt.get("files") != _signatures(folder)):
         raise ValueError("Los archivos de SigLIP 2 cambiaron después de su instalación verificada.")
     return folder
 

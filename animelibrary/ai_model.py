@@ -76,7 +76,9 @@ def load_options(paths: AppPaths) -> AiOptions:
         payload = json.loads(paths.ai_settings.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return AiOptions(model=PIXAI_SOURCE)
-    payload.setdefault("model", PIXAI_SOURCE)
+    model = payload.get("model")
+    if not isinstance(model, str) or model not in MODEL_NAMES:
+        payload["model"] = PIXAI_SOURCE
     return AiOptions(**payload)
 
 

@@ -31,6 +31,8 @@ El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite
 
 En **Configuración → Perfil**, elige **Arte digital**, **Vida real** o **Ambos**. El perfil aplica su tema y configura las imágenes y herramientas visibles. Arte digital conserva el tema de AnimeLibrary. Vida real usa negro y gris plomo. Ambos usa grafito, azul petróleo e índigo. Las instalaciones que usaban Arte siguen en Arte digital y conservan su configuración de modelos.
 
+**Modelos activos** muestra la selección, la instalación local y la disponibilidad. En Arte digital, PixAI es el modelo inicial y WD SwinV2 es la alternativa. Vida real usa SigLIP 2 para clasificar el tipo general. Marca **Cambiar modelo** para editar la selección y pulsa **Guardar modelo**. Ambos usa las selecciones de cada perfil. La importación de PixAI y WD, las pruebas de imágenes y los ajustes de dispositivo y umbrales están en **Configuración → Modelos locales**.
+
 Biblioteca indica el perfil activo junto a **Filtros**. Arte digital y Vida real muestran sus tipos respectivos. Ambos muestra los dos tipos. Usa **Todos los tipos** para consultar también los pendientes o **Tipo sin clasificar** para revisarlos por separado. En los perfiles individuales, **Ver todos los tipos** abre esa consulta en Ambos. El tipo se combina con la búsqueda y con SFW/NSFW, se aplica en el visor y conserva las selecciones que sigan siendo compatibles al cambiar de perfil.
 
 Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. Al actualizar el catálogo, una asignación explícita de anime corroborada por PixAI vigente puede conservarse como evidencia de arte digital. El resto queda pendiente de revisión.
@@ -43,7 +45,7 @@ En **Etiquetas → Clasificar tipo de imagen**, instala **Google SigLIP 2 Base �
 
 Si ya usas las dependencias de PixAI de este proyecto, SigLIP 2 reutiliza PyTorch 2.10, torchvision 0.25 y Transformers 4.57.6. Para una instalación nueva con NVIDIA, instala primero las ruedas CUDA del bloque de PixAI y después el extra `.[siglip2]`. Para instalar solo el clasificador en CPU, usa las ruedas de PyTorch para CPU. [Instalación oficial de PyTorch](https://pytorch.org/get-started/previous-versions/).
 
-Una vez instalado, el análisis se ejecuta localmente. **Automático** intenta CUDA y pasa a CPU si no puede usar la GPU. Puedes elegir **Solo CPU**. PixAI, WD y SigLIP 2 comparten un único turno de inferencia. El selector de perfil y la instalación del modelo no inician análisis.
+Una vez instalado, el cargador abre la configuración, el tokenizador y los pesos directamente desde la carpeta local. Una instalación ausente o incompleta detiene la carga. La descarga se realiza desde la acción explícita de instalación. **Automático** intenta CUDA y pasa a CPU si no puede usar la GPU. Puedes elegir **Solo CPU**. PixAI, WD y SigLIP 2 comparten un único turno de inferencia. El selector de perfil y la instalación del modelo no inician análisis.
 
 **Clasificar pendientes…** pide confirmar el número de imágenes. Omite decisiones manuales y resultados vigentes ya procesados. **Clasificar selección…** vuelve a evaluar las imágenes elegidas y conserva las decisiones manuales. Pausar y cancelar conservan el avance ya guardado. Al terminar, Biblioteca y Organización se actualizan y se usa el ajuste de sonido existente.
 
@@ -102,9 +104,9 @@ Para completar las clasificaciones faltantes, usa **Etiquetas → Completar clas
 
 ## PixAI local
 
-PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. En **Configuración** puedes cambiar de modelo, dispositivo o umbrales por categoría y pulsar **Guardar ajustes**. **Probar una imagen…** muestra el resultado de una prueba local en Configuración. Las etiquetas del catálogo se guardan mediante **Etiquetar biblioteca**.
+PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. El modelo principal se cambia en **Configuración → Perfil**. En **Modelos locales** puedes ajustar el dispositivo y los umbrales, guardar los ajustes y usar **Probar una imagen…** para revisar un resultado local. Las etiquetas del catálogo se guardan mediante **Etiquetar biblioteca**.
 
-Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos y sonido**, selecciona PixAI y pulsa **Importar modelo local…**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
+Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos locales → Importar modelo local…**, elige **PixAI v1.0**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
 
 Si hace falta preparar el entorno de PixAI para Windows, instala primero PyTorch desde su índice CUDA. [Paquetes oficiales de PyTorch](https://pytorch.org/get-started/previous-versions/).
 
@@ -119,12 +121,12 @@ Si aparece un error de CUDA o de memoria, elige **Solo CPU** y ejecuta **Probar 
 
 La barra de **Etiquetas** muestra el total procesado y el tiempo activo en formato HH:MM:SS para PixAI, WD SwinV2 y **Completar clasificación de Biblioteca**. El tiempo se detiene al pausar y continúa al reanudar. Al terminar o cancelar, el tiempo final permanece junto al resultado.
 
-El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Modelos y sonido**, la opción **Reproducir sonido al finalizar procesos** cambia el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
+El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Perfil**, la opción **Reproducir sonido al finalizar procesos** cambia el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
 
 ## WD SwinV2 v3 como alternativa
 
 1. Descarga manualmente `model.onnx` (467 MB) y `selected_tags.csv` y guárdalos juntos. [Archivos oficiales de WD SwinV2 Tagger v3](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/main).
-2. En **Configuración → Modelos y sonido**, pulsa **Importar modelo local…** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. El visor y la búsqueda funcionan desde el primer arranque.
+2. En **Configuración → Modelos locales → Importar modelo local…**, elige **WD SwinV2 v3** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. Para usar WD en futuros etiquetados, elígelo y guárdalo en **Configuración → Perfil → Arte digital**.
 3. En **Etiquetas**, pulsa **Etiquetar biblioteca**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
 4. Usa **Pausar**, **Cancelar** o **Reanudar**. Con el mismo modelo y umbrales se reutiliza el etiquetado de archivos sin cambios. Puedes revisar las predicciones inciertas con **Pendientes de revisión** en Biblioteca.
 

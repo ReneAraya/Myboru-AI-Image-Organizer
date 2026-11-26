@@ -1,10 +1,12 @@
 """Local zero-shot image-type scoring; logits are not calibrated probabilities."""
 
+import json
 from dataclasses import dataclass
 from math import isfinite
+from pathlib import Path
 
 from .ai_model import ModelUnavailable
-from .files import open_original, quick_record, signature
+from .files import open_original, quick_record, require_plain_directory, signature
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .raster import reduced_image
 
@@ -68,22 +70,45 @@ def image_type_decision(scores):
 
 class SiglipModel:
     def __init__(self, folder, device="auto"):
+        folder = Path(folder).absolute()
+        assets = {name: folder / name for name in (
+            "config.json", "preprocessor_config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors",
+        )}
+        try:
+            require_plain_directory(folder)
+            for path in assets.values():
+                quick_record(path)
+        except OSError as error:
+            raise ModelUnavailable(f"SigLIP 2 requiere una instalación local completa. {error}") from error
+
         try:
             import torch
-            from transformers import AutoModel, AutoProcessor
+            from safetensors.torch import load_file
+            from transformers import GemmaTokenizerFast, SiglipConfig, SiglipImageProcessorFast, SiglipProcessor
+            from transformers import SiglipModel as TransformersSiglipModel
         except ImportError as error:
             raise ModelUnavailable("Instala las dependencias locales del clasificador SigLIP 2.") from error
 
         self.torch = torch
         self.device = "CPU"
         self.fallback = ""
-        self.processor = AutoProcessor.from_pretrained(
-            folder, use_fast=True, local_files_only=True, trust_remote_code=False,
+        # These constructors consume direct local assets and do not resolve Hub identifiers.
+        tokenizer_config = json.loads(assets["tokenizer_config.json"].read_text(encoding="utf-8"))
+        tokenizer = GemmaTokenizerFast(
+            tokenizer_file=str(assets["tokenizer.json"]),
+            **{key: tokenizer_config[key] for key in (
+                "add_bos_token", "add_eos_token", "bos_token", "eos_token", "pad_token", "unk_token",
+                "do_lower_case", "padding_side", "model_input_names", "model_max_length",
+            )},
         )
-        self.model = AutoModel.from_pretrained(
-            folder, local_files_only=True, trust_remote_code=False, use_safetensors=True,
-            dtype=torch.float32, attn_implementation="sdpa",
-        ).eval()
+        image_config = json.loads(assets["preprocessor_config.json"].read_text(encoding="utf-8"))
+        self.processor = SiglipProcessor(SiglipImageProcessorFast(**image_config), tokenizer)
+        config = SiglipConfig.from_json_file(assets["config.json"])
+        config._attn_implementation = "sdpa"
+        with torch.device("cpu"):
+            self.model = TransformersSiglipModel(config)
+        self.model.load_state_dict(load_file(assets["model.safetensors"], device="cpu"), strict=True, assign=True)
+        self.model.eval()
         self.text = None
         try:
             if device == "auto" and torch.cuda.is_available():

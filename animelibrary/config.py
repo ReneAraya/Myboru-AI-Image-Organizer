@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 
 from .files import is_link, require_plain_directory
 from .profiles import Preferences
+from .siglip_assets import MODEL_ID, REAL_MODEL_NAMES
 
 
 PROJECT_ROOT = Path(__file__).absolute().parent.parent
@@ -22,6 +23,7 @@ class AppPaths:
         self.thumbnails = self.data / "thumbnails"
         self.models = self.data / "models"
         self.ai_settings = self.data / "ia.json"
+        self.real_model_settings = self.data / "modelo-vida-real.json"
         self.view_settings = self.data / "vista.json"
         self.notification_settings = self.data / "notificaciones.json"
         self.move_settings = self.data / "movimientos.json"
@@ -34,7 +36,7 @@ class AppPaths:
         self.data.mkdir(exist_ok=True)
         require_plain_directory(self.data)
         for path in (
-            self.database, self.settings, self.lock, self.ai_settings, self.view_settings,
+            self.database, self.settings, self.lock, self.ai_settings, self.real_model_settings, self.view_settings,
             self.move_settings, self.source_picker_settings, self.notification_settings, self.profile_settings,
             Path(f"{self.database}-journal"),
             Path(f"{self.database}-wal"), Path(f"{self.database}-shm"),
@@ -83,6 +85,18 @@ class AppPaths:
 
     def save_thumbnail_size(self, size: int) -> None:
         self._save_json(self.view_settings, size)
+
+    def load_real_model(self) -> str:
+        try:
+            value = json.loads(self.real_model_settings.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return MODEL_ID
+        return value if isinstance(value, str) and value in REAL_MODEL_NAMES else MODEL_ID
+
+    def save_real_model(self, source: str) -> None:
+        if source not in REAL_MODEL_NAMES:
+            raise ValueError("Selecciona un modelo disponible para Vida real.")
+        self._save_json(self.real_model_settings, source)
 
     def load_completion_sound(self) -> bool:
         try:

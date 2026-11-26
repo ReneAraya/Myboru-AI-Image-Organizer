@@ -6,7 +6,7 @@ PROFILES = {
     "real": ("Vida real", "Muestra fotografías y otras imágenes de vida real."),
     "both": ("Ambos", "Muestra los dos tipos y permite revisar imágenes con el tipo pendiente."),
 }
-REAL_UNAVAILABLE = "El análisis de vida real se incorporará en versiones posteriores."
+REAL_UNAVAILABLE = "El reconocimiento especializado de personas, animales y objetos se incorporará más adelante."
 
 
 @dataclass(frozen=True, slots=True)

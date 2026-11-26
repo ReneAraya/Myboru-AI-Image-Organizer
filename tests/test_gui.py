@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -15,12 +16,15 @@ from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton,
+)
 
 from animelibrary import locations as storage
 from animelibrary import organization as org
+from animelibrary import siglip_assets
 from animelibrary.ai_jobs import InferenceProgress
-from animelibrary.ai_model import AiOptions
+from animelibrary.ai_model import AiOptions, load_options
 from animelibrary.ai_ui import AiSettingsPane
 from animelibrary.__main__ import startup_preferences
 from animelibrary.branding import APP_NAME
@@ -129,11 +133,10 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(window.settings_tabs.tabText(0), "Perfil")
             self.assertEqual(window.settings_tabs.tabText(2), "Datos de la biblioteca")
             pane = window.profile_settings
-            self.assertEqual(pane.findChildren(QComboBox), [pane.profile])
+            self.assertEqual(pane.findChildren(QComboBox), [pane.profile, pane.model_choice])
             self.assertEqual(pane.profile.currentText(), "Arte digital")
             self.assertEqual(self.app.styleSheet(), DARK)
             self.assertTrue(window.tags.start.isEnabled())
-            self.assertFalse(pane.real.isEnabled())
             self.assertFalse(window.preferences.can_run(REAL))
             with closing(connect(self.paths.database)) as conn:
                 prior = list(conn.iterdump())
@@ -174,6 +177,119 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(AppPaths(self.paths.project_root).load_preferences(), Preferences("art", True))
             with closing(connect(self.paths.database)) as conn:
                 self.assertEqual(list(conn.iterdump()), prior)
+
+    def test_profile_model_selection_and_local_status_do_not_run_models(self):
+        self.paths._save_json(self.paths.ai_settings, {"model": "invalid", "device": "cpu", "batch": 4})
+        self.paths._save_json(self.paths.real_model_settings, ["invalid"])
+        self.paths.save_completion_sound(False)
+        weights = self.paths.models / siglip_assets.MODEL_FOLDER / "model.safetensors"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"fixture weights")
+        files = dict.fromkeys(("model.safetensors", "config.json"), None)
+        config = weights.with_name("config.json")
+        config.write_text("{}", encoding="utf-8")
+
+        def verify_fixture():
+            weights.with_name("verified.json").write_text(json.dumps({
+                "revision": siglip_assets.MODEL_REVISION,
+                "files": siglip_assets._signatures(weights.parent),
+            }), encoding="utf-8")
+
+        with patch.dict(siglip_assets.FILES, files, clear=True), patch.object(siglip_assets, "urlopen") as network, patch(
+            "animelibrary.ai_ui.model_bundle", side_effect=lambda _paths, source: object() if source == PIXAI_SOURCE else None,
+        ), patch("animelibrary.ai_ui.open_model") as art, patch("animelibrary.type_ui.SiglipModel") as real, patch(
+            "animelibrary.profiles_ui.missing_model_dependencies", return_value=(),
+        ), patch("animelibrary.ai_ui.winsound.PlaySound") as sound:
+            verify_fixture()
+            window = MainWindow(self.paths, None)
+            self.addCleanup(self._close_test_window, window)
+            pane = window.profile_settings
+            self.assertEqual([pane.profile.itemText(i) for i in range(3)], ["Arte digital", "Vida real", "Ambos"])
+            self.assertEqual(window.settings_tabs.tabText(1), "Modelos locales")
+            self.assertTrue(any(label.text() == "Modelos activos" for label in pane.findChildren(QLabel)))
+            self.assertFalse(hasattr(window.ai_settings, "source"))
+            self.assertIsInstance(window.type_classification.model, QLabel)
+            self.assertEqual(window.type_classification.model.text(), "SigLIP 2 Base")
+            self.assertEqual(window.ai_settings.active_source, PIXAI_SOURCE)
+            self.assertIn("PixAI v1.0 · Seleccionado · Instalado · Disponible", pane.model_status.text())
+            self.assertIn("WD SwinV2 v3 · Alternativa · Pendiente de instalar", pane.model_status.text())
+            with patch("animelibrary.ai_ui.QFileDialog.getExistingDirectory", return_value="") as picker:
+                action = window.ai_settings.import_actions[AI_SOURCE]
+                self.assertTrue(action.isEnabled())
+                action.trigger()
+                picker.assert_called_once()
+            self.assertFalse(pane.change_model.isChecked())
+            self.assertFalse(pane.model_choice.isEnabled())
+            self.assertFalse(pane.save_model.isEnabled())
+            self.assertFalse(pane.completion_sound.isChecked())
+            self.assertEqual(load_options(self.paths).model, PIXAI_SOURCE)
+            self.assertEqual(
+                [control for control in window.settings_tabs.findChildren(QCheckBox)
+                 if control.text() == pane.completion_sound.text()],
+                [pane.completion_sound],
+            )
+
+            pane.change_model.setChecked(True)
+            self.assertTrue(pane.model_choice.isEnabled())
+            pane.model_choice.setCurrentIndex(pane.model_choice.findData(AI_SOURCE))
+            self.assertIn("PixAI v1.0 · Seleccionado", pane.model_status.text())
+            pane.save_model.click()
+            self.assertIn("WD SwinV2 v3 · Seleccionado", pane.model_status.text())
+            options = load_options(self.paths)
+            self.assertEqual((options.model, options.device, options.batch), (AI_SOURCE, "cpu", 4))
+            self.assertFalse(window.tags.start.isEnabled())
+
+            pane.profile.setCurrentIndex(pane.profile.findData("real"))
+            self.assertFalse(pane.change_model.isChecked())
+            self.assertFalse(pane.model_choice.isEnabled())
+            self.assertEqual(pane.model_choice.count(), 1)
+            self.assertEqual(pane.model_status.text(), "SigLIP 2 Base · Seleccionado · Instalado · Disponible")
+            config.unlink()
+            window.type_classification.refresh_model_status()
+            self.assertIn("Archivos locales inválidos · No disponible", pane.model_status.text())
+            config.write_text("{}", encoding="utf-8")
+            weights.with_name("verified.json").write_text("[]", encoding="utf-8")
+            window.type_classification.refresh_model_status()
+            self.assertIn("Archivos locales inválidos · No disponible", pane.model_status.text())
+            verify_fixture()
+            window.type_classification.refresh_model_status()
+            self.assertIn("Instalado · Disponible", pane.model_status.text())
+            with patch("animelibrary.profiles_ui.missing_model_dependencies", return_value=("torch",)):
+                window.type_classification.refresh_model_status()
+                self.assertIn("Instalado · Faltan dependencias", pane.model_status.text())
+            pane.change_model.setChecked(True)
+            pane.save_model.click()
+            self.assertEqual(json.loads(self.paths.real_model_settings.read_text(encoding="utf-8")),
+                             siglip_assets.MODEL_ID)
+
+            pane.profile.setCurrentIndex(pane.profile.findData("both"))
+            self.assertFalse(pane.change_model.isChecked())
+            self.assertFalse(pane.change_model.isEnabled())
+            self.assertFalse(pane.model_choice.isEnabled())
+            self.assertFalse(pane.both_note.isHidden())
+            self.assertEqual(pane.both_note.text(),
+                             "Para cambiar un modelo, selecciona primero Arte digital o Vida real y realiza el cambio allí. "
+                             "Las selecciones se aplicarán automáticamente al perfil Ambos.")
+            self.assertIn("Arte digital · WD SwinV2 v3 · Seleccionado", pane.model_status.text())
+            self.assertIn("Vida real · SigLIP 2 Base · Seleccionado", pane.model_status.text())
+            self.assertNotIn("PixAI", pane.model_status.text())
+
+            reopened = MainWindow(AppPaths(self.paths.project_root), None)
+            self.addCleanup(self._close_test_window, reopened)
+            other = reopened.profile_settings
+            self.assertEqual(other.profile.currentText(), "Ambos")
+            self.assertEqual(other.model_status.text(), pane.model_status.text())
+            self.assertFalse(other.change_model.isChecked())
+            self.assertEqual(reopened.ai_settings.active_source, AI_SOURCE)
+            self.assertEqual(reopened.type_classification.active_source, siglip_assets.MODEL_ID)
+            self.assertFalse(other.completion_sound.isChecked())
+            other.profile.setCurrentIndex(other.profile.findData("art"))
+            self.assertEqual(other.model_choice.currentData(), AI_SOURCE)
+            self.assertFalse(other.model_choice.isEnabled())
+            network.assert_not_called()
+            art.assert_not_called()
+            real.assert_not_called()
+            sound.assert_not_called()
 
     def test_library_profiles_compose_filters_pages_viewer_and_type_corrections(self):
         cases = (
@@ -1846,11 +1962,11 @@ class GuiTests(unittest.TestCase):
         self.paths.save_completion_sound(False)
         window = MainWindow(self.paths, None)
         self.addCleanup(self._close_test_window, window)
-        tags, toggle = window.tags, window.ai_settings.completion_sound
-        settings_tab = window.tabs.widget(window.tabs.count() - 1)
-        self.assertTrue(settings_tab.isAncestorOf(toggle))
+        tags, toggle = window.tags, window.profile_settings.completion_sound
+        self.assertTrue(window.profile_settings.isAncestorOf(toggle))
         self.assertEqual(toggle.text(), "Reproducir sonido al finalizar procesos")
-        self.assertIn("etiquetado o el escaneo de Ubicaciones", toggle.toolTip())
+        self.assertEqual(toggle.toolTip(),
+                         "Activa o desactiva el aviso sonoro al finalizar escaneos y procesos de etiquetado.")
         self.assertFalse(toggle.isChecked())
         toggle.setChecked(True)
         started, release = Event(), Event()
@@ -1882,11 +1998,11 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(window.latest.status, "complete")
             sound.assert_not_called()
 
-        reopened = AiSettingsPane(AppPaths(self.paths.project_root))
-        self.assertFalse(reopened.completion_sound.isChecked())
-        reopened.completion_sound.setChecked(True)
-        reenabled = AiSettingsPane(AppPaths(self.paths.project_root))
-        self.assertTrue(reenabled.completion_sound.isChecked())
+        reopened = MainWindow(AppPaths(self.paths.project_root), None)
+        self.addCleanup(self._close_test_window, reopened)
+        self.assertFalse(reopened.profile_settings.completion_sound.isChecked())
+        reopened.profile_settings.completion_sound.setChecked(True)
+        self.assertTrue(self.paths.load_completion_sound())
 
     def test_scan_completion_sound_once_with_individual_file_errors(self):
         with closing(connect(self.paths.database)) as conn:

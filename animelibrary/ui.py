@@ -116,7 +116,9 @@ class MainWindow(QMainWindow):
         self.type_classification.changed.connect(self._image_types_changed)
         self.type_classification.idle.connect(self._close_when_idle)
         self.tags.add_type_classification(self.type_classification)
-        self.profile_settings = ProfilePane(paths, self.preferences, self._can_change_analysis)
+        self.profile_settings = ProfilePane(
+            paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
+        )
         self.profile_settings.changed.connect(self._preferences_changed)
         self.file_actions = FileActions(
             self, paths, lambda: tuple(row.path for row in self.locations.sources),
@@ -164,7 +166,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
         self.settings_tabs = QTabWidget()
         self.settings_tabs.addTab(self.profile_settings, "Perfil")
-        self.settings_tabs.addTab(self.ai_settings, "Modelos y sonido")
+        self.settings_tabs.addTab(self.ai_settings, "Modelos locales")
         self.catalog_data = CatalogDataPane(
             paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
         )
