@@ -1,0 +1,576 @@
+import json
+import os
+import re
+import sqlite3
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+
+from .files import native_path, path_key, require_plain_directory
+from .library import ImageEntry, location_filter
+from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
+from .tag_store import PIXAI_SOURCE, _assign_manual, ensure_tag
+from .tagging import normalized_tag
+
+
+IDENTIFIED, REVIEW, UNKNOWN = range(3)
+STATE_LABELS = ("Identificada", "Requiere confirmación", "Sin identificar")
+PAGE_SIZE = 48
+INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])$", re.I)
+
+
+def anime_name(key):
+    return " ".join(
+        word if index and word in ("de", "del", "no", "of", "the", "to") else word.capitalize()
+        for index, word in enumerate(key.split("_"))
+    )
+
+
+def valid_component(value):
+    return (value == value.strip() and value == value.rstrip(".") and value not in ("", ".", "..")
+            and not INVALID_FILENAME.search(value) and not RESERVED.fullmatch(value.split(".")[0].rstrip())
+            and len(value.encode("utf-16-le")) <= 510 and bool(PureWindowsPath(value).name))
+
+
+def folder_name(value):
+    name = INVALID_FILENAME.sub(" ", unicodedata.normalize("NFC", value))
+    name = " ".join(name.split())[:100].rstrip(". ")
+    if RESERVED.fullmatch(name.split(".")[0].rstrip()):
+        name = f"_{name}"
+    if not valid_component(name):
+        raise ValueError("Introduce un nombre de carpeta válido para Windows.")
+    return name
+
+
+@dataclass(frozen=True, slots=True)
+class Series:
+    id: int
+    name: str
+    folder: str
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    key: str
+    name: str
+    score: float | None
+    manual: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    entry: ImageEntry
+    state: int
+    anime: Series | None
+    candidates: tuple[Candidate, ...]
+    crossover: bool
+    approved: bool
+    excluded: bool
+    issue: str
+    destination: Path | None
+
+
+def settings(conn):
+    return conn.execute("SELECT * FROM organization_settings WHERE singleton=1").fetchone()
+
+
+def save_settings(conn, destination, confidence, candidate):
+    if not 0 <= candidate <= confidence <= 1:
+        raise ValueError("El umbral de candidatos debe ser menor o igual al de identificación.")
+    with conn:
+        conn.execute(
+            "UPDATE organization_settings SET destination=?,confidence=?,candidate=? WHERE singleton=1",
+            (str(destination or ""), confidence, candidate),
+        )
+
+
+def save_thresholds(conn, confidence, candidate):
+    if not 0 <= candidate <= confidence <= 1:
+        raise ValueError("El umbral de candidatos debe ser menor o igual al de identificación.")
+    with conn:
+        conn.execute("UPDATE organization_settings SET confidence=?,candidate=? WHERE singleton=1",
+                     (confidence, candidate))
+
+
+def _default_folder(tag_id, name):
+    try:
+        return folder_name(anime_name(name))
+    except ValueError:
+        return f"Anime {tag_id}"
+
+
+def _ensure_folder(conn, tag_id, name):
+    stem = _default_folder(tag_id, name)
+    candidate = stem
+    index = 0
+    while not conn.execute("SELECT 1 FROM anime_folders WHERE tag_id=?", (tag_id,)).fetchone():
+        key = path_key(Path(candidate))
+        if not conn.execute("SELECT 1 FROM anime_groups WHERE folder_key=?", (key,)).fetchone() and conn.execute(
+            "INSERT OR IGNORE INTO anime_folders VALUES (?,?,?)", (tag_id, candidate, key),
+        ).rowcount:
+            break
+        index += 1
+        candidate = f"{stem} ({tag_id}-{index})"
+
+
+ANIME_TAG_SOURCES = f"v.source IN ('manual', '{PIXAI_SOURCE}')"
+
+
+def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
+    key = normalized_tag(text)
+    last = key + chr(0x10FFFF)
+    where = "name_key = :key" if exact else "name_key >= :key AND name_key < :last"
+    used = f"""WHERE t.id IN (
+        SELECT m.canonical_id FROM organization_anime_map m
+        WHERE EXISTS (
+            SELECT 1 FROM visible_tags v WHERE v.tag_id=m.source_id AND {ANIME_TAG_SOURCES}
+        )
+    )""" if tagged else ""
+    rows = conn.execute(
+        f"""WITH matches AS (
+            SELECT n.tag_id, n.name_key
+            FROM tag_names n JOIN tags t ON t.id=n.tag_id AND t.kind='anime' WHERE {where}
+            UNION
+            SELECT tag_id, name_key FROM anime_aliases WHERE {where}
+        ), resolved AS (
+            SELECT DISTINCT COALESCE(alias.tag_id, m.canonical_id) AS id FROM matches n
+            JOIN organization_anime_map m ON m.source_id=n.tag_id
+            LEFT JOIN anime_aliases alias ON alias.name_key=n.name_key
+        )
+        SELECT t.id,t.name,f.folder FROM resolved JOIN tags t USING(id)
+        LEFT JOIN effective_anime_folders f ON f.tag_id=t.id {used} ORDER BY t.name LIMIT :limit""",
+        {"key": key, "last": last, "limit": limit},
+    )
+    return tuple(Series(r["id"], anime_name(r["name"]), r["folder"] or _default_folder(r["id"], r["name"]))
+                 for r in rows)
+
+
+def save_series(conn, name, folder, aliases, tag_id=None):
+    if not normalized_tag(name):
+        raise ValueError("Escribe un nombre de anime.")
+    name = name.strip()
+    folder = folder_name(folder or name)
+    with conn:
+        if tag_id is None:
+            matches = search_series(conn, name, exact=True)
+            if matches:
+                raise ValueError("El nombre ya corresponde al catálogo. Elígelo para editarlo.")
+            tag_id = ensure_tag(conn, "anime", name)
+        tag = conn.execute("SELECT name FROM tags WHERE id=? AND kind='anime'", (tag_id,)).fetchone()
+        if tag is None:
+            raise ValueError("El anime ya no está disponible.")
+        occupied = conn.execute("SELECT tag_id FROM anime_folders WHERE folder_key=?", (path_key(Path(folder)),)).fetchone()
+        if occupied is not None and occupied[0] != tag_id:
+            raise ValueError("Esa carpeta ya pertenece a otro anime.")
+        if conn.execute(
+            """SELECT 1 FROM anime_groups g WHERE g.folder_key=?
+               AND NOT EXISTS (SELECT 1 FROM anime_group_members m WHERE m.group_id=g.id AND m.tag_id=?)""",
+            (path_key(Path(folder)), tag_id),
+        ).fetchone():
+            raise ValueError("Esa carpeta ya pertenece a un grupo de series.")
+        conn.execute(
+            """INSERT INTO anime_folders VALUES (?,?,?) ON CONFLICT(tag_id) DO UPDATE
+               SET folder=excluded.folder, folder_key=excluded.folder_key""",
+            (tag_id, folder, path_key(Path(folder))),
+        )
+        conn.execute("DELETE FROM anime_aliases WHERE tag_id=?", (tag_id,))
+        keys = set(map(normalized_tag, aliases))
+        if not all(k and "\0" not in k and len(k) <= 240 for k in keys):
+            raise ValueError("Introduce alias válidos de hasta 240 caracteres.")
+        try:
+            conn.executemany("INSERT INTO anime_aliases VALUES (?,?)", ((k, tag_id) for k in keys if k != tag["name"]))
+        except sqlite3.IntegrityError as error:
+            raise ValueError("Alguno de los alias ya está asignado a otro anime.") from error
+    return series_by_id(conn, tag_id)
+
+
+def series_by_id(conn, tag_id):
+    row = conn.execute(
+        """SELECT t.id,t.name,f.folder FROM tags t LEFT JOIN effective_anime_folders f ON f.tag_id=t.id
+           WHERE t.id=? AND t.kind='anime'""", (tag_id,),
+    ).fetchone()
+    if row:
+        return Series(row["id"], anime_name(row["name"]), row["folder"] or _default_folder(row["id"], row["name"]))
+    return None
+
+
+def candidate_series(conn, key):
+    row = conn.execute("SELECT id FROM tags WHERE kind='anime' AND name=?", (key,)).fetchone()
+    if row:
+        canonical = conn.execute("SELECT canonical_id FROM organization_anime_map WHERE source_id=?", (row[0],)).fetchone()
+        return series_by_id(conn, canonical[0] if canonical else row[0])
+    matches = search_series(conn, key, exact=True)
+    return matches[0] if len(matches) == 1 else None
+
+
+def group_list(conn):
+    return conn.execute("SELECT id,folder FROM anime_groups ORDER BY folder_key").fetchall()
+
+
+def group_members(conn, group_id):
+    return tuple(series_by_id(conn, row[0]) for row in conn.execute(
+        "SELECT tag_id FROM anime_group_members WHERE group_id=? ORDER BY tag_id", (group_id,),
+    ))
+
+
+def save_group(conn, name, members, group_id=None):
+    title = folder_name(name)
+    key = path_key(Path(title))
+    ids = set(members)
+    if len(ids) < 2:
+        raise ValueError("Selecciona al menos dos series distintas.")
+    with conn:
+        used = conn.execute("SELECT id FROM anime_groups WHERE folder_key=?", (key,)).fetchone()
+        if used and used["id"] != group_id:
+            raise ValueError("Otro grupo usa esa carpeta.")
+        for tag_id in ids:
+            series = conn.execute("SELECT name FROM tags WHERE kind='anime' AND id=?", (tag_id,)).fetchone()
+            if not series:
+                raise ValueError("Una de las series ya no está disponible.")
+            owner = conn.execute("SELECT group_id FROM anime_group_members WHERE tag_id=?", (tag_id,)).fetchone()
+            if owner and owner["group_id"] != group_id:
+                raise ValueError(f"{anime_name(series['name'])} ya pertenece a otro grupo. Quítala de ese grupo primero.")
+            _ensure_folder(conn, tag_id, series["name"])
+        existing = conn.execute("SELECT tag_id FROM anime_folders WHERE folder_key=?", (key,)).fetchone()
+        if existing and existing["tag_id"] not in ids:
+            raise ValueError("La carpeta coincide con el destino individual de una serie fuera del grupo.")
+        if group_id is None:
+            group_id = conn.execute("INSERT INTO anime_groups(folder,folder_key) VALUES (?,?)", (title, key)).lastrowid
+        else:
+            if not conn.execute("UPDATE anime_groups SET folder=?,folder_key=? WHERE id=?",
+                                (title, key, group_id)).rowcount:
+                raise ValueError("El grupo ya no existe.")
+            conn.execute("DELETE FROM anime_group_members WHERE group_id=?", (group_id,))
+        conn.executemany("INSERT INTO anime_group_members VALUES (?,?)", ((tag_id, group_id) for tag_id in sorted(ids)))
+    return group_id
+
+
+def remove_group(conn, group_id):
+    with conn:
+        conn.execute("DELETE FROM anime_groups WHERE id=?", (group_id,))
+
+
+ANALYZE = """
+WITH relevant AS (
+    SELECT v.image_id, m.canonical_id AS tag_id, max(v.source='manual') AS manual,
+        max(CASE WHEN v.source='pixai-v1.0' THEN v.confidence END) AS score
+    FROM tags t JOIN visible_tags v ON v.tag_id=t.id
+    JOIN organization_anime_map m ON m.source_id=t.id
+    JOIN images i ON i.id=v.image_id AND i.present=1
+    LEFT JOIN pixai_inference p ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
+    WHERE t.kind='anime' AND ((v.source='manual' AND NOT EXISTS (
+        SELECT 1 FROM organization_assignments old
+        WHERE old.image_id=i.id AND old.tag_id=v.tag_id AND old.digest != i.sha256
+    )) OR (
+        v.source='pixai-v1.0' AND p.image_id IS NOT NULL AND v.confidence>=:candidate
+    ))
+    GROUP BY v.image_id,m.canonical_id
+), evidence AS (
+    SELECT r.image_id, sum(manual) AS confirmed, count(*) AS alternatives,
+        max(CASE WHEN manual THEN tag_id END) AS confirmed_tag,
+        max(tag_id) AS sole_tag, max(score) AS best,
+        json_group_array(json_array(t.name,score,manual)) AS candidates
+    FROM relevant r JOIN tags t ON t.id=r.tag_id GROUP BY r.image_id
+), crossovers AS (
+    SELECT DISTINCT v.image_id FROM tag_names n JOIN tags t ON t.id=n.tag_id
+    JOIN visible_tags v ON v.tag_id=t.id WHERE n.name_key='crossover' AND t.kind='visual'
+)
+INSERT INTO organization_review(image_id,digest,state,tag_id,candidates,crossover)
+SELECT i.id,i.sha256,
+    CASE WHEN a.tag_id IS NOT NULL OR e.confirmed=1 THEN 0
+         WHEN e.confirmed>1 OR e.alternatives>1 OR x.image_id IS NOT NULL THEN 1
+         WHEN e.alternatives IS NULL THEN 2
+         WHEN e.best>=:confidence AND coalesce(p.uncertain,0)=0 THEN 0
+         ELSE 1 END,
+    CASE WHEN a.tag_id IS NOT NULL THEN coalesce(am.canonical_id,a.tag_id)
+         WHEN e.confirmed=1 THEN e.confirmed_tag
+         WHEN e.alternatives=1 THEN e.sole_tag END,
+    coalesce(e.candidates,'[]'), x.image_id IS NOT NULL
+FROM images i
+LEFT JOIN evidence e ON e.image_id=i.id
+LEFT JOIN organization_assignments a ON a.image_id=i.id AND a.digest=i.sha256
+    AND EXISTS (SELECT 1 FROM visible_tags v WHERE v.image_id=a.image_id
+                AND v.tag_id=a.tag_id AND v.source='manual')
+LEFT JOIN organization_anime_map am ON am.source_id=a.tag_id
+LEFT JOIN crossovers x ON x.image_id=i.id
+LEFT JOIN pixai_inference p ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
+WHERE i.present=1 AND i.sha256 IS NOT NULL
+"""
+
+
+def analyze(conn):
+    # SQLite can spill the working sets to disk instead of collecting the collection in Python.
+    conn.execute("PRAGMA temp_store=FILE")
+    with conn:
+        cfg = settings(conn)
+        conn.execute(
+            """CREATE TEMP TABLE organization_marks AS
+               SELECT image_id,digest,tag_id,approved,excluded FROM organization_review
+               WHERE approved=1 OR excluded=1"""
+        )
+        conn.execute("DELETE FROM organization_review")
+        conn.execute(ANALYZE, dict(cfg))
+        conn.execute(
+            """UPDATE organization_review AS r SET excluded=m.excluded,
+               approved=(m.approved=1 AND r.state=0 AND r.tag_id=m.tag_id)
+               FROM organization_marks m WHERE m.image_id=r.image_id AND m.digest=r.digest"""
+        )
+        conn.execute("DROP TABLE organization_marks")
+        for tag in conn.execute(
+            "SELECT DISTINCT t.id,t.name FROM organization_review r JOIN tags t ON t.id=r.tag_id"
+            " WHERE NOT EXISTS (SELECT 1 FROM anime_folders f WHERE f.tag_id=t.id) ORDER BY t.id"
+        ):
+            _ensure_folder(conn, tag["id"], tag["name"])
+    return totals(conn)
+
+
+SOURCE_SCOPE, SOURCE_ARGS = location_filter("source")
+
+
+def totals(conn):
+    return tuple(conn.execute(
+        f"""SELECT count(r.image_id), coalesce(sum(r.state=0),0),
+            coalesce(sum(coalesce(r.state,2)!=0),0), coalesce(sum(r.approved=1 AND r.excluded=0),0)
+            FROM images i LEFT JOIN organization_review r ON i.id=r.image_id AND i.sha256=r.digest
+            WHERE {ACTIVE_IMAGES} AND {SOURCE_SCOPE}""", SOURCE_ARGS,
+    ).fetchone())
+
+
+BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.location_id,
+          coalesce(r.state,2) AS state,r.tag_id,coalesce(r.candidates,'[]') AS candidates,
+          r.crossover,r.approved,r.excluded,t.name AS series,f.folder,
+          coalesce(l.status,'available') AS availability
+          FROM images i LEFT JOIN organization_review r ON i.id=r.image_id AND i.sha256=r.digest
+          LEFT JOIN tags t ON t.id=r.tag_id LEFT JOIN effective_anime_folders f ON f.tag_id=t.id
+          LEFT JOIN locations l ON l.id=i.location_id WHERE {ACTIVE_IMAGES}"""
+
+
+def _filters(state, location="source", *, active_tag=None, navigation=False):
+    scope, args = location_filter(location)
+    where = f" AND {scope}"
+    if state is not None:
+        where += " AND coalesce(r.state,2)=?"
+        args = (*args, state)
+    if active_tag is not None:
+        # Bulk queries start from the tag index. A single viewer step can probe by image.
+        sightings = f"""SELECT v.image_id FROM visible_tags v
+            WHERE {ANIME_TAG_SOURCES} AND v.tag_id IN (
+                SELECT source_id FROM organization_anime_map WHERE canonical_id=?
+            )
+            AND (v.source != 'manual' OR NOT EXISTS (
+                SELECT 1 FROM organization_assignments old JOIN images tagged ON tagged.id=old.image_id
+                WHERE old.image_id=v.image_id AND old.tag_id=v.tag_id AND old.digest!=tagged.sha256
+            ))"""
+        if navigation:
+            where += f" AND EXISTS ({sightings} AND v.image_id=i.id)"
+        else:
+            where += f" AND i.id IN ({sightings})"
+        args = (*args, active_tag)
+    return where, args
+
+
+def _proposal(conn, row, root):
+    origin = Path(row["path"])
+    entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
+                       row["format"], row["sha256"], row["id"], row["availability"], row["location_id"])
+    anime = Series(row["tag_id"], anime_name(row["series"]), row["folder"]) if row["tag_id"] is not None else None
+    targets = root / anime.folder / entry.name if root and anime and anime.folder else None
+    issue = ""
+    if entry.availability != "available":
+        issue = STATUS[entry.availability]
+    elif targets is not None:
+        if path_key(targets) == path_key(origin):
+            issue = "Ya ubicada"
+        elif (storage := membership(conn, targets)) and storage.status != "available" and not storage.create_on_move:
+            issue = STATUS[storage.status]
+        else:
+            try:
+                require_plain_directory(targets.parent)
+                occupied = os.path.lexists(native_path(targets))
+            except FileNotFoundError:
+                occupied = False
+            except OSError:
+                occupied = False
+                issue = "La carpeta de destino no es accesible o requiere revisión."
+            if occupied or conn.execute("SELECT 1 FROM images WHERE path_key=?", (path_key(targets),)).fetchone():
+                issue = "Nombre ocupado. Se propondrá un nombre único."
+    candidates = tuple(sorted(
+        (Candidate(name, anime_name(name), score, bool(manual))
+         for name, score, manual in json.loads(row["candidates"])),
+        key=lambda candidate: (-(candidate.score if candidate.score is not None else -1), candidate.name.casefold()),
+    ))
+    return Proposal(entry, row["state"], anime, candidates, bool(row["crossover"]),
+                    bool(row["approved"]), bool(row["excluded"]), issue, targets)
+
+
+def page(conn, index, root, *, state=None, location="source", active_tag=None, size=None):
+    size = PAGE_SIZE if size is None else size
+    where, args = _filters(state, location, active_tag=active_tag)
+    with conn:
+        conn.execute("BEGIN")
+        total = conn.execute(
+            f"""SELECT count(*) FROM images i LEFT JOIN organization_review r
+                ON i.id=r.image_id AND i.sha256=r.digest WHERE {ACTIVE_IMAGES}""" + where, args
+        ).fetchone()[0]
+        index = min(max(index, 0), max(0, (total - 1) // size))
+        rows = conn.execute(BASE + where + " ORDER BY i.id LIMIT ? OFFSET ?",
+                            (*args, size, index * size)).fetchall()
+    return tuple(_proposal(conn, row, root) for row in rows), total, index
+
+
+def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None):
+    where, args = _filters(state, active_tag=active_tag, navigation=True)
+    row = conn.execute(BASE + where + " AND i.id=?", (*args, image_id)).fetchone()
+    return _proposal(conn, row, root) if row else None
+
+
+def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None):
+    where, args = _filters(state, active_tag=active_tag, navigation=True)
+    comparison, direction = (">", "ASC") if forward else ("<", "DESC")
+    row = conn.execute(BASE + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
+                       (*args, image_id)).fetchone()
+    return _proposal(conn, row, root) if row else None
+
+
+def characters(conn, image_id):
+    return tuple(anime_name(row[0]) for row in conn.execute(
+        """SELECT DISTINCT t.name FROM visible_tags v JOIN tags t ON t.id=v.tag_id
+           WHERE v.image_id=? AND t.kind='character' ORDER BY t.name LIMIT 8""", (image_id,)
+    ))
+
+
+def _ensure_review(conn, entry):
+    return conn.execute(
+        f"""INSERT INTO organization_review(image_id,digest,state,candidates,crossover)
+            SELECT i.id,i.sha256,2,'[]',0 FROM images i
+            WHERE i.id=? AND i.sha256=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}
+            ON CONFLICT(image_id) DO UPDATE SET digest=excluded.digest,state=2,tag_id=NULL,
+                candidates='[]',crossover=0,approved=0,excluded=0
+            WHERE organization_review.digest!=excluded.digest""", (entry.id, entry.digest, *SOURCE_ARGS),
+    ).rowcount
+
+
+def assign(conn, entries, series):
+    invalid, _ = verify_entries(conn, entries)
+    if not entries or invalid:
+        raise ValueError("La selección contiene imágenes que ya no están disponibles.")
+    with conn:
+        tag = conn.execute("SELECT name FROM tags WHERE id=? AND kind='anime'", (series.id,)).fetchone()
+        if tag is None:
+            raise ValueError("El anime ya no está disponible.")
+        _ensure_folder(conn, series.id, tag["name"])
+        action = conn.execute("INSERT INTO classification_actions DEFAULT VALUES").lastrowid
+        for entry in entries:
+            row = conn.execute(
+                f"SELECT sha256 FROM images i WHERE id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}",
+                (entry.id, *SOURCE_ARGS),
+            ).fetchone()
+            if not row or row["sha256"] != entry.digest:
+                raise ValueError("Una imagen cambió desde la vista previa. Vuelve a analizarla.")
+            _ensure_review(conn, entry)
+            previous = conn.execute("SELECT tag_id FROM organization_assignments WHERE image_id=? AND digest=?",
+                                    (entry.id, entry.digest)).fetchone()
+            manual = conn.execute("SELECT 1 FROM image_tags WHERE image_id=? AND tag_id=? AND source='manual'",
+                                  (entry.id, series.id)).fetchone()
+            hidden = conn.execute("SELECT 1 FROM hidden_tags WHERE image_id=? AND tag_id=?",
+                                  (entry.id, series.id)).fetchone()
+            before = conn.execute(
+                "SELECT state,tag_id,approved,excluded FROM organization_review WHERE image_id=? AND digest=?",
+                (entry.id, entry.digest),
+            ).fetchone()
+            conn.execute("INSERT INTO classification_action_items VALUES (?,?,?,?,?,?,?,?)",
+                         (action, entry.id, entry.digest, series.id, previous[0] if previous else None,
+                          int(bool(manual)), int(bool(hidden)), json.dumps(tuple(before)) if before else None))
+            _assign_manual(conn, entry.id, series.id)
+            conn.execute(
+                "INSERT OR REPLACE INTO organization_assignments VALUES (?,?,?)",
+                (entry.id, entry.digest, series.id),
+            )
+            conn.execute(
+                """UPDATE organization_review SET state=0,tag_id=?,approved=1,excluded=0
+                   WHERE image_id=? AND digest=?""", (series.id, entry.id, entry.digest),
+            )
+
+
+def undo_classification(conn):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        action = conn.execute("SELECT max(id) FROM classification_actions WHERE undone=0").fetchone()[0]
+        if action is None:
+            raise ValueError("No hay clasificaciones registradas para deshacer.")
+        items = conn.execute("SELECT * FROM classification_action_items WHERE action_id=?", (action,)).fetchall()
+        for item in items:
+            image, digest, tag = item["image_id"], item["digest"], item["assigned"]
+            current = conn.execute(
+                """SELECT 1 FROM organization_assignments a JOIN images i ON i.id=a.image_id AND i.sha256=a.digest
+                   JOIN visible_tags v ON v.image_id=a.image_id AND v.tag_id=a.tag_id AND v.source='manual'
+                   WHERE a.image_id=? AND a.digest=? AND a.tag_id=?""", (image, digest, tag),
+            ).fetchone()
+            if not current:
+                raise ValueError("La clasificación o una de sus imágenes cambió. Corrígela de forma individual.")
+            conn.execute("DELETE FROM organization_assignments WHERE image_id=?", (image,))
+            if item["previous_tag"] is not None:
+                conn.execute("INSERT INTO organization_assignments VALUES (?,?,?)",
+                             (image, digest, item["previous_tag"]))
+            if not item["manual_existed"]:
+                conn.execute("DELETE FROM image_tags WHERE image_id=? AND tag_id=? AND source='manual'", (image, tag))
+            if item["was_hidden"]:
+                conn.execute("INSERT OR IGNORE INTO hidden_tags VALUES (?,?)", (image, tag))
+            if item["review"]:
+                conn.execute(
+                    """UPDATE organization_review SET state=?,tag_id=?,approved=?,excluded=?
+                       WHERE image_id=? AND digest=?""", (*json.loads(item["review"]), image, digest),
+                )
+        conn.execute("UPDATE classification_actions SET undone=1 WHERE id=?", (action,))
+    return len(items)
+
+
+def _exclude_current_location(conn, root):
+    conn.create_function("proposed_path_key", 2, lambda folder, name: path_key(root / folder / name), deterministic=True)
+    return " AND i.path_key != proposed_path_key(f.folder,i.name)"
+
+
+NO_PENDING_JOB = """ AND NOT EXISTS (
+    SELECT 1 FROM file_operation_items m JOIN organization_jobs j ON j.operation_id=m.operation_id
+    WHERE m.image_id=i.id AND m.state='planned'
+)"""
+
+
+def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None):
+    where, args = _filters(state, active_tag=active_tag)
+    candidates = f"""SELECT r.image_id FROM organization_review r
+        JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
+        JOIN effective_anime_folders f ON f.tag_id=r.tag_id
+        WHERE r.state=0 AND r.approved=0 AND r.excluded=0 AND {ACTIVE_IMAGES}""" + _exclude_current_location(conn, root) + NO_PENDING_JOB + where
+    if not apply:
+        return conn.execute(f"SELECT count(*) FROM ({candidates})", args).fetchone()[0]
+    with conn:
+        return conn.execute(f"UPDATE organization_review SET approved=1 WHERE image_id IN ({candidates})", args).rowcount
+
+
+def approved_targets(conn, root, limit):
+    current_location = _exclude_current_location(conn, root)
+    return conn.execute(
+        f"""SELECT r.image_id,r.digest,f.folder FROM organization_review r
+            JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
+            JOIN effective_anime_folders f ON f.tag_id=r.tag_id
+            WHERE r.approved=1 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}"""
+        + current_location + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
+        (*SOURCE_ARGS, limit),
+    )
+
+
+def group_reorganization_targets(conn, root, group_id, limit):
+    scope, args = location_filter("destination")
+    return conn.execute(
+        f"""SELECT r.image_id,r.digest,f.folder FROM organization_review r
+            JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
+            JOIN anime_group_members m ON m.tag_id=r.tag_id
+            JOIN effective_anime_folders f ON f.tag_id=r.tag_id
+            WHERE m.group_id=? AND r.state=0 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {scope}"""
+        + _exclude_current_location(conn, root) + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
+        (group_id, *args, limit),
+    )
+
+

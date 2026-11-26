@@ -1,0 +1,204 @@
+import json
+import os
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PIL import Image
+
+from animelibrary import locations as storage, organization as org
+from animelibrary.config import AppPaths
+from animelibrary.database import Catalog, connect, initialize
+from animelibrary.file_ops import FileOperations
+from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
+from animelibrary.win_actions import rename_unique
+
+
+class OrganizationTests(unittest.TestCase):
+    def setUp(self):
+        base = AppPaths()
+        directory = self.enterContext(TemporaryDirectory(dir=base.data, prefix="test-organization-"))
+        self.paths = AppPaths(Path(directory))
+        self.paths.prepare()
+        self.source = self.paths.project_root / "imagenes"
+        self.source.mkdir()
+        self.target = self.paths.project_root / "destino nuevo"
+        initialize(self.paths.database)
+        self.conn = self.enterContext(closing(connect(self.paths.database)))
+        storage.configure(self.conn, "source", self.source, self.paths.data)
+        self.files = FileOperations(self.conn, self.paths.data, (self.source,))
+
+    def image(self, folder, name, color):
+        path = folder / name
+        folder.mkdir(exist_ok=True)
+        with Image.new("RGB", (16, 12), color) as image:
+            image.save(path)
+        return path
+
+    def index(self):
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run([self.source])
+        return {Path(row["path"]): row for row in self.conn.execute("SELECT * FROM images")}
+
+    def predict(self, row, labels, *, stale=False, uncertain=False, source=PIXAI_SOURCE):
+        with self.conn:
+            if source == PIXAI_SOURCE:
+                self.conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',?,NULL)",
+                                  (row["id"], b"stale" if stale else row["sha256"], "synthetic", uncertain))
+            for name, score in labels:
+                tag = ensure_tag(self.conn, "anime", name)
+                self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (row["id"], tag, source, score))
+
+    def proposals(self):
+        return {p.entry.name: p for p in org.page(self.conn, 0, self.target)[0]}
+
+    def test_stored_predictions_aliases_crossovers_and_confirmed_assignments(self):
+        created = [self.image(self.source, f"{n:02d}.png", (n, 0, 0)) for n in range(12)]
+        rows = self.index()
+        samples = [rows[path] for path in created]
+        self.predict(samples[0], (("bleach", .97),))
+        edit_label(self.conn, samples[0]["id"], "anime", "naruto")
+        self.predict(samples[1], (("naruto", .91), ("naruto_shippuden", .86)))
+        self.predict(samples[2], (("naruto", .93), ("bleach", .58)))
+        edit_label(self.conn, samples[3]["id"], "character", "naruto_uzumaki")
+        self.predict(samples[4], (("naruto", .97),), stale=True)
+        self.predict(samples[5], (("naruto", .98),), uncertain=True)
+        self.predict(samples[6], (("naruto", .98),))
+        edit_label(self.conn, samples[6]["id"], "visual", "crossover")
+        self.predict(samples[7], (("frieren", .91), ("sousou_no_frieren", .96)))
+        self.predict(samples[8], (("naruto", .61),))
+        edit_label(self.conn, samples[9]["id"], "visual", "blue_eyes")
+        self.predict(samples[10], (("naruto", .97),), source=AI_SOURCE)
+        self.predict(samples[11], (("naruto", .94),))
+        original_inference = self.conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0]
+
+        self.assertEqual(org.analyze(self.conn), (12, 4, 8, 0))
+        proposals = self.proposals()
+        self.assertEqual(proposals["00.png"].anime.name, "Naruto")
+        self.assertEqual(proposals["01.png"].anime.folder, "Naruto")
+        self.assertEqual(len(proposals["01.png"].candidates), 1)
+        self.assertEqual(len(proposals["02.png"].candidates), 2)
+        self.assertEqual(proposals["03.png"].state, org.UNKNOWN)
+        self.assertEqual(proposals["04.png"].state, org.UNKNOWN)
+        self.assertTrue(proposals["06.png"].crossover)
+        self.assertEqual(proposals["07.png"].anime.name, "Sousou no Frieren")
+        self.assertEqual(proposals["10.png"].state, org.UNKNOWN)
+        self.assertTrue(all(path.exists() for path in created))
+        self.assertFalse(self.target.exists())
+
+        frieren, = org.search_series(self.conn, "Frieren", exact=True)
+        edited = org.save_series(self.conn, frieren.name, "Frieren: Viaje", ("El viaje de Frieren",), frieren.id)
+        self.assertEqual(edited.folder, "Frieren Viaje")
+        self.assertEqual(org.search_series(self.conn, "El viaje de Frieren", exact=True), (edited,))
+        with self.assertRaisesRegex(ValueError, "pertenece"):
+            org.save_series(self.conn, "Otra serie", "frieren viaje" if os.name == "nt" else "Frieren Viaje", ())
+        self.assertEqual(org.folder_name("CON."), "_CON")
+        with self.assertRaisesRegex(ValueError, "umbral"):
+            org.save_settings(self.conn, self.target, .6, .7)
+
+        first, unknown = (proposals[name].entry for name in ("01.png", "09.png"))
+        # Exclusion saved by an earlier version of the interface.
+        with self.conn:
+            self.conn.execute("UPDATE organization_review SET excluded=1 WHERE image_id=?", (first.id,))
+        org.assign(self.conn, (unknown,), edited)
+        self.assertEqual(org.analyze(self.conn), (12, 5, 7, 1))
+        self.assertTrue(self.proposals()["01.png"].excluded)
+        self.assertTrue(self.proposals()["09.png"].approved)
+        self.assertEqual(self.proposals()["09.png"].destination.parent, self.target / "Frieren Viaje")
+        self.assertEqual({label.name for label in labels_for(self.conn, unknown.id)}, {"sousou_no_frieren", "blue_eyes"})
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], original_inference)
+
+    @unittest.skipUnless(os.name == "nt", "Movimiento nativo de Windows")
+    def test_preview_unique_paths_pause_cancel_resume_history_and_undo(self):
+        folders = [self.source / f"carpeta-{n}" for n in range(3)]
+        paths = [self.image(folder, "repetida.png", color) for folder, color in zip(folders, ("red", "blue", "green"))]
+        rows = self.index()
+        naruto, = org.search_series(self.conn, "naruto", exact=True)
+        for row in rows.values():
+            edit_label(self.conn, row["id"], "anime", "naruto")
+            edit_label(self.conn, row["id"], "visual", "blue_eyes")
+        org.analyze(self.conn)
+        self.assertEqual(org.bulk_approval(self.conn, self.target, apply=True), 3)
+        plan = self.files.plan_organization(org.approved_targets(self.conn, self.target, 500), self.target)
+        self.assertEqual({s.destination.name for s in plan.steps}, {"repetida.png", "repetida (1).png", "repetida (2).png"})
+        self.assertEqual(plan.eligible, 3)
+        self.assertFalse(self.target.exists())
+        with self.assertRaisesRegex(ValueError, "expresamente"):
+            self.files.run(plan, False, lambda: False)
+        self.assertFalse(self.target.exists())
+
+        control = ScanControl()
+        control.pause()
+        checkpoints = []
+
+        def release_then_cancel(index, total):
+            self.assertEqual(total, 3)
+            if index == 1:
+                control.cancel()
+
+        def checkpoint():
+            def resume():
+                checkpoints.append("paused")
+                self.assertFalse(self.target.exists())
+                control.resume()
+            control.checkpoint(resume)
+
+        result = self.files.run(plan, True, lambda: False, release_then_cancel, checkpoint=checkpoint)
+        self.assertEqual(checkpoints, ["paused"])
+        self.assertEqual(result.state, "cancelled")
+        self.assertCountEqual((r["state"] for r in result.rows), ("complete", "planned", "planned"))
+        self.assertEqual(len(tuple(p for p in paths if p.exists())), 2)
+        resume = self.files.plan_resume(result.operation_id)
+        self.assertEqual(resume.eligible, 2)
+        completed = self.files.run(resume, True, lambda: False)
+        self.assertTrue(all(r["state"] == "complete" for r in completed.rows))
+        for path, row in rows.items():
+            indexed = self.conn.execute("SELECT * FROM images WHERE id=?", (row["id"],)).fetchone()
+            self.assertEqual(indexed["sha256"], row["sha256"])
+            self.assertEqual(Path(indexed["path"]).parent, self.target / naruto.folder)
+            self.assertEqual({label.name for label in labels_for(self.conn, row["id"])}, {"naruto", "blue_eyes"})
+        self.assertEqual(org.page(self.conn, 0, self.target)[1], 0)
+        undo = self.files.run(self.files.plan_undo(), True, lambda: False)
+        self.assertTrue(all(row["state"] == "complete" for row in undo.rows))
+        self.assertTrue(all(path.is_file() and path.parent.is_dir() for path in paths))
+
+    @unittest.skipUnless(os.name == "nt", "Movimiento nativo de Windows")
+    def test_interruption_after_verified_cross_volume_copy_recovers_without_deleting(self):
+        origin = self.image(self.source, "test.png", "green")
+        record = self.index()[origin]
+        digest = record["sha256"]
+        payload = origin.read_bytes()
+        edit_label(self.conn, record["id"], "anime", "naruto")
+        org.analyze(self.conn)
+        self.assertEqual(org.bulk_approval(self.conn, self.target, apply=True), 1)
+        plan = self.files.plan_organization(org.approved_targets(self.conn, self.target, 500), self.target)
+        step, = plan.steps
+        cross_volume = OSError("Unidad distinta")
+        cross_volume.winerror = 17
+
+        def rename(source, destination):
+            if source == origin:
+                raise cross_volume
+            rename_unique(source, destination)
+
+        with patch("animelibrary.file_ops.rename_unique", side_effect=rename), patch.object(
+            self.files, "_complete_move", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.files.run(plan, True, lambda: False)
+
+        self.assertFalse(origin.exists())
+        self.assertEqual(step.destination.read_bytes(), payload)
+        copy = self.conn.execute("SELECT destination_identity FROM file_move_copies").fetchone()
+        self.assertEqual(len(json.loads(copy[0])), 6)
+        with patch("animelibrary.file_ops.delete_locked") as delete:
+            self.assertEqual(self.files.recover(), {record["id"]})
+            self.assertEqual(self.files.recover(), set())
+        delete.assert_not_called()
+        saved = self.conn.execute("SELECT path,sha256,created_ns,modified_ns FROM images WHERE id=?",
+                                  (record["id"],)).fetchone()
+        self.assertEqual(tuple(saved), (str(step.destination), digest, record["created_ns"], record["modified_ns"]))
+        self.assertEqual(self.conn.execute("SELECT state FROM file_operation_items").fetchone()[0], "complete")
+

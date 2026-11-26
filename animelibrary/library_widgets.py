@@ -1,0 +1,435 @@
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
+    QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
+)
+
+from .background import TaskPool, submit
+
+
+SELECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+def tag_button(text, parent=None):
+    button = QPushButton(text, parent)
+    button.setObjectName("tagButton")
+    button.setToolTip(text)
+    return button
+
+
+class SearchChips(QScrollArea):
+    removed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("searchChips")
+        self.setWidgetResizable(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(37)
+        self.setMaximumHeight(43)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.container = QWidget()
+        self.container.setObjectName("chipContainer")
+        self.layout = QHBoxLayout(self.container)
+        self.layout.setContentsMargins(1, 2, 1, 2)
+        self.layout.setSpacing(5)
+        self.setWidget(self.container)
+        self.set_terms(())
+
+    def set_terms(self, terms):
+        while self.layout.count():
+            item = self.layout.takeAt(0)
+            if widget := item.widget():
+                widget.deleteLater()
+        for term in terms:
+            text = term if len(term) <= 36 else term[:32] + "…"
+            button = tag_button(text + "  ×", self.container)
+            button.setObjectName("searchChip")
+            button.setToolTip(f"Quitar {term}")
+            button.setAccessibleName(f"Quitar etiqueta {term}")
+            button.clicked.connect(lambda _, value=term: self.removed.emit(value))
+            self.layout.addWidget(button)
+        self.layout.addStretch(1)
+        self.setVisible(bool(terms))
+
+
+
+TILE_SIZES = (
+    QSize(92, 82), QSize(126, 110), QSize(155, 135),
+    QSize(186, 162), QSize(224, 196), QSize(258, 226),
+)
+DEFAULT_TILE_SIZE = 1
+THUMBNAIL_ERROR_ROLE = SELECTED_ROLE + 1
+ENTRY_ROLE = SELECTED_ROLE + 2
+
+
+class ThumbnailSizes(QObject):
+    changed = Signal(int)
+
+    def __init__(self, paths, parent=None):
+        super().__init__(parent)
+        self.paths = paths
+        value = paths.load_thumbnail_size(DEFAULT_TILE_SIZE)
+        self.index = value if 0 <= value < len(TILE_SIZES) else DEFAULT_TILE_SIZE
+
+    def controls(self):
+        return ThumbnailSizeControl(self)
+
+    def step(self, change):
+        new = min(max(0, self.index + change), len(TILE_SIZES) - 1)
+        if new != self.index:
+            self.paths.save_thumbnail_size(new)
+            self.index = new
+            self.changed.emit(new)
+
+
+class ThumbnailSizeControl(QFrame):
+    def __init__(self, sizes):
+        super().__init__()
+        self.sizes = sizes
+        self.setObjectName("thumbnailSize")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 3, 4, 3)
+        row.setSpacing(4)
+        row.addWidget(QLabel("Miniatura"))
+        self.smaller = QPushButton("−")
+        self.smaller.setAccessibleName("Disminuir tamaño de miniaturas")
+        self.smaller.setToolTip("Disminuye el tamaño de las miniaturas un nivel.")
+        self.larger = QPushButton("+")
+        self.larger.setAccessibleName("Aumentar tamaño de miniaturas")
+        self.larger.setToolTip("Aumenta el tamaño de las miniaturas un nivel.")
+        self.level = QLabel()
+        self.level.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.level.setAccessibleName("Nivel de tamaño de miniatura")
+        self.level.setToolTip("Nivel actual de los seis tamaños disponibles.")
+        for widget in (self.smaller, self.level, self.larger):
+            row.addWidget(widget)
+        self.smaller.clicked.connect(lambda: self._step(-1))
+        self.larger.clicked.connect(lambda: self._step(1))
+        sizes.changed.connect(self._sync)
+        self._sync(sizes.index)
+
+    def _step(self, delta):
+        try:
+            self.sizes.step(delta)
+        except OSError as error:
+            window = self.window()
+            if hasattr(window, "statusBar"):
+                window.statusBar().showMessage(f"No se pudo guardar el tamaño de miniaturas. {error}", 6000)
+
+    def _sync(self, index):
+        self.level.setText(f"{index + 1} / {len(TILE_SIZES)}")
+        self.smaller.setEnabled(index > 0)
+        self.larger.setEnabled(index + 1 < len(TILE_SIZES))
+
+
+def grid_footer(thumbnail_size, *controls):
+    paginator = QWidget()
+    paginator.setObjectName("gridPaginator")
+    pages = QHBoxLayout(paginator)
+    pages.setContentsMargins(6, 0, 6, 0)
+    for control in controls:
+        pages.addWidget(control)
+
+    row = QGridLayout()
+    row.setHorizontalSpacing(0)
+    thumbnail_size.ensurePolished()
+    side_width = thumbnail_size.sizeHint().width()
+    for column in (0, 2):
+        row.setColumnMinimumWidth(column, side_width)
+        row.setColumnStretch(column, 1)
+    row.addWidget(thumbnail_size, 0, 0, Qt.AlignmentFlag.AlignLeft)
+    row.addWidget(paginator, 0, 1, Qt.AlignmentFlag.AlignHCenter)
+    return row
+
+
+class TileDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return self.parent().gridSize()
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        tile = option.rect.adjusted(3, 3, -3, -3)
+        selected = bool(index.data(SELECTED_ROLE))
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        painter.setPen(QPen(QColor("#b59af9" if selected else "#344057")))
+        painter.setBrush(QColor("#2a2340" if selected else "#20283b" if hovered else "#171e2d"))
+        painter.drawRoundedRect(tile, 6, 6)
+
+        gap = 4 if selected else 2
+        picture = tile.adjusted(gap, gap, -gap, -gap)
+        painter.fillRect(picture, QColor("#101420"))
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        if isinstance(icon, QIcon) and not icon.isNull():
+            icon.paint(painter, picture, Qt.AlignmentFlag.AlignCenter)
+        else:
+            painter.setPen(QColor("#9c9dab"))
+            message = "Sin vista previa" if index.data(THUMBNAIL_ERROR_ROLE) else "Cargando…"
+            painter.drawText(picture, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
+
+        if selected:
+            painter.setPen(QColor("#e9dcff"))
+            painter.setBrush(QColor("#6645b1"))
+            mark = tile.adjusted(tile.width() - 25, 4, -4, 25 - tile.height())
+            painter.drawRoundedRect(mark, 5, 5)
+            painter.drawText(mark, Qt.AlignmentFlag.AlignCenter, "✓")
+        elif option.state & QStyle.StateFlag.State_HasFocus:
+            painter.setPen(QPen(QColor("#7784a3")))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(tile, 6, 6)
+        painter.restore()
+
+
+class TileGrid(QListWidget):
+    selection_changed = Signal()
+    gesture = Signal(object, object)
+    capacity_changed = Signal(int)
+
+    def __init__(self, cache, sizes, *, drag=False):
+        super().__init__()
+        self.cache = cache
+        self._allow_drag = drag
+        self._pressed = None
+        self._generation = 0
+        self.anchor = None
+        self.selected = {}
+        self._reported_capacity = None
+        self._reflow = QTimer(self, singleShot=True, interval=110)
+        self._reflow.timeout.connect(self._publish_capacity)
+        self.pool = TaskPool(self)
+        self.pool.setMaxThreadCount(2)
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setMovement(QListView.Movement.Static)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setWrapping(True)
+        self.setUniformItemSizes(True)
+        self.setMouseTracking(True)
+        self.setItemDelegate(TileDelegate(self))
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setWordWrap(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSpacing(0)
+        self.gesture.connect(self._select)
+        sizes.changed.connect(self._resize_tiles)
+        self._resize_tiles(sizes.index)
+
+    def _resize_tiles(self, index):
+        size = TILE_SIZES[index]
+        self.setIconSize(size - QSize(8, 8))
+        self.setGridSize(size)
+        self.doItemsLayout()
+        self._reflow.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._reflow.start()
+
+    def visible_capacity(self):
+        size = self.gridSize()
+        # The viewport already excludes the frame and margins. The gutter is painted inside each cell.
+        return max(1, self.viewport().width() // size.width()) * max(1, self.viewport().height() // size.height())
+
+    def _publish_capacity(self):
+        if self.isVisible():
+            capacity = self.visible_capacity()
+            if capacity != self._reported_capacity:
+                self._reported_capacity = capacity
+                self.capacity_changed.emit(capacity)
+
+    def page_for_capacity(self, index, old_size, new_size):
+        current = self.currentItem()
+        if current and current.data(ENTRY_ROLE).id in self.selected:
+            row = self.currentRow()
+        else:
+            row = next((i for i in range(self.count())
+                        if self.item(i).data(ENTRY_ROLE).id in self.selected), 0)
+        return (index * old_size + row) // new_size
+
+    def set_entries(self, rows, entry_of, tooltip):
+        self.cancel_thumbnails()
+        generation = self._generation
+        focused = self.currentItem()
+        focused_id = focused.data(ENTRY_ROLE).id if focused else None
+        scroll = self.verticalScrollBar().value()
+        icons = {}
+        for index in range(self.count()):
+            old = self.item(index)
+            entry = old.data(ENTRY_ROLE)
+            if entry.digest and not old.icon().isNull():
+                icons[entry.id, entry.digest] = old.icon()
+        self.anchor = None
+        self.clear()
+        self.setEnabled(True)
+        for row, payload in enumerate(rows):
+            entry = entry_of(payload)
+            item = QListWidgetItem(entry.name)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, entry.name)
+            item.setData(Qt.ItemDataRole.UserRole, payload)
+            item.setData(ENTRY_ROLE, entry)
+            item.setToolTip(tooltip(payload))
+            if entry.id in self.selected:
+                self.selected[entry.id] = payload
+            self.addItem(item)
+            if entry.id == focused_id:
+                self.setCurrentItem(item)
+            if icon := icons.get((entry.id, entry.digest)):
+                item.setIcon(icon)
+                continue
+            submit(
+                self.pool, lambda source=entry: self.cache.get(source.path, source.digest),
+                lambda image, index=row: self._thumbnail(generation, index, image),
+                lambda error, index=row: self._thumbnail_error(generation, index, error),
+            )
+        if self.currentItem() is not None:
+            self.verticalScrollBar().setValue(scroll)
+        self._sync()
+
+    def cancel_thumbnails(self):
+        self._generation += 1
+        self.pool.clear()
+
+    def busy(self):
+        return bool(self.pool.activeThreadCount())
+
+    def _thumbnail(self, generation, row, image):
+        if generation == self._generation and (item := self.item(row)):
+            item.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _thumbnail_error(self, generation, row, error):
+        if generation == self._generation and (item := self.item(row)):
+            item.setData(THUMBNAIL_ERROR_ROLE, True)
+            item.setToolTip(f"{item.toolTip()}\n{error}")
+
+    def _sync(self):
+        for row in range(self.count()):
+            item = self.item(row)
+            selected = item.data(ENTRY_ROLE).id in self.selected
+            if item.data(SELECTED_ROLE) != selected:
+                item.setData(SELECTED_ROLE, selected)
+        self.selection_changed.emit()
+
+    def select_page(self):
+        for row in range(self.count()):
+            item = self.item(row)
+            self.selected[item.data(ENTRY_ROLE).id] = item.data(Qt.ItemDataRole.UserRole)
+        self._sync()
+
+    def clear_picks(self):
+        self.anchor = None
+        self.selected.clear()
+        self._sync()
+
+    def forget(self, ids):
+        changed = False
+        for image_id in ids:
+            if image_id == self.anchor:
+                self.anchor = None
+            if image_id in self.selected:
+                del self.selected[image_id]
+                changed = True
+        if changed:
+            self._sync()
+
+    def focused_payload(self):
+        item = self.currentItem()
+        if item is not None and item.data(ENTRY_ROLE).id in self.selected:
+            return item.data(Qt.ItemDataRole.UserRole)
+        return next(reversed(self.selected.values()), None)
+
+    def _select(self, item, modifiers):
+        if item is None:
+            self.clear_picks()
+            return
+        entry = item.data(ENTRY_ROLE)
+        control = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            ids = [self.item(row).data(ENTRY_ROLE).id for row in range(self.count())]
+            if self.anchor not in ids:
+                self.anchor = entry.id
+            start, end = sorted((ids.index(self.anchor), self.row(item)))
+            if not control:
+                for image_id in ids:
+                    self.selected.pop(image_id, None)
+            for row in range(start, end + 1):
+                picked = self.item(row)
+                self.selected[ids[row]] = picked.data(Qt.ItemDataRole.UserRole)
+        else:
+            if not control:
+                self.selected.clear()
+            if control and entry.id in self.selected:
+                del self.selected[entry.id]
+            else:
+                self.selected[entry.id] = item.data(Qt.ItemDataRole.UserRole)
+            self.anchor = entry.id
+        self._sync()
+
+    def mousePressEvent(self, event):
+        left = event.button() == Qt.MouseButton.LeftButton
+        if left or event.button() == Qt.MouseButton.RightButton:
+            point = event.position().toPoint()
+            item = self.itemAt(point)
+            if left or item is not None:
+                self.setFocus()
+                index = self.indexFromItem(item) if item is not None else QModelIndex()
+                self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+                if left:
+                    image_id = item.data(ENTRY_ROLE).id if item is not None else None
+                    self._pressed = (image_id, point)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._allow_drag and self._pressed and event.buttons() & Qt.MouseButton.LeftButton:
+            image_id, point = self._pressed
+            if image_id is not None and (event.position().toPoint() - point).manhattanLength() >= QApplication.startDragDistance():
+                item = self.itemAt(point)
+                if item is not None and item.data(ENTRY_ROLE).id == image_id:
+                    self._pressed = None
+                    if image_id not in self.selected:
+                        self._select(item, Qt.KeyboardModifier.NoModifier)
+                    drag = QDrag(self)
+                    mime = QMimeData()
+                    mime.setData("application/x-animelibrary-tiles", b"selection")
+                    drag.setMimeData(mime)
+                    drag.exec(Qt.DropAction.CopyAction)
+                    return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed is not None:
+            pressed, _ = self._pressed
+            self._pressed = None
+            item = self.itemAt(event.position().toPoint())
+            released = item.data(ENTRY_ROLE).id if item is not None else None
+            if released == pressed:
+                self.gesture.emit(item, event.modifiers())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = None
+            item = self.itemAt(event.position().toPoint())
+            if item is not None and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                self.itemActivated.emit(item)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and self.currentItem() is not None:
+            self.gesture.emit(self.currentItem(), Qt.KeyboardModifier.ControlModifier)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+

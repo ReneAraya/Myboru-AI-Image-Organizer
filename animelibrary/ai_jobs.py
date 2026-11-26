@@ -1,0 +1,243 @@
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
+from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
+from .database import IDENTITY_FIELDS
+from .indexer import ScanCancelled, ScanControl
+from .locations import ACTIVE_IMAGES
+from .model_registry import INFERENCE_TABLES
+from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
+from .tagging import TagSuggestion
+
+
+RATING_SESSION = f"{PIXAI_SOURCE}:rating"
+
+PENDING = """i.present = 1 AND i.sha256 IS NOT NULL
+AND i.location_detached=0
+AND (i.location_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM location_configuration WHERE imported=1))
+AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=i.location_id AND (l.status!='available' OR l.role='retired'))
+AND NOT EXISTS (
+    SELECT 1 FROM {table} f WHERE f.image_id = i.id AND f.digest = i.sha256
+    AND f.model_key = ? AND f.state = 'done'
+)"""
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceProgress:
+    id: int
+    status: str
+    total: int
+    processed: int
+    errors: int
+    device: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Result:
+    row: sqlite3.Row
+    labels: list[TagSuggestion]
+    uncertain: bool
+    error: str | None = None
+
+
+class InferenceJob:
+    def __init__(
+        self, conn: sqlite3.Connection, options: AiOptions, bundle: Bundle, control: ScanControl,
+        report: Callable[[InferenceProgress], None], log: Callable[[str], None],
+        model_factory=WdModel, *, ratings_only=False,
+    ):
+        self.conn = conn
+        self.options = options
+        self.bundle = bundle
+        self.control = control
+        self.report = report
+        self.log = log
+        self.model_factory = model_factory
+        self.key = bundle.key(options)
+        self.source = bundle.source
+        self.batch = 1 if self.source == PIXAI_SOURCE else self.options.batch
+        self.table = INFERENCE_TABLES[self.source]
+        self.ratings_only = ratings_only
+        self.session_source = RATING_SESSION if ratings_only else self.source
+        if ratings_only:
+            if self.source != PIXAI_SOURCE:
+                raise ValueError("La clasificación de contenido requiere PixAI v1.0.")
+            self.pending = f"""{ACTIVE_IMAGES} AND i.location_detached=0
+                AND i.location_id IN (SELECT id FROM locations WHERE role='destination')
+                AND {EFFECTIVE_RATING} IS NULL"""
+            self.pending_args = ()
+        else:
+            self.pending = PENDING.format(table=self.table)
+            self.pending_args = (self.key,)
+        self.device = ""
+
+    def _start(self, resume: bool) -> sqlite3.Row:
+        with self.conn:
+            if resume:
+                row = latest_session(self.conn, self.session_source)
+                if row is None or row["status"] == "complete":
+                    raise ValueError("No hay una sesión de etiquetado que reanudar.")
+                if row["model_key"] != self.key:
+                    raise ValueError("Cambiaron el modelo o los umbrales. Inicia una sesión nueva.")
+                session_id = row["id"]
+                self.conn.execute("UPDATE tag_sessions SET status = 'running' WHERE id = ?", (session_id,))
+            else:
+                row = self.conn.execute(
+                    f"SELECT COUNT(*), COALESCE(MAX(i.id), 0) FROM images i WHERE {self.pending}",
+                    self.pending_args,
+                ).fetchone()
+                session_id = self.conn.execute(
+                    """INSERT INTO tag_sessions(status, model_key, max_id, total, model_source)
+                       VALUES ('running', ?, ?, ?, ?)""", (self.key, row[1], row[0], self.session_source),
+                ).lastrowid
+        return latest_session(self.conn, self.session_source)
+
+    def _status(self, status: str):
+        with self.conn:
+            self.conn.execute(
+                "UPDATE tag_sessions SET status = ? WHERE id = ?", (status, self.session_id)
+            )
+        self._report()
+
+    def _report(self):
+        row = self.conn.execute("SELECT * FROM tag_sessions WHERE id = ?", (self.session_id,)).fetchone()
+        self.report(InferenceProgress(
+            row["id"], row["status"], row["total"], row["processed"], row["errors"], self.device
+        ))
+
+    def _rows(self, last_id: int, max_id: int):
+        return self.conn.execute(
+            f"""SELECT i.* FROM images i WHERE i.id > ? AND i.id <= ? AND {self.pending}
+                ORDER BY i.id LIMIT ?""",
+            (last_id, max_id, *self.pending_args, self.batch),
+        ).fetchall()
+
+    def _save_labels(self, image_id, labels):
+        for label in labels:
+            lookup = ensure_tag if is_rating_prediction(label) else resolve_tag
+            tag_id = lookup(self.conn, label.kind, label.name)
+            self.conn.execute(
+                """INSERT INTO image_tags VALUES (?,?,?,?)
+                   ON CONFLICT DO UPDATE SET confidence = max(confidence, excluded.confidence)""",
+                (image_id, tag_id, self.source, label.confidence),
+            )
+            self.conn.execute(
+                """INSERT OR IGNORE INTO tag_provenance VALUES (?,?,?,?,CURRENT_TIMESTAMP)""",
+                (image_id, tag_id, self.source, MODEL_VERSIONS[self.source]),
+            )
+
+    def _flush(self, results: list[Result]):
+        if not results:
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            errors = 0
+            for result in results:
+                image_id, digest = result.row["id"], result.row["sha256"]
+                current = self.conn.execute(
+                    "SELECT 1 FROM images WHERE id = ? AND sha256 = ? AND present = 1",
+                    (image_id, digest),
+                ).fetchone()
+                if not current:
+                    continue
+                if result.error:
+                    errors += 1
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO tag_errors VALUES (?,?,?)",
+                        (self.session_id, image_id, result.error),
+                    )
+                elif self.ratings_only:
+                    if rating_for(self.conn, image_id) is None:
+                        self._save_labels(image_id, filter(is_rating_prediction, result.labels))
+                else:
+                    self.conn.execute(
+                        "DELETE FROM image_tags WHERE image_id = ? AND source = ?",
+                        (image_id, self.source),
+                    )
+                    self._save_labels(image_id, result.labels)
+                if not self.ratings_only:
+                    self.conn.execute(
+                        f"""INSERT OR REPLACE INTO {self.table}
+                            VALUES (?,?,?,?,?,?)""", (
+                            image_id, digest, self.key, "error" if result.error else "done",
+                            int(result.uncertain), result.error,
+                        ),
+                    )
+            self.conn.execute(
+                """UPDATE tag_sessions SET total = max(total, processed + ?),
+                   processed = processed + ?, errors = errors + ?, last_id = ?
+                   WHERE id = ?""",
+                (len(results), len(results), errors, results[-1].row["id"], self.session_id),
+            )
+        for result in results:
+            if result.error:
+                self.log(f'{result.row["name"]} · {result.error}')
+        results.clear()
+
+    def run(self, resume: bool = False):
+        session = self._start(resume)
+        self.session_id = session["id"]
+        current_id, max_id = session["last_id"], session["max_id"]
+        self._report()
+        results: list[Result] = []
+        model = None
+
+        def check():
+            was_paused = False
+
+            def on_pause():
+                nonlocal was_paused
+                was_paused = True
+                self._flush(results)
+                self._status("paused")
+
+            self.control.checkpoint(on_pause)
+            if was_paused:
+                self._status("running")
+
+        try:
+            while rows := self._rows(current_id, max_id):
+                check()
+                if model is None:
+                    model = self.model_factory(self.bundle, self.options)
+                    self.device = model.device
+                    self._report()
+                for row in rows:
+                    check()
+                    try:
+                        labels, uncertain = model.predict(
+                            Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS)
+                        )
+                        results.append(Result(row, labels, uncertain))
+                    except ModelUnavailable:
+                        raise
+                    except Exception as error:
+                        results.append(Result(row, [], True, str(error) or type(error).__name__))
+                    self.device = model.device
+                    current_id = row["id"]
+                self._flush(results)
+                self._report()
+            self.control.check_cancel()
+            self._status("complete")
+        except ScanCancelled:
+            self._flush(results)
+            self._status("cancelled")
+        except ModelUnavailable:
+            self._flush(results)
+            self._status("interrupted")
+            raise
+        except Exception:
+            self._status("interrupted")
+            raise
+        finally:
+            if model is not None and hasattr(model, "close"):
+                model.close()
+
+
+def latest_session(conn: sqlite3.Connection, source: str = AI_SOURCE):
+    return conn.execute(
+        "SELECT * FROM tag_sessions WHERE model_source = ? ORDER BY id DESC LIMIT 1", (source,)
+    ).fetchone()

@@ -1,0 +1,213 @@
+from contextlib import closing
+from sqlite3 import Error as SqlError
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QAbstractItemView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton,
+    QToolButton, QVBoxLayout, QWidget,
+)
+
+from .content_rating import LEVELS, rating_for, set_rating
+from .database import connect
+from .library_widgets import tag_button
+from .tagging import normalized_tag
+from .tag_store import (
+    KIND_NAMES, MODEL_NAMES, confirm_label, edit_label, labels_for, needs_review, remove_label, set_review,
+)
+
+
+class LabelDialog(QDialog):
+    def __init__(self, parent=None, label=None):
+        super().__init__(parent)
+        self.setWindowTitle("Editar etiqueta" if label else "Añadir etiqueta")
+        layout = QFormLayout(self)
+        self.kind = QComboBox()
+        for key, label_text in KIND_NAMES.items():
+            self.kind.addItem(label_text, key)
+        self.kind.setCurrentIndex(self.kind.findData(label.kind if label else "visual"))
+        self.name = QLineEdit(label.name if label else "")
+        self.name.setMaxLength(240)
+        self.name.setPlaceholderText("blue_eyes")
+        layout.addRow("Categoría", self.kind)
+        layout.addRow("Etiqueta", self.name)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+        self.name.setFocus()
+
+
+class TagEditor(QWidget):
+    changed = Signal()
+    search_tag = Signal(str)
+
+    def __init__(self, database, parent=None, *, content_rating=False):
+        super().__init__(parent)
+        self.database = database
+        self.content_rating = content_rating
+        self.entry = None
+        self.pending = False
+        self.active_tags = set()
+        self.buttons = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        if self.content_rating:
+            self.rating_label = QLabel("Sin clasificar")
+            self.rating_label.setWordWrap(True)
+            layout.addWidget(self.rating_label)
+            self.rating_button = QPushButton("Cambiar clasificación…")
+            self.rating_button.setToolTip("Elige una clasificación manual o recupera la predicción guardada de PixAI.")
+            menu = QMenu(self.rating_button)
+            menu.setToolTipsVisible(True)
+            for code, label in LEVELS.items():
+                action = menu.addAction(label)
+                action.triggered.connect(lambda _, level=code: self._set_rating(level))
+            menu.addSeparator()
+            self.reset_rating = menu.addAction("Restablecer automática")
+            self.reset_rating.setToolTip("Quita la corrección manual y vuelve a usar la predicción de PixAI.")
+            self.reset_rating.triggered.connect(lambda: self._set_rating(None))
+            self.rating_button.setMenu(menu)
+            layout.addWidget(self.rating_button)
+
+        heading = QLabel("Etiquetas")
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
+        self.labels = QListWidget()
+        self.labels.setAccessibleName("Etiquetas de la imagen")
+        self.labels.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.labels.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(self.labels, 1)
+
+        first = QHBoxLayout()
+        self.add_button = QPushButton("Añadir")
+        self.add_button.setToolTip("Añade una etiqueta manual a la imagen abierta.")
+        first.addWidget(self.add_button)
+        first.addStretch()
+        self.add_button.clicked.connect(lambda: self._edit(None))
+        layout.addLayout(first)
+
+        self.review = QPushButton("Marcar para revisión")
+        self.review.setToolTip("Cambia el estado de revisión de las etiquetas de esta imagen.")
+        self.review.clicked.connect(self._toggle_review)
+        layout.addWidget(self.review)
+        self._sync()
+
+    def set_active_tags(self, active):
+        self.active_tags = active
+        for label, button in self.buttons:
+            name = normalized_tag(label.name)
+            button.setChecked(
+                (False, None, name) in active or (False, label.kind, name) in active
+            )
+
+    def _tag_menu(self, label, anchor):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        edit = menu.addAction("Editar etiqueta")
+        edit.setToolTip("Corrige el nombre o la categoría de la etiqueta.")
+        remove = menu.addAction("Quitar etiqueta")
+        remove.setToolTip("Oculta la etiqueta de esta imagen.")
+        confirm = menu.addAction("Confirmar etiqueta")
+        confirm.setToolTip("Guarda la etiqueta como confirmada manualmente.")
+        confirm.setEnabled(not label.manual)
+        picked = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        if picked is edit:
+            self._edit(label)
+        elif picked is remove:
+            self._apply(lambda conn: remove_label(conn, self.entry.id, label.id))
+        elif picked is confirm:
+            self._apply(lambda conn: confirm_label(conn, self.entry.id, label.id))
+
+    def set_entry(self, entry):
+        self.entry = entry
+        self._refresh()
+
+    def _refresh(self):
+        self.labels.clear()
+        self.buttons.clear()
+        self.pending = False
+        rating = None
+        if self.entry is not None:
+            try:
+                with closing(connect(self.database)) as conn:
+                    entries = labels_for(conn, self.entry.id)
+                    self.pending = needs_review(conn, self.entry.id)
+                    if self.content_rating:
+                        rating = rating_for(conn, self.entry.id)
+                for label in entries:
+                    row = QWidget()
+                    line = QHBoxLayout(row)
+                    line.setContentsMargins(1, 1, 1, 1)
+                    line.setSpacing(4)
+                    button = tag_button(label.name if len(label.name) <= 28 else label.name[:26] + "…")
+                    button.setCheckable(True)
+                    button.setAccessibleName(f"Buscar {label.name}")
+                    sources = [MODEL_NAMES.get(source, source) for source, _, _, _ in label.origins]
+                    if label.manual:
+                        sources.insert(0, "Confirmada")
+                    button.setToolTip("\n".join([label.name, KIND_NAMES[label.kind], *sources]))
+                    button.clicked.connect(lambda _, value=label.name: self.search_tag.emit(value))
+                    more = QToolButton()
+                    more.setText("⋯")
+                    more.setToolTip("Abre las acciones para gestionar esta etiqueta.")
+                    more.setAccessibleName(f"Gestionar etiqueta {label.name}")
+                    more.clicked.connect(lambda _, value=label, anchor=more: self._tag_menu(value, anchor))
+                    line.addWidget(button, 1)
+                    line.addWidget(more)
+                    item = QListWidgetItem()
+                    item.setSizeHint(row.sizeHint())
+                    self.labels.addItem(item)
+                    self.labels.setItemWidget(item, row)
+                    self.buttons.append((label, button))
+                self.set_active_tags(self.active_tags)
+            except (OSError, ValueError, SqlError) as error:
+                self.labels.addItem(f"No se pudieron cargar etiquetas. {error}")
+        if self.content_rating:
+            manual = rating is not None and rating.source == "manual"
+            self.reset_rating.setEnabled(manual)
+            if rating is None:
+                self.rating_label.setText("Sin clasificar")
+            else:
+                source = "Manual" if manual else MODEL_NAMES[rating.source]
+                self.rating_label.setText(f"{LEVELS[rating.code]} · {source}")
+        self.review.setText("Marcar como revisada" if self.pending else "Marcar para revisión")
+        self._sync()
+
+    def _sync(self):
+        self.add_button.setEnabled(self.entry is not None)
+        self.review.setEnabled(self.entry is not None)
+        if self.content_rating:
+            self.rating_button.setEnabled(self.entry is not None)
+
+    def _set_rating(self, code):
+        if self.entry is not None:
+            entry = self.entry
+            self._apply(lambda conn: set_rating(conn, entry.id, entry.digest, code))
+
+    def _apply(self, mutation):
+        try:
+            with closing(connect(self.database)) as conn:
+                mutation(conn)
+        except Exception as error:
+            QMessageBox.warning(self, "Etiquetas", str(error))
+            return
+        self._refresh()
+        self.changed.emit()
+
+    def _edit(self, label):
+        if self.entry is None:
+            return
+        dialog = LabelDialog(self, label)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._apply(lambda conn: edit_label(
+            conn, self.entry.id, dialog.kind.currentData(), dialog.name.text(),
+            label.id if label else None,
+        ))
+
+    def _toggle_review(self):
+        self._apply(lambda conn: set_review(conn, self.entry.id, self.entry.digest, self.pending))

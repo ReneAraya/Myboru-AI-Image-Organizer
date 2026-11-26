@@ -1,0 +1,980 @@
+from contextlib import closing
+from pathlib import Path
+from sqlite3 import Error as SqlError
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from . import locations as storage
+from . import organization as org
+from .background import TaskPool, submit
+from .database import connect
+from .groups_ui import GroupsDialog
+from .library_widgets import TileGrid, grid_footer
+from .file_ui import ORGANIZATION_BATCH
+from .viewer import Viewer
+
+
+USER = Qt.ItemDataRole.UserRole
+ACCEPTED = QDialog.DialogCode.Accepted
+YES = QMessageBox.StandardButton.Yes
+
+
+def button(text, action, layout):
+    widget = QPushButton(text)
+    widget.clicked.connect(action)
+    layout.addWidget(widget)
+    return widget
+
+
+def plain_label(text=""):
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
+
+
+class SeriesList(QListWidget):
+    dropped = Signal(object)
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.setDropIndicatorShown(True)
+
+    def dragEnterEvent(self, event):
+        if event.source() is self.source:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.source() is self.source and self.itemAt(event.position().toPoint()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        if event.source() is self.source and item is not None:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.dropped.emit(item.data(USER))
+        else:
+            event.ignore()
+
+
+class SeriesDialog(QDialog):
+    def __init__(self, database, parent, *, initial="", manage=False, filter_only=False):
+        super().__init__(parent)
+        self.database, self.manage = database, manage
+        self.filter_only = filter_only
+        self.series = None
+        title = "Etiqueta activa" if filter_only else "Administrar animes y carpetas" if manage else "Elegir anime"
+        self.setWindowTitle(title)
+        self.resize(530, 390)
+        layout = QVBoxLayout(self)
+        self.input = QLineEdit(initial)
+        self.input.setPlaceholderText("Buscar por nombre o alias")
+        self.input.setMaxLength(240)
+        layout.addWidget(self.input)
+        self.results = QListWidget()
+        layout.addWidget(self.results, 1)
+        if not filter_only:
+            fields = QFormLayout()
+            self.folder = QLineEdit()
+            self.folder.setPlaceholderText("Usar el nombre del anime")
+            self.folder.setMaxLength(100)
+            fields.addRow("Carpeta individual", self.folder)
+            self.aliases = QLineEdit()
+            self.aliases.setPlaceholderText("Separados por comas")
+            self.aliases.setMaxLength(2200)
+            fields.addRow("Alias de organización", self.aliases)
+            layout.addLayout(fields)
+        self.message = plain_label()
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        actions = QHBoxLayout()
+        take_label = "Aplicar filtro" if filter_only else "Guardar carpeta y alias" if manage else "Elegir anime"
+        self.take = button(take_label, self._take, actions)
+        self.take.setToolTip("Filtra las propuestas por la etiqueta elegida." if filter_only else
+                             "Guarda la selección de anime o los cambios del catálogo.")
+        self.take.setAutoDefault(False)
+        if not filter_only:
+            self.create = button("Crear anime", self._create, actions)
+            self.create.setToolTip("Crea una entrada de anime con el nombre y la carpeta indicados.")
+            self.create.setAutoDefault(False)
+        cancel = button("Cancelar", self.reject, actions)
+        cancel.setAutoDefault(False)
+        cancel.setToolTip("Cierra el selector y conserva los datos actuales.")
+        layout.addLayout(actions)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(140)
+        self.timer.timeout.connect(self._query)
+        self.input.textChanged.connect(lambda _: self.timer.start())
+        self.input.returnPressed.connect(self._query)
+        self.results.currentItemChanged.connect(self._selected)
+        self.results.itemDoubleClicked.connect(lambda _: self._take())
+        self._query()
+
+    def _db(self, work):
+        with closing(connect(self.database)) as conn:
+            return work(conn)
+
+    def _query(self):
+        text = self.input.text()
+        self.message.clear()
+        if not self.filter_only:
+            self.folder.clear()
+            self.aliases.clear()
+
+        def lookup(conn):
+            return (org.search_series(conn, text, exact=True, tagged=self.filter_only),
+                    org.search_series(conn, text, tagged=self.filter_only))
+
+        exact, suggestions = self._db(lookup)
+        self.results.clear()
+        for series in dict.fromkeys((*exact, *suggestions)):
+            item = QListWidgetItem(series.name if self.filter_only else f"{series.name}  ·  {series.folder}")
+            item.setData(USER, series)
+            self.results.addItem(item)
+        if len(exact) == 1:
+            self.results.setCurrentRow(0)
+        elif len(exact) > 1:
+            self.message.setText("El alias coincide con varios animes. Elige el correcto.")
+        self.take.setEnabled(self.results.currentItem() is not None)
+        if not self.filter_only:
+            self.create.setEnabled(bool(org.normalized_tag(text)) and not exact)
+
+    def _selected(self, item, _):
+        self.take.setEnabled(item is not None)
+        if item is None or self.filter_only:
+            return
+        series = item.data(USER)
+        def lookup(conn):
+            folder = conn.execute("SELECT folder FROM anime_folders WHERE tag_id=?", (series.id,)).fetchone()
+            aliases = conn.execute(
+                "SELECT name_key FROM anime_aliases WHERE tag_id=? ORDER BY name_key", (series.id,),
+            ).fetchall()
+            return folder[0] if folder else series.folder, aliases
+
+        folder, aliases = self._db(lookup)
+        self.folder.setText(folder)
+        self.aliases.setText(", ".join(org.anime_name(row[0]) for row in aliases))
+
+    def _take(self):
+        item = self.results.currentItem()
+        if item is None:
+            return
+        series = item.data(USER)
+        if self.manage:
+            self._store(series.name, series.id)
+        else:
+            self.series = series
+            self.accept()
+
+    def _create(self):
+        self._store(self.input.text(), None)
+
+    def _store(self, name, tag_id):
+        aliases = tuple(word.strip() for word in self.aliases.text().split(",") if word.strip())
+        try:
+            self.series = self._db(lambda conn: org.save_series(conn, name, self.folder.text(), aliases, tag_id))
+        except (ValueError, OSError) as error:
+            self.message.setText(str(error))
+            return
+        self.accept()
+
+
+class CandidateButton(QPushButton):
+    filter_requested = Signal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            if self.rect().contains(event.position().toPoint()):
+                self.filter_requested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class OrganizationPane(QWidget):
+    labels_changed = Signal()
+    idle = Signal()
+    availability_changed = Signal(bool)
+
+    def __init__(self, paths, cache, sizes, actions, can_edit, context_menu, *, open_locations):
+        super().__init__()
+        self.paths, self.cache, self.sizes = paths, cache, sizes
+        self.actions, self.can_edit = actions, can_edit
+        self.context_menu = context_menu
+        self.open_locations = open_locations
+        self.pool, self.views = TaskPool(self), TaskPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.views.setMaxThreadCount(1)
+        self.generation = self.navigation = 0
+        self.index = 0
+        self._page_size = self._displayed_size = None
+        self.counts = None
+        self.active_tag = None
+        self.current = None
+        self._analyzing = self._querying = False
+        self._dots = 0
+        self.activity_timer = QTimer(self, interval=350)
+        self.activity_timer.timeout.connect(self._animate_activity)
+        self.recycling_view = False
+        self.writing = self.closed = False
+        self.suggestion_timer = QTimer(self)
+        self.suggestion_timer.setSingleShot(True)
+        self.suggestion_timer.setInterval(160)
+        self.suggestion_timer.timeout.connect(self._load_drop_targets)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 11, 12, 10)
+        outer.setSpacing(9)
+        outer.addLayout(self._organize_controls())
+
+        filters = QHBoxLayout()
+        self.state_filter = QComboBox()
+        self.state_filter.setToolTip("Filtra las propuestas por estado de identificación.")
+        self.state_filter.addItem("Todos los estados", None)
+        for state, label in enumerate(org.STATE_LABELS):
+            self.state_filter.addItem(label, state)
+        self.state_filter.setAccessibleName("Estado de identificación")
+        self.state_filter.currentIndexChanged.connect(self._state_changed)
+        filters.addWidget(self.state_filter)
+        tag_label = plain_label("Etiqueta activa")
+        self.active_tag_button = button("Todas", self._choose_active_tag, filters)
+        tag_label.setBuddy(self.active_tag_button)
+        filters.insertWidget(1, tag_label)
+        self.clear_active_tag = button("Limpiar", lambda: self._set_active_tag(None), filters)
+        self.clear_active_tag.setToolTip("Quita la etiqueta activa y conserva el filtro de estado.")
+        self.clear_active_tag.setAccessibleName("Limpiar etiqueta activa")
+        self.clear_active_tag.setEnabled(False)
+        self.active_tag_button.setAccessibleName("Etiqueta activa · Todas")
+        self.active_tag_button.setToolTip("Filtra las imágenes pendientes que contienen la etiqueta elegida.")
+        button("Analizar etiquetas", self._analyze, filters).setToolTip("Actualiza las propuestas a partir de las etiquetas ya guardadas.")
+        filters.addStretch()
+        self.show_drop = QPushButton("Clasificar por arrastre")
+        self.show_drop.setToolTip("Muestra los destinos de anime para clasificar imágenes arrastrando la selección.")
+        self.show_drop.setCheckable(True)
+        self.show_drop.toggled.connect(self._toggle_drop)
+        filters.addWidget(self.show_drop)
+        outer.addLayout(filters)
+        self.summary = plain_label()
+        self.summary.setWordWrap(True)
+        outer.addWidget(self.summary)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._grid_page())
+        self.viewer = Viewer(paths.database, self.views)
+        self.viewer.back.connect(self._back)
+        self.viewer.move.connect(self._navigate)
+        self.viewer.tags_changed.connect(self._viewer_tags_changed)
+        self.viewer.context_at.connect(self._menu)
+        self.stack.addWidget(self.viewer)
+        outer.addWidget(self.stack, 1)
+        self.candidate_area = QScrollArea()
+        self.candidate_area.setWidgetResizable(True)
+        self.candidate_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.candidate_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.candidate_area.setFixedHeight(46)
+        self.candidate_area.setAccessibleName("Candidatos para la selección")
+        self.candidate_area.hide()
+        outer.addWidget(self.candidate_area)
+        self.status = plain_label()
+        self.status.setWordWrap(True)
+        self.activity = plain_label()
+        self.activity.setMinimumWidth(155)
+        policy = self.activity.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.activity.setSizePolicy(policy)
+        self.activity.hide()
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.activity)
+        outer.addLayout(status_row)
+
+    def _db(self, work):
+        with closing(connect(self.paths.database)) as conn:
+            return work(conn)
+
+    def _organize_controls(self):
+        layout = QVBoxLayout()
+        root_row = QHBoxLayout()
+        root_row.addWidget(plain_label("Carpeta raíz"))
+        self.root = QLineEdit(str(self._destination() or ""))
+        self.root.setReadOnly(True)
+        self.root.setPlaceholderText("Destino por configurar")
+        self.root.setAccessibleName("Carpeta raíz configurada")
+        root_row.addWidget(self.root, 1)
+        button("Cambiar ubicación…", self.open_locations, root_row).setToolTip("Abre Ubicaciones para elegir la carpeta raíz de organización.")
+        tools = QPushButton("Herramientas")
+        tools.setToolTip("Abre la preparación de propuestas del filtro, el historial y la gestión de series.")
+        actions = QMenu(tools)
+        actions.setToolTipsVisible(True)
+        actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
+        actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
+        actions.addAction("Agrupar series…", self._groups).setToolTip("Asocia varias series a una carpeta física compartida.")
+        actions.addAction("Umbrales de identificación…", self._edit_thresholds).setToolTip("Ajusta la confianza mínima para las propuestas y candidatas.")
+        actions.addAction("Historial de movimientos…", self.actions.history).setToolTip("Consulta las operaciones registradas y el resultado de cada archivo.")
+        tools.setMenu(actions)
+        root_row.addWidget(tools)
+        undo = QPushButton("Deshacer…")
+        undo.setToolTip("Elige si quieres revertir un movimiento o una clasificación manual.")
+        menu = QMenu(undo)
+        menu.setToolTipsVisible(True)
+        menu.addAction("Último movimiento…", self.actions.undo).setToolTip("Revisa el último movimiento pendiente de revertir.")
+        menu.addAction("Última clasificación…", self._undo_classification).setToolTip("Revierte la última asignación manual de anime.")
+        undo.setMenu(menu)
+        root_row.addWidget(undo)
+        layout.addLayout(root_row)
+        return layout
+
+    def _grid_page(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        gallery = QHBoxLayout()
+        self.grid = TileGrid(self.cache, self.sizes, drag=True)
+        self.grid.setAccessibleName("Imágenes pendientes de mover")
+        self.grid.itemActivated.connect(lambda item: self._open(item.data(USER)))
+        self.grid.selection_changed.connect(self._details)
+        self.grid.capacity_changed.connect(self._resize_page)
+        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._grid_menu)
+        grid_column = QVBoxLayout()
+        grid_column.addWidget(self.grid, 1)
+        self.thumbnail_size = self.sizes.controls()
+        self.prev_page = QPushButton("←")
+        self.prev_page.setAccessibleName("Página anterior")
+        self.prev_page.setToolTip("Abre la página anterior de las propuestas filtradas.")
+        self.prev_page.clicked.connect(lambda: self.refresh(self.index - 1, reuse_counts=True))
+        self.page_label = plain_label()
+        self.next_page = QPushButton("→")
+        self.next_page.setAccessibleName("Página siguiente")
+        self.next_page.setToolTip("Abre la siguiente página de las propuestas filtradas.")
+        self.next_page.clicked.connect(lambda: self.refresh(self.index + 1, reuse_counts=True))
+        grid_column.addLayout(grid_footer(self.thumbnail_size, self.prev_page, self.page_label, self.next_page))
+        gallery.addLayout(grid_column, 1)
+        self.drop_panel = QWidget()
+        drop = QVBoxLayout(self.drop_panel)
+        drop.setContentsMargins(0, 0, 0, 0)
+        drop.addWidget(plain_label("Arrastra imágenes a un anime"))
+        self.drop_search = QLineEdit()
+        self.drop_search.setPlaceholderText("Buscar destinos")
+        self.drop_search.setMaxLength(240)
+        self.drop_search.textChanged.connect(lambda _: self.suggestion_timer.start())
+        drop.addWidget(self.drop_search)
+        self.drop_list = SeriesList(self.grid)
+        self.drop_list.setMaximumWidth(220)
+        self.drop_list.dropped.connect(lambda series: self._assign(series=series))
+        drop.addWidget(self.drop_list, 1)
+        self.drop_panel.hide()
+        gallery.addWidget(self.drop_panel)
+        layout.addLayout(gallery, 1)
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        self.detail.setPlaceholderText("Selecciona una imagen para ver la propuesta y el destino.")
+        self.detail.setMaximumBlockCount(9)
+        self.detail.setFixedHeight(95)
+        self.detail.hide()
+        layout.addWidget(self.detail)
+        row = QHBoxLayout()
+        self.selection_count = plain_label()
+        row.addWidget(self.selection_count)
+        row.addStretch()
+        details = QPushButton("Detalles")
+        details.setToolTip("Muestra la ruta, la propuesta y los avisos de la imagen seleccionada.")
+        details.setCheckable(True)
+        details.toggled.connect(self.detail.setVisible)
+        row.addWidget(details)
+        button("Asignar anime…", self._assign, row).setToolTip("Elige el anime con el que quieres clasificar las imágenes seleccionadas.")
+        self.manual_move = button("Mover", self._move_selected, row)
+        self.manual_move.setToolTip("Mueve las imágenes seleccionadas a la carpeta que elijas.")
+        self.manual_move.setEnabled(False)
+        self.approve = button("Aprobar propuestas", self._apply, row)
+        self.approve.setToolTip("Revisa las propuestas de organización y permite confirmar el movimiento de las imágenes seleccionadas.")
+        self.approve.setEnabled(False)
+        layout.addLayout(row)
+        return widget
+
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._load_drop_targets()
+        self.refresh()
+
+    def invalidate(self):
+        if self.isVisible() and not self.writing:
+            self.refresh()
+            self._load_drop_targets()
+
+    def busy(self):
+        return self.writing or self.grid.busy() or any(
+            pool.activeThreadCount() for pool in (self.pool, self.views)
+        )
+
+    def stop(self):
+        self.closed = True
+        self._analyzing = self._querying = False
+        self._sync_activity()
+        self.viewer.release()
+        self.grid.cancel_thumbnails()
+
+    def _error(self, message):
+        if not self.closed:
+            self.status.setText(message)
+
+    def _destination(self):
+        return self._db(storage.destination)
+
+    def location_changed(self):
+        if self.closed:
+            return
+        target = self._destination()
+        self.root.setText(str(target or ""))
+        picked = tuple(self.grid.selected)
+        if picked:
+            submit(self.pool, lambda: self._db(lambda conn: storage.visible_selection(conn, picked, "source")),
+                   lambda current: self.grid.forget(set(picked) - current), self._error)
+        self.invalidate()
+
+    def _state_changed(self):
+        self.show_drop.setChecked(self.state_filter.currentData() == org.UNKNOWN)
+        self._refresh_filters()
+
+    def _choose_active_tag(self):
+        dialog = SeriesDialog(self.paths.database, self, filter_only=True)
+        if dialog.exec() == ACCEPTED:
+            self._set_active_tag(dialog.series)
+
+    def _set_active_tag(self, series):
+        if series == self.active_tag:
+            return
+        self.active_tag = series
+        title = series.name if series else "Todas"
+        self.active_tag_button.setAccessibleName(f"Etiqueta activa · {title}")
+        self.active_tag_button.setToolTip(f"Filtra las imágenes pendientes por etiqueta. Filtro actual · {title}")
+        self.active_tag_button.setText(title if len(title) <= 26 else title[:25] + "…")
+        self.clear_active_tag.setEnabled(series is not None)
+        self._refresh_filters()
+
+    def _refresh_filters(self):
+        self.grid.clear_picks()
+        if self.recycling_view:
+            self._navigate(True, after_recycle=True)
+        else:
+            self.navigation += 1
+            self.refresh(reuse_counts=True)
+
+    def _toggle_drop(self, visible):
+        self.drop_panel.setVisible(visible)
+        if visible:
+            self._load_drop_targets()
+
+    def _edit_thresholds(self):
+        if not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        config = self._db(org.settings)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Umbrales de identificación")
+        form = QFormLayout(dialog)
+        fields = []
+        for label, column in (("Confianza para identificar", "confidence"),
+                              ("Confianza mínima para sugerir", "candidate")):
+            spin = QDoubleSpinBox()
+            spin.setRange(0, 100)
+            spin.setSuffix(" %")
+            spin.setValue(config[column] * 100)
+            form.addRow(label, spin)
+            fields.append(spin)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setText("Guardar y analizar")
+        save.setToolTip("Guarda los umbrales y recalcula las propuestas con las etiquetas existentes.")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() == ACCEPTED:
+            self._analyze(tuple(field.value() / 100 for field in fields))
+
+    def _animate_activity(self):
+        base = "Analizando etiquetas" if self._analyzing else "Consultando etiquetas"
+        self._dots = self._dots % 3 + 1
+        self.activity.setText(base + "." * self._dots)
+
+    def _sync_activity(self):
+        running = self._analyzing or self._querying
+        self.activity.setVisible(running)
+        if running:
+            self._animate_activity()
+            if not self.activity_timer.isActive():
+                self.activity_timer.start()
+        else:
+            self.activity_timer.stop()
+            self._dots = 0
+
+    def _analyze(self, thresholds=None):
+        def work(conn):
+            if thresholds:
+                org.save_thresholds(conn, *thresholds)
+            return org.analyze(conn)
+
+        def ready(_):
+            self._analyzing = False
+            self.status.setText("Análisis actualizado. Revisa y aprueba las propuestas que quieras organizar.")
+            self.refresh(0)
+
+        def failed(message):
+            self._analyzing = False
+            self._sync_activity()
+            self._error(f"No se pudieron analizar las etiquetas. {message}")
+
+        if self._write(work, ready, failed=failed):
+            self._analyzing = True
+            self._sync_activity()
+
+    def _write(self, work, ready, *, failed=None):
+        if self.closed or self.writing or not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        self.writing = True
+
+        def completed(payload, call):
+            self.writing = False
+            if not self.closed:
+                call(payload)
+            self.idle.emit()
+
+        submit(self.pool, lambda: self._db(work), lambda payload: completed(payload, ready),
+               lambda error: completed(error, failed or self._error))
+        return True
+
+    def _filters(self):
+        return {
+            "state": self.state_filter.currentData(),
+            "active_tag": self.active_tag.id if self.active_tag else None,
+        }
+
+    def _resize_page(self, capacity):
+        if self.closed or capacity == self._page_size:
+            return
+        index = self.grid.page_for_capacity(self.index, self._displayed_size or capacity, capacity)
+        self._page_size = capacity
+        self.refresh(index, reuse_counts=True)
+
+    def refresh(self, index=None, *, reuse_counts=False):
+        if self.closed:
+            return
+        if self._page_size is None:
+            self._page_size = self.grid.visible_capacity() if self.grid.isVisible() else org.PAGE_SIZE
+        capacity = self._page_size
+        if not reuse_counts:
+            self.counts = None
+        counts = self.counts
+        self.generation += 1
+        token = self.generation
+        root, filters = self._destination(), self._filters()
+        index = self.index if index is None else index
+        anchor = self.current.entry.id if self.current and not self.recycling_view else None
+        picked = tuple(self.grid.selected)
+        self.grid.cancel_thumbnails()
+        self.grid.setEnabled(False)
+        self._querying = True
+        self._sync_activity()
+
+        def work(conn):
+            current = org.proposal_by_id(conn, anchor, root, **filters) if anchor is not None else None
+            changed = False
+            if current:
+                invalid, changed = storage.verify_entries(conn, (current.entry,))
+                if invalid:
+                    current = None
+            rows, total, position, updated = storage.checked_page(
+                conn, lambda: org.page(conn, index, root, size=capacity, **filters), lambda proposal: proposal.entry,
+            )
+            changed |= updated
+            totals = org.totals(conn) if counts is None or changed else counts
+            invalid = set(picked) - storage.visible_selection(conn, picked, "source")
+            return (rows, total, position), totals, current, changed, invalid
+
+        def ready(result):
+            page, counts, current, changed, invalid = result
+            if not self.closed and token == self.generation:
+                self.grid.forget(invalid)
+                if self.current and self.current.entry.id == anchor:
+                    if current is None:
+                        self._back()
+                    else:
+                        if current.entry != self.current.entry:
+                            self.viewer.open_entry(current.entry)
+                        self.current = current
+                self._results(page, counts, capacity)
+                self._querying = False
+                self._sync_activity()
+            if changed and not self.closed:
+                self.availability_changed.emit(True)
+            self.idle.emit()
+
+        def failed(message):
+            if not self.closed and token == self.generation:
+                self._querying = False
+                self._sync_activity()
+                self.grid.clear()
+                self.grid.setEnabled(True)
+                self._error(message)
+            self.idle.emit()
+
+        submit(self.pool, lambda: self._db(work), ready, failed)
+
+    def _results(self, page, counts, capacity):
+        rows, total, self.index = page
+        self._displayed_size = capacity
+        _, identified, to_identify, approved = counts
+        pending = identified + to_identify
+        label = "pendiente de mover" if pending == 1 else "pendientes de mover"
+        summary = f"{pending:,} {label} · {identified:,} identificadas · {approved:,} aprobadas"
+        self.counts = counts
+        if self.active_tag is not None or self.state_filter.currentData() is not None:
+            summary += f" · {total:,} con los filtros activos"
+        self.summary.setText(summary.replace(",", "."))
+        pages = max(1, (total + capacity - 1) // capacity)
+        self.page_label.setText(f"Página {self.index + 1} / {pages}")
+        self.prev_page.setEnabled(self.index > 0)
+        self.next_page.setEnabled(self.index + 1 < pages)
+        self.approve.setEnabled(bool(approved))
+        self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe)
+
+    @staticmethod
+    def _describe(proposal):
+        lines = [str(proposal.entry.path), org.STATE_LABELS[proposal.state]]
+        if proposal.anime:
+            lines.append(f"Anime propuesto · {proposal.anime.name}")
+        if proposal.candidates:
+            options = [OrganizationPane._candidate_label(candidate) for candidate in proposal.candidates]
+            lines.append("Candidatas · " + ", ".join(options))
+        if proposal.crossover:
+            lines.append("Posible crossover")
+        if proposal.destination:
+            lines.append(f"Destino · {proposal.destination}")
+        if proposal.issue:
+            lines.append(proposal.issue)
+        if proposal.excluded or proposal.approved:
+            lines.append("Excluida" if proposal.excluded else "Aprobada para vista previa")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _candidate_label(candidate):
+        if candidate.score is None:
+            return f"{candidate.name} · confirmada"
+        return f"{candidate.name} ({candidate.score:.0%})".replace("%", " %")
+
+    def _details(self):
+        selected = self._proposals()
+        count = len(selected)
+        self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
+        self.manual_move.setEnabled(bool(selected))
+        focus = self.current or self.grid.focused_payload()
+        if focus:
+            self.detail.setPlainText(self._describe(focus))
+        else:
+            self.detail.clear()
+        content = QWidget()
+        row = QHBoxLayout(content)
+        row.setContentsMargins(0, 0, 0, 0)
+        candidates = focus.candidates if focus else ()
+        for candidate in candidates:
+            chip = CandidateButton(self._candidate_label(candidate))
+            chip.setObjectName("tagButton")
+            chip.clicked.connect(lambda _, value=candidate: self._assign_candidate(value))
+            chip.setToolTip("Clic izquierdo para clasificar. Clic derecho para activar o quitar el filtro.")
+            chip.filter_requested.connect(lambda value=candidate: self._queue_candidate_filter(value))
+            row.addWidget(chip)
+        row.addStretch()
+        if previous := self.candidate_area.takeWidget():
+            previous.hide()
+            previous.deleteLater()
+        self.candidate_area.setWidget(content)
+        self.candidate_area.setVisible(bool(candidates))
+
+    def _queue_candidate_filter(self, candidate):
+        # Applying a filter rebuilds the candidate widgets after the mouse event has finished.
+        QTimer.singleShot(0, self, lambda: self._filter_candidate(candidate))
+
+    def _filter_candidate(self, candidate):
+        if self.closed:
+            return
+        try:
+            series = self._db(lambda conn: org.candidate_series(conn, candidate.key))
+        except (SqlError, OSError, ValueError) as error:
+            self._error(f"No se pudo activar la etiqueta. {error}")
+            return
+        if series:
+            selected = self.active_tag
+            self._set_active_tag(None if selected and selected.id == series.id else series)
+
+    def _assign_candidate(self, candidate):
+        series = self._db(lambda conn: org.candidate_series(conn, candidate.key))
+        if series is None:
+            series = self._choose(candidate.name)
+        if series:
+            self._assign(series=series, from_candidate=True)
+
+    def _choose(self, initial="", *, manage=False):
+        if not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return None
+        dialog = SeriesDialog(self.paths.database, self, initial=initial, manage=manage)
+        return dialog.series if dialog.exec() == ACCEPTED else None
+
+    def _manage(self):
+        if self._choose(manage=True):
+            self._analyze()
+
+    def _groups(self):
+        if not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        dialog = GroupsDialog(self.paths.database, self)
+        dialog.exec()
+        if dialog.changed:
+            self.refresh()
+        if dialog.review_group is not None:
+            if root := self._selected_root():
+                self.actions.reorganize_group(root, dialog.review_group)
+
+    def _load_drop_targets(self):
+        if not self.drop_panel.isVisible() or self.closed:
+            return
+        text = self.drop_search.text()
+        rows = self._db(lambda conn: org.search_series(conn, text))
+        self.drop_list.clear()
+        for series in rows:
+            item = QListWidgetItem(series.name)
+            item.setData(USER, series)
+            item.setToolTip(series.folder)
+            self.drop_list.addItem(item)
+
+    def _proposals(self):
+        if self.current is not None:
+            return (self.current,)
+        return tuple(self.grid.selected.values())
+
+    def _assign(self, _=False, *, series=None, entries=None, from_candidate=False):
+        if entries is None:
+            entries = tuple(proposal.entry for proposal in self._proposals())
+        if not entries:
+            self._error("Selecciona las imágenes que quieres asignar.")
+            return
+        if series is None:
+            proposals = self._proposals()
+            initial = proposals[0].anime.name if len(proposals) == 1 and proposals[0].anime else ""
+            series = self._choose(initial)
+        if series is None:
+            return
+        if (not from_candidate or len(entries) > 1) and QMessageBox.question(
+            self, "Confirmar anime", f"¿Asignar {series.name} a {len(entries)} imágenes y preparar su movimiento?",
+            YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != YES:
+            return
+
+        def ready(_):
+            self.status.setText(f"{len(entries)} imágenes confirmadas como {series.name}.")
+            self.labels_changed.emit()
+            if (self.state_filter.currentData() in (org.REVIEW, org.UNKNOWN) and self.current
+                    and any(e.id == self.current.entry.id for e in entries)):
+                self._navigate(True, after_assignment=True)
+            self.refresh()
+
+        def failed(message):
+            self._error(message)
+            self.availability_changed.emit(True)
+
+        self._write(lambda conn: org.assign(conn, entries, series), ready, failed=failed)
+
+    def _undo_classification(self):
+        if QMessageBox.question(
+            self, "Deshacer clasificación", "¿Revertir la última asignación confirmada de anime?",
+            YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != YES:
+            return
+
+        def ready(count):
+            self.status.setText(f"Clasificación revertida para {count} imágenes.")
+            self.labels_changed.emit()
+            self.refresh()
+
+        self._write(org.undo_classification, ready)
+
+    def _approve_filter(self):
+        root = self._selected_root()
+        if root is None:
+            return
+        filters = self._filters()
+
+        def confirm(count):
+            if not count:
+                self.status.setText("El filtro no contiene identificadas pendientes de aprobación.")
+                return
+            if QMessageBox.question(
+                self, "Aprobar identificadas del filtro",
+                f"¿Preparar el movimiento de {count} imágenes identificadas hacia {root}?",
+                YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            ) == YES:
+                self._write(lambda conn: org.bulk_approval(conn, root, apply=True, **filters), prepared)
+
+        def prepared(count):
+            self.status.setText(f"{count} imágenes aprobadas. Revisa el destino en la vista previa.")
+            self.refresh()
+
+        self._write(lambda conn: org.bulk_approval(conn, root, **filters), confirm)
+
+    def _selected_root(self):
+        target = self._db(lambda conn: next(
+            (item for item in storage.configured(conn) if item.role == "destination"), None,
+        ))
+        if target is None:
+            self._error("Configura una carpeta de destino en Ubicaciones.")
+            return None
+        if target.status != "available" and not target.create_on_move:
+            self._error(f"{storage.STATUS[target.status]} · {target.path}")
+            return None
+        return target.path
+
+    def _move_selected(self):
+        if proposals := self._proposals():
+            self.actions.move(tuple(proposal.entry.id for proposal in proposals))
+
+    def _apply(self):
+        if not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        root = self._selected_root()
+        if root is not None:
+            self.status.setText(f"La vista previa admite hasta {ORGANIZATION_BATCH} imágenes aprobadas por lote.")
+            self.actions.organize(root)
+
+    def _open(self, proposal):
+        self.recycling_view = False
+        self.navigation += 1
+        self.current = proposal
+        self.stack.setCurrentIndex(1)
+        self.viewer.open_entry(proposal.entry)
+        self.viewer.setFocus()
+        self._details()
+        if proposal.state != org.IDENTIFIED:
+            characters = self._db(lambda conn: org.characters(conn, proposal.entry.id))
+            self.status.setText("Personajes etiquetados · " + ", ".join(characters) if characters else "")
+
+    def _back(self):
+        self.recycling_view = False
+        self.navigation += 1
+        self.current = None
+        self.viewer.release()
+        self.stack.setCurrentIndex(0)
+        self.grid.setFocus()
+        self._details()
+
+    def _navigate(self, forward, *, after_assignment=False, after_recycle=False):
+        if self.recycling_view and not after_recycle:
+            return
+        anchor = self.current
+        if anchor is None:
+            row = self.grid.currentRow() + (1 if forward else -1)
+            if item := self.grid.item(max(0, row)):
+                self.grid.setCurrentItem(item)
+            elif forward and self.next_page.isEnabled():
+                self.refresh(self.index + 1, reuse_counts=True)
+            return
+        self.navigation += 1
+        token = self.navigation
+        root, filters = self._destination(), self._filters()
+
+        def lookup(conn):
+            def adjacent(direction):
+                return storage.checked_neighbor(
+                    conn, lambda candidate: org.neighbor(conn, (candidate or anchor).entry.id, direction, root, **filters),
+                    lambda proposal: proposal.entry, limit=None if after_recycle else 72,
+                )
+
+            proposal, changed = adjacent(forward)
+            if after_recycle and proposal is None:
+                proposal, updated = adjacent(False)
+                changed |= updated
+            return proposal, changed
+
+        def ready(result, error=None):
+            proposal, changed = result
+            if not self.closed and token == self.navigation:
+                if proposal:
+                    self._open(proposal)
+                elif after_assignment or after_recycle:
+                    self._back()
+                else:
+                    self.status.setText("No hay otra imagen en esa dirección.")
+                if error:
+                    self._error(error)
+            if after_recycle and not self.closed and not self.recycling_view and self.isVisible():
+                self.refresh()
+            if changed and not self.closed:
+                self.availability_changed.emit(not after_recycle)
+            self.idle.emit()
+
+        def failed(error):
+            if after_recycle:
+                ready((None, False), error)
+            else:
+                self._error(error)
+
+        submit(self.pool, lambda: self._db(lookup), ready, failed)
+
+    def _viewer_tags_changed(self):
+        self.labels_changed.emit()
+        self.status.setText("Actualiza el análisis para incorporar los cambios de etiquetas.")
+        if self.active_tag is not None:
+            self.refresh()
+
+    def _grid_menu(self, point):
+        item = self.grid.itemAt(point)
+        if item:
+            self._show_menu(item.data(USER), self.grid.viewport().mapToGlobal(point))
+
+    def _menu(self, point):
+        if self.current:
+            self._show_menu(self.current, point)
+
+    def _show_menu(self, proposal, point):
+        selected = tuple(p.entry.id for p in self._proposals())
+        menu = self.context_menu(
+            proposal.entry, ids=selected if proposal.entry.id in selected else (proposal.entry.id,),
+            opener=lambda: self._open(proposal),
+        )
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
+
+    def files_changed(self, ids, *, recycled=False):
+        self.grid.forget(ids)
+        if self.current and self.current.entry.id in ids:
+            if recycled:
+                self.generation += 1
+                self.recycling_view = True
+                self._navigate(True, after_recycle=True)
+                return
+            self._back()
+        if recycled:
+            if self.isVisible():
+                self.refresh()
+        else:
+            self.invalidate()

@@ -1,0 +1,1740 @@
+import os
+import subprocess
+import sys
+import time
+import unittest
+import winsound
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton
+
+from animelibrary import locations as storage
+from animelibrary import organization as org
+from animelibrary.ai_jobs import InferenceProgress
+from animelibrary.ai_model import AiOptions
+from animelibrary.ai_ui import AiSettingsPane
+from animelibrary.config import AppPaths, PROJECT_ROOT
+from animelibrary.database import Catalog, connect, initialize
+from animelibrary.files import read_image
+from animelibrary.file_ops import FileOperations
+from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
+from animelibrary.library_widgets import SELECTED_ROLE
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
+from animelibrary.style import DARK
+from animelibrary.ui import MainWindow
+
+
+class GuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        cls.app.setStyle("Fusion")
+        cls.app.setStyleSheet(DARK)
+
+    def setUp(self):
+        paths = AppPaths()
+        paths.prepare()
+        directory = self.enterContext(TemporaryDirectory(dir=paths.data, prefix="test-ui-"))
+        self.paths = AppPaths(Path(directory))
+        self.paths.prepare()
+        self.source = self.paths.project_root / "colección sintética"
+        self.source.mkdir()
+        initialize(self.paths.database)
+
+    def wait_for(self, predicate, reason):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail(reason() if callable(reason) else reason)
+
+    def _close_test_window(self, window):
+        window.close()
+        self.wait_for(lambda: not window.isVisible() and not window._busy(), "La ventana no cerró")
+
+    @staticmethod
+    def _right_release(button):
+        center = QPointF(button.rect().center())
+        event = QMouseEvent(QEvent.Type.MouseButtonRelease, center, center,
+                            Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+        button.mouseReleaseEvent(event)
+
+    def test_native_picker_adds_single_and_multiple_folders_and_restores_last_visit(self):
+        nested = self.source / "Subcarpeta"
+        nested.mkdir()
+        sibling = self.paths.project_root / "Otro origen"
+        sibling.mkdir()
+        last_visited = self.paths.project_root / "Última carpeta visitada"
+        last_visited.mkdir()
+        missing = self.paths.project_root / "Carpeta ausente"
+
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La ventana no terminó de cerrar")
+
+        self.addCleanup(close)
+        locations = window.locations
+        window.tabs.setCurrentWidget(locations)
+        self.assertFalse(hasattr(locations, "root_path"))
+        self.assertFalse(hasattr(locations, "add_path"))
+        self.assertFalse(locations.root_list.acceptDrops())
+        with patch("animelibrary.locations_ui.choose_source_folders", side_effect=[
+            ((self.source,), self.paths.project_root),
+            ((self.source, nested, missing, sibling), last_visited),
+            ((), nested),
+        ]) as picker:
+            locations.add_source.click()
+            self.wait_for(lambda: len(locations.sources) == 1 and locations.add_source.isEnabled(), locations.notice.text)
+            picker.assert_called_once_with(int(window.winId()), None)
+
+            with patch.object(locations, "_show_location_errors") as warned:
+                locations.add_source.click()
+                self.wait_for(lambda: warned.called, locations.notice.text)
+            errors = dict(warned.call_args.args[1])
+            self.assertIn("solapa", errors[nested])
+            self.assertIn("ya está configurada", errors[self.source])
+            self.assertIn(missing, errors)
+            self.assertCountEqual([row.path for row in locations.sources], [self.source, sibling])
+            self.assertEqual(picker.call_args.args[1], self.paths.project_root)
+            self.wait_for(locations.add_source.isEnabled, locations.notice.text)
+
+            locations.add_source.click()
+            self.assertEqual(picker.call_args.args[1], last_visited)
+            self.assertEqual(self.paths.load_source_picker_folder(), nested)
+            self.assertIsNone(window.scan_worker)
+
+        close()
+        reopened = MainWindow(self.paths, None)
+        self.assertCountEqual([row.path for row in reopened.locations.sources], [self.source, sibling])
+        self.assertEqual(reopened.locations.source_picker_folder, nested)
+        reopened.close()
+        self.wait_for(lambda: not reopened._busy(), "La segunda ventana no terminó de cerrar")
+
+    def test_content_filter_and_viewer_correction_without_input_automation(self):
+        for name, color in zip("abcde", ("red", "blue", "yellow", "green", "orange")):
+            with Image.new("RGB", (12, 12), color) as image:
+                image.save(self.source / f"{name}.png")
+        before = {path.name: path.read_bytes() for path in self.source.glob("*.png")}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            with conn:
+                for name, code in (("a.png", "g"), ("b.png", "e"), ("c.png", "s"), ("d.png", "s")):
+                    tag = ensure_tag(conn, "rating", f"rating:{code}")
+                    conn.execute("INSERT INTO image_tags VALUES (?,?,?,.85)", (ids[name], tag, PIXAI_SOURCE))
+            for name in ("a.png", "b.png", "c.png", "e.png"):
+                edit_label(conn, ids[name], "visual", "blue_eyes")
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La ventana no cerró")
+
+        self.addCleanup(close)
+        library = window.library
+        library._page_size = 1
+        self.enterContext(patch.object(library.grid, "visible_capacity", return_value=1))
+        library.load_page(0)
+        self.wait_for(lambda: not library._loading and library.count.text() == "5 resultados", library.count.text)
+        self.assertEqual(library.content_filter.currentText(), "Todas")
+
+        library.search.setText("blue_eyes")
+        library.content_filter.setCurrentIndex(library.content_filter.findData("sfw"))
+        self.wait_for(lambda: not library._loading and library.count.text() == "2 resultados", library.count.text)
+        library._open_item(library.grid.item(0))
+        viewer = library.viewer
+        self.assertEqual(viewer.editor.rating_label.text(), "General · PixAI v1.0")
+        viewer.move.emit(True)
+        self.wait_for(lambda: viewer.entry.name == "c.png", viewer.status.text)
+        self.assertEqual(viewer.editor.rating_label.text(), "Sensitive · PixAI v1.0")
+        viewer.move.emit(False)
+        self.wait_for(lambda: viewer.entry.name == "a.png", viewer.status.text)
+
+        viewer.editor._set_rating("e")
+        self.assertEqual(viewer.editor.rating_label.text(), "Explicit · Manual")
+        self.assertTrue(viewer.editor.reset_rating.isEnabled())
+        viewer.back.emit()
+        self.wait_for(lambda: not library._loading and library.count.text() == "1 resultado", library.count.text)
+        self.assertEqual(library.content_filter.currentText(), "SFW")
+        self.assertEqual(library.grid.item(0).text(), "c.png")
+        library.content_filter.setCurrentIndex(library.content_filter.findData("nsfw"))
+        self.wait_for(lambda: not library._loading and library.count.text() == "2 resultados", library.count.text)
+        self.assertEqual(library.grid.item(0).text(), "a.png")
+        library._open_item(library.grid.item(0))
+        self.assertEqual(viewer.editor.rating_label.text(), "Explicit · Manual")
+        viewer.editor._set_rating(None)
+        self.assertEqual(viewer.editor.rating_label.text(), "General · PixAI v1.0")
+        viewer.back.emit()
+        self.wait_for(lambda: not library._loading and library.count.text() == "1 resultado", library.count.text)
+        self.assertEqual(library.grid.item(0).text(), "b.png")
+        self.assertEqual(library.search.text(), "blue_eyes")
+        self.assertEqual({path.name: path.read_bytes() for path in self.source.glob("*.png")}, before)
+
+    def test_library_opens_thumbnails_and_keyboard_crosses_a_filtered_page_boundary(self):
+        for name in ("a.png", "b.png", "c.png", "d.png"):
+            with Image.new("RGB", (28, 16), name[0] in ("a", "c") and "blue" or "orange") as image:
+                image.save(self.source / name)
+        with Image.new("RGB", (28, 16), "red") as frame, Image.new("RGB", (28, 16), "blue") as other:
+            frame.save(self.source / "e.gif", save_all=True, append_images=[other],
+                       duration=35, loop=0)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            for row in conn.execute("SELECT id,name FROM images").fetchall():
+                edit_label(conn, row["id"], "character", "uzumaki_naruto")
+                if row["name"] != "b.png":
+                    edit_label(conn, row["id"], "visual", "blue_eyes")
+                if row["name"] == "d.png":
+                    edit_label(conn, row["id"], "character", "haruno_sakura")
+
+        window = MainWindow(self.paths, None)
+        library = window.library
+        library._page_size = 2
+        self.enterContext(patch.object(library.grid, "visible_capacity", return_value=2))
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        library.search.setText("NARUTO blue_eyes -sakura_haruno")
+        library.apply_filters()
+        self.wait_for(lambda: library.grid.count() == 2, library.count.text)
+        self.wait_for(lambda: not library.grid.item(1).icon().isNull(),
+                      lambda: library.grid.item(1).toolTip())
+        self.assertEqual(library.count.text(), "3 resultados")
+        self.assertEqual(library.page_label.text(), "Página 1 / 2")
+        self.assertEqual(library.grid.item(1).text(), "c.png")
+        self.assertGreaterEqual(library.grid.visualItemRect(library.grid.item(1)).height(), 100)
+        library.grid.itemActivated.emit(library.grid.item(1))
+        viewer = library.viewer
+        self.wait_for(lambda: not viewer.surface.picture.isNull(), viewer.status.text())
+        self.assertEqual(viewer.entry.name, "c.png")
+
+        QTest.keyClick(viewer, Qt.Key.Key_Right)
+        self.wait_for(lambda: viewer.entry is not None and viewer.entry.name == "e.gif",
+                      "La navegación no avanzó al siguiente resultado filtrado")
+        self.wait_for(lambda: viewer._movie is not None and viewer._movie.currentFrameNumber() >= 1,
+                      "El GIF de prueba no avanzó sus fotogramas")
+        QTest.keyClick(viewer, Qt.Key.Key_Escape)
+        self.wait_for(lambda: library.stack.currentIndex() == 0, "Escape no regresó a la cuadrícula")
+        self.assertEqual(library.page_label.text(), "Página 1 / 2")
+        self.assertEqual(library.search.text(), "NARUTO blue_eyes -sakura_haruno")
+        self.assertTrue(any(self.paths.thumbnails.glob("v1-*.png")))
+
+    def test_thumbnail_levels_reflow_with_resize_and_keep_selection(self):
+        for index in range(12):
+            with Image.new("RGB", (24, 18), (index * 18, 100, 220)) as image:
+                image.save(self.source / f"{index:02}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            for row in conn.execute("SELECT id FROM images").fetchall():
+                edit_label(conn, row["id"], "visual", "blue_eyes")
+
+        window = MainWindow(self.paths, None)
+        window.resize(860, 700)
+        window.show()
+
+        def close(widget):
+            widget.close()
+            self.wait_for(lambda: not widget.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close, window)
+        library, organizer = window.library, window.organization
+        library.search.setText("blue_eyes")
+        library.apply_filters()
+        library.content_filter.setCurrentIndex(library.content_filter.findData("unclassified"))
+        grid, controls = library.grid, library.thumbnail_size
+        self.wait_for(lambda: not library._loading and grid.count() > 0, library.count.text)
+        grid.select_page()
+        selected, query = library.selected_ids, library.query
+
+        self.assertEqual(
+            [controls.layout().itemAt(i).widget().text() for i in range(4)],
+            ["Miniatura", "−", "2 / 6", "+"],
+        )
+        controls.smaller.click()
+        self.assertFalse(controls.smaller.isEnabled())
+        self.assertTrue(controls.larger.isEnabled())
+        dimensions = []
+        for level in range(6):
+            if level:
+                controls.larger.click()
+            dimensions.append(grid.gridSize().width())
+            self.assertEqual(controls.level.text(), f"{level + 1} / 6")
+            self.assertEqual(organizer.thumbnail_size.level.text(), controls.level.text())
+            self.assertEqual(organizer.grid.gridSize(), grid.gridSize())
+        self.assertEqual(dimensions, sorted(set(dimensions)))
+        self.assertFalse(controls.larger.isEnabled())
+        self.assertTrue(controls.smaller.isEnabled())
+        self.wait_for(
+            lambda: not library._loading and library._page_size == grid.visible_capacity(),
+            library.count.text,
+        )
+        before = library._page_size
+        self.assertEqual(grid.count(), min(before, 12))
+        self.assertEqual(library.selected_ids, selected)
+        self.assertEqual(library.query, query)
+        self.assertEqual(grid.item(0).data(Qt.ItemDataRole.AccessibleTextRole), grid.item(0).text())
+
+        def center_x(widget):
+            return widget.mapTo(window, QPoint()).x() + widget.width() / 2
+
+        def assert_centered(pane):
+            pager = pane.page_label.parentWidget()
+            self.assertAlmostEqual(center_x(pager), center_x(pane.grid), delta=1)
+            self.assertLessEqual(pane.thumbnail_size.mapTo(window, QPoint()).x() + pane.thumbnail_size.width(),
+                                 pager.mapTo(window, QPoint()).x())
+
+        assert_centered(library)
+        window.resize(1330, 930)
+        self.wait_for(lambda: not library._loading and library._page_size > before, "La ventana no reajustó sus páginas")
+        assert_centered(library)
+        self.assertEqual(grid.count(), min(library._page_size, 12))
+        self.assertTrue(all(grid.viewport().rect().contains(grid.visualItemRect(grid.item(i)))
+                            for i in range(grid.count())))
+        self.assertEqual(library.selected_ids, selected)
+        self.assertEqual(library.query, query)
+        self.assertTrue(library.following.isVisible())
+        self.assertTrue(controls.larger.toolTip() and controls.smaller.toolTip())
+
+        window.resize(755, 640)
+        self.app.processEvents()
+        assert_centered(library)
+        window.tabs.setCurrentWidget(organizer)
+        self.app.processEvents()
+        assert_centered(organizer)
+        organizer.show_drop.click()
+        self.app.processEvents()
+        self.assertTrue(organizer.drop_panel.isVisible())
+        assert_centered(organizer)
+        window.resize(1130, 760)
+        self.app.processEvents()
+        assert_centered(organizer)
+        close(window)
+        reopened = MainWindow(self.paths, None)
+        self.addCleanup(close, reopened)
+        self.assertEqual(reopened.library.thumbnail_size.level.text(), "6 / 6")
+        self.assertEqual(reopened.library.grid.gridSize(), grid.gridSize())
+
+    def test_library_selection_modifiers_and_ids_across_pages(self):
+        for number in range(6):
+            with Image.new("RGB", (19, 14), (number * 20, 40, 50)) as image:
+                image.save(self.source / f"{number}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+        window = MainWindow(self.paths, None)
+        library = window.library
+        library._page_size = 3
+        self.enterContext(patch.object(library.grid, "visible_capacity", return_value=3))
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        self.wait_for(lambda: library.grid.count() == 3 and not library._loading, library.count.text)
+
+        def click(row, modifiers=Qt.KeyboardModifier.NoModifier):
+            bounds = library.grid.visualItemRect(library.grid.item(row))
+            QTest.mouseClick(library.grid.viewport(), Qt.MouseButton.LeftButton, modifiers, bounds.center())
+
+        ids = [library.grid.item(row).data(Qt.ItemDataRole.UserRole).id for row in range(3)]
+        click(0, Qt.KeyboardModifier.ControlModifier)
+        click(2, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(library.selected_ids, set(ids))
+        click(1, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(library.selected_ids, {ids[0], ids[2]})
+        self.assertTrue(library.grid.item(0).data(SELECTED_ROLE))
+        self.assertFalse(library.grid.item(1).data(SELECTED_ROLE))
+
+        library.following.click()
+        self.wait_for(lambda: library.page_index == 1 and not library._loading, library.count.text)
+        self.assertEqual(library.selected_ids, {ids[0], ids[2]})
+        self.assertEqual(library.selection_count.text(), "2 seleccionadas")
+        later_ids = [library.grid.item(row).data(Qt.ItemDataRole.UserRole).id for row in range(3)]
+        click(2, Qt.KeyboardModifier.ShiftModifier)
+        click(1, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(library.selected_ids, {ids[0], ids[2], later_ids[1], later_ids[2]})
+        click(2, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(library.selected_ids, {ids[0], ids[2], later_ids[2]})
+        library.select_page_button.click()
+        self.assertEqual(len(library.selected_ids), 5)
+
+        click(0)
+        self.assertEqual(library.stack.currentIndex(), 0)
+        self.assertEqual(library.selected_ids, {later_ids[0]})
+        self.assertEqual(library.selection_count.text(), "1 seleccionada")
+        self.assertTrue(library.grid.item(0).data(SELECTED_ROLE))
+        self.assertFalse(library.grid.item(1).data(SELECTED_ROLE))
+
+        bounds = library.grid.visualItemRect(library.grid.item(0))
+        QTest.mouseDClick(library.grid.viewport(), Qt.MouseButton.LeftButton, pos=bounds.center())
+        self.wait_for(lambda: library.stack.currentIndex() == 1, "El doble clic debe abrir el visor")
+        self.assertEqual(library.viewer.entry.id, later_ids[0])
+        QTest.keyClick(library.viewer, Qt.Key.Key_Escape)
+        self.wait_for(lambda: library.stack.currentIndex() == 0, "No volvió a la cuadrícula")
+        library.prior.click()
+        self.wait_for(lambda: library.page_index == 0 and not library._loading, library.count.text)
+        self.assertEqual(library.selected_ids, {later_ids[0]})
+
+        empty_point = library.grid.viewport().rect().bottomRight()
+        self.assertIsNone(library.grid.itemAt(empty_point))
+        QTest.mouseClick(library.grid.viewport(), Qt.MouseButton.LeftButton, pos=empty_point)
+        self.assertEqual(library.selected_ids, set())
+        self.assertEqual(library.selection_count.text(), "0 seleccionadas")
+        self.assertIsNone(library.selection_anchor)
+
+    def test_viewer_tag_buttons_search_cap_manual_exclusions_and_history(self):
+        path = self.source / "etiquetas.png"
+        with Image.new("RGB", (24, 16), "pink") as frame:
+            frame.save(path)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            image_id = conn.execute("SELECT id FROM images").fetchone()[0]
+            for number in range(11):
+                edit_label(conn, image_id, "visual", f"term_{number:02d}")
+            tag = conn.execute("SELECT id FROM tags WHERE name='term_00'").fetchone()[0]
+            with conn:
+                conn.execute("INSERT INTO image_tags VALUES (?,?,?,0.91)", (image_id, tag, AI_SOURCE))
+        window = MainWindow(self.paths, None)
+        library = window.library
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        self.wait_for(lambda: library.grid.count() == 1 and not library._loading, library.count.text)
+        library.grid.itemActivated.emit(library.grid.item(0))
+        buttons = {label.name: button for label, button in library.viewer.editor.buttons}
+        self.assertEqual(len(buttons), 11)
+        self.assertNotIn("%", buttons["term_00"].toolTip())
+        self.assertNotIn("%", buttons["term_00"].text())
+        for number in range(10):
+            buttons[f"term_{number:02d}"].click()
+        buttons["term_10"].click()
+        self.assertEqual(len(search_tokens(library.query.text)), MAX_SEARCH_TAGS)
+        self.assertNotIn("term_10", library.query.text)
+        self.assertIn("10 etiquetas", library.viewer.status.text())
+        self.assertTrue(buttons["term_00"].isChecked())
+        self.assertFalse(buttons["term_10"].isChecked())
+        self.assertEqual(library.view_query.text, library.query.text)
+
+        QTest.keyClick(library.viewer, Qt.Key.Key_Escape)
+        self.wait_for(lambda: library.stack.currentIndex() == 0, "No volvió a la búsqueda")
+        library._remove_search_tag("term_00")
+        self.assertEqual(len(search_tokens(library.query.text)), 9)
+        library._history_move(-1)
+        self.assertEqual(len(search_tokens(library.query.text)), 10)
+        library._history_move(1)
+        self.assertEqual(len(search_tokens(library.query.text)), 9)
+
+        library.search.clear()
+        QTest.keyClicks(library.search, "TERM_00 term_00 " + " ".join(f"-exclude_{i}" for i in range(12)))
+        library.apply_filters()
+        self.assertEqual(len(library.query.text.split()), 10)
+        self.assertEqual(library.query.text.split()[0], "TERM_00")
+        self.assertEqual(sum(token.startswith("-") for token in library.query.text.split()), 9)
+        self.assertIn("10 etiquetas", library.search_notice.text())
+
+    def test_viewer_refreshes_moved_then_missing_image_from_active_results(self):
+        for name, color in (("a.png", "red"), ("b.png", "green"), ("c.png", "blue")):
+            with Image.new("RGB", (20, 20), color) as frame:
+                frame.save(self.source / name)
+        destination = self.source / "moved"
+        destination.mkdir()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name in ("a.png", "c.png"):
+                edit_label(conn, ids[name], "visual", "tagged")
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        library = window.library
+        library.search.setText("tagged")
+        library.apply_filters()
+        self.wait_for(lambda: library.grid.count() == 2 and not library._loading, library.count.text)
+        library.grid.itemActivated.emit(library.grid.item(0))
+        self.assertEqual(library.viewer.entry.id, ids["a.png"])
+        with closing(connect(self.paths.database)) as conn:
+            service = FileOperations(conn, self.paths.data, (self.source,))
+            planned = service.plan("move", [ids["a.png"]], destination)
+            service.run(planned, True, lambda: False)
+        library.files_changed({ids["a.png"]})
+        self.wait_for(lambda: library.viewer.entry.path == destination / "a.png", "Ruta desactualizada")
+
+        # Simulates a completed Recycle Bin operation after the native service updates the catalog.
+        with closing(connect(self.paths.database)) as conn, conn:
+            conn.execute("UPDATE images SET present=0 WHERE id=?", (ids["a.png"],))
+        library.files_changed({ids["a.png"]})
+        self.wait_for(lambda: library.viewer.entry.id == ids["c.png"], "No abrió el resultado filtrado siguiente")
+        self.assertEqual(library.view_query.text, "tagged")
+
+    def test_recycle_viewer_keeps_search_and_uses_next_previous_then_empty(self):
+        for name, color in zip("abcde", ("red", "green", "blue", "yellow", "purple")):
+            with Image.new("RGB", (12, 12), color) as image:
+                image.save(self.source / f"{name}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name in ("a.png", "b.png", "c.png", "e.png"):
+                edit_label(conn, ids[name], "visual", "tagged")
+        trash = self.paths.project_root / "papelera simulada"
+        trash.mkdir()
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        library = window.library
+        library.search.setText("tagged")
+        library.apply_filters()
+        self.wait_for(lambda: library.grid.count() == 4 and not library._loading, library.count.text)
+        library.grid.itemActivated.emit(library.grid.item(0))
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+
+        def delete_open(expected, response=yes, failure=None, *, shortcut=False):
+            entry = library.viewer.entry
+            menu = library._build_context_menu(entry)
+            action = next(item for item in menu.actions() if item.text() == "Eliminar (Papelera)…")
+
+            def send(path):
+                if failure:
+                    raise OSError(failure)
+                path.rename(trash / path.name)
+
+            with patch("animelibrary.file_ui.QMessageBox.question", return_value=response) as question, patch(
+                "animelibrary.file_ops.recycle", side_effect=send
+            ) as shell, patch("animelibrary.file_ui.PreviewDialog.exec", side_effect=AssertionError("Vista previa extra")), patch(
+                "animelibrary.file_ui.ResultDialog.exec", side_effect=AssertionError("Resultado modal")
+            ), patch("animelibrary.file_ui.QMessageBox.warning", side_effect=AssertionError("Aviso modal")):
+                if shortcut:
+                    QTest.keyClick(library.viewer, Qt.Key.Key_Delete)
+                else:
+                    action.trigger()
+                self.wait_for(lambda: not window.file_actions.active, "La Papelera no terminó")
+                if shortcut:
+                    question.assert_not_called()
+                else:
+                    question.assert_called_once()
+                    self.assertIn("1 imagen", question.call_args.args[2])
+                if response == yes:
+                    shell.assert_called_once_with(entry.path)
+                else:
+                    shell.assert_not_called()
+                self.wait_for(
+                    lambda: (library.viewer.entry.name if library.viewer.entry else None) == expected,
+                    "El visor no mostró el resultado esperado",
+                )
+
+        delete_open("a.png", no)
+        delete_open("a.png", failure="Papelera no disponible")
+        self.assertIn("Papelera no disponible", window.statusBar().currentMessage())
+        self.assertTrue((self.source / "a.png").is_file())
+        # Test an image cached by the grid that disappears before viewer navigation.
+        (self.source / "b.png").rename(trash / "b.png")
+        delete_open("c.png", shortcut=True)
+        self.assertEqual(library.view_query.text, "tagged")
+        self.wait_for(lambda: not library.viewer.surface.picture.isNull(), library.viewer.status.text)
+        QTest.keyClick(library.viewer, Qt.Key.Key_Right)
+        self.wait_for(lambda: library.viewer.entry.name == "e.png", "Flecha derecha")
+        QTest.keyClick(library.viewer, Qt.Key.Key_Left)
+        self.wait_for(lambda: library.viewer.entry.name == "c.png", "Flecha izquierda")
+        QTest.keyClick(library.viewer, Qt.Key.Key_Right)
+        self.wait_for(lambda: library.viewer.entry.name == "e.png", "Flecha derecha")
+        delete_open("c.png", shortcut=True)
+        delete_open(None, shortcut=True)
+        self.wait_for(lambda: library.grid.count() == 0 and not library._loading, library.count.text)
+        self.assertEqual(library.stack.currentIndex(), 0)
+        self.assertEqual(library.query.text, "tagged")
+        self.assertTrue((self.source / "d.png").is_file())
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM images").fetchone()[0], 5)
+            self.assertEqual(conn.execute("""
+                SELECT COUNT(*) FROM file_operation_items WHERE state='complete'
+            """).fetchone()[0], 3)
+
+    def test_delete_shortcut_ignores_text_dialog_and_busy_then_recycles_selection(self):
+        for name, color in zip("abcd", ("red", "green", "blue", "yellow")):
+            with Image.new("RGB", (13, 12), color) as image:
+                image.save(self.source / f"{name}.png")
+        trash = self.paths.project_root / "papelera simulada"
+        trash.mkdir()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        library = window.library
+        grid = library.grid
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 4, library.count.text)
+        library.select_page_button.click()
+
+        def recycle(path):
+            if path.name in ("b.png", "c.png"):
+                raise OSError("Permiso denegado")
+            path.rename(trash / path.name)
+
+        with patch("animelibrary.file_ui.QMessageBox.question", side_effect=AssertionError("Confirmación extra")), patch(
+            "animelibrary.file_ui.PreviewDialog.exec", side_effect=AssertionError("Vista previa")
+        ), patch("animelibrary.file_ops.recycle", side_effect=recycle) as shell:
+            library.search.setFocus()
+            library.search.setText("x")
+            library.search.setCursorPosition(0)
+            QTest.keyClick(library.search, Qt.Key.Key_Delete)
+            self.assertEqual(library.search.text(), "")
+            shell.assert_not_called()
+            dialog = QDialog(window)
+            dialog.show()
+            QTest.keyClick(grid, Qt.Key.Key_Delete)
+            self.assertFalse(window.file_actions.active)
+            dialog.close()
+            window.activateWindow()
+            library.select_page_button.setFocus()
+            self.wait_for(library.select_page_button.hasFocus, "El control de selección no recuperó el foco")
+            window.file_actions.active = True
+            try:
+                QTest.keyClick(grid, Qt.Key.Key_Delete)
+                shell.assert_not_called()
+            finally:
+                window.file_actions.active = False
+
+            with patch("animelibrary.file_ui.require_recycle_bin", side_effect=OSError("Papelera no disponible")):
+                QTest.keyClick(library.select_page_button, Qt.Key.Key_Delete)
+                self.wait_for(lambda: not window.file_actions.active, "No terminó la comprobación de Papelera")
+            shell.assert_not_called()
+            self.assertIn("Papelera no disponible", window.statusBar().currentMessage())
+
+            QTest.keyClick(library.select_page_button, Qt.Key.Key_Delete)
+            self.wait_for(
+                lambda: not window.file_actions.active and grid.isEnabled() and grid.count() == 2,
+                window.statusBar().currentMessage,
+            )
+            self.assertEqual(shell.call_count, 4)
+            self.assertEqual({file.name for file in trash.iterdir()}, {"a.png", "d.png"})
+            self.assertEqual(library.selection_count.text(), "2 seleccionadas")
+            self.assertIn("b.png", window.statusBar().currentMessage())
+            self.assertTrue(window.file_actions._recycle_details.isVisible())
+            self.assertCountEqual(
+                [Path(row["origin"]).name for row in window.file_actions._recycle_failures.rows], ["b.png", "c.png"],
+            )
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM images WHERE present=0").fetchone()[0], 2)
+            self.assertEqual(conn.execute("""
+                SELECT COUNT(*) FROM file_operation_items WHERE state='failed'
+            """).fetchone()[0], 2)
+
+    def test_recycle_organization_batch_preserves_failed_selection_and_viewer(self):
+        for name, color in zip("abc", ("red", "green", "blue")):
+            with Image.new("RGB", (13, 12), color) as image:
+                image.save(self.source / f"{name}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+        trash = self.paths.project_root / "papelera simulada"
+        trash.mkdir()
+        window = MainWindow(self.paths, None)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "Organización no cerró")
+
+        self.addCleanup(close)
+        organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(org.UNKNOWN))
+        grid = organizer.grid
+        self.wait_for(lambda: grid.count() == 3 and grid.isEnabled(), organizer.summary.text)
+        entries = {grid.item(i).data(Qt.ItemDataRole.UserRole).entry.name: grid.item(i) for i in range(3)}
+        for name, modifier in (("a.png", Qt.KeyboardModifier.NoModifier), ("b.png", Qt.KeyboardModifier.ControlModifier)):
+            QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, modifier, grid.visualItemRect(entries[name]).center())
+        selected = {item.entry.name: item.entry.id for item in grid.selected.values()}
+        self.assertEqual(set(selected), {"a.png", "b.png"})
+        fail_b = True
+
+        def recycle(path):
+            if path.name == "b.png" and fail_b:
+                raise OSError("Permiso denegado")
+            path.rename(trash / path.name)
+
+        with patch("animelibrary.file_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as question, patch(
+            "animelibrary.file_ops.recycle", side_effect=recycle
+        ) as shell, patch("animelibrary.file_ui.ResultDialog.exec", side_effect=AssertionError("Resultado modal")):
+            window.file_actions.recycle(tuple(grid.selected))
+            self.wait_for(lambda: not window.file_actions.active and grid.count() == 2 and grid.isEnabled(), organizer.summary.text)
+            question.assert_called_once()
+            self.assertIn("2 imágenes", question.call_args.args[2])
+            self.assertEqual(shell.call_count, 2)
+            self.assertIn("Permiso denegado", window.statusBar().currentMessage())
+            self.assertEqual(set(grid.selected), {selected["b.png"]})
+            self.assertTrue((self.source / "b.png").is_file())
+
+            item = next(grid.item(i) for i in range(2) if grid.item(i).data(Qt.ItemDataRole.UserRole).entry.name == "b.png")
+            grid.itemActivated.emit(item)
+            self.assertEqual(organizer.viewer.entry.name, "b.png")
+            fail_b = False
+            window.file_actions.recycle((organizer.viewer.entry.id,))
+            self.wait_for(lambda: organizer.viewer.entry and organizer.viewer.entry.name == "c.png", organizer.status.text)
+            self.assertEqual(organizer.state_filter.currentData(), org.UNKNOWN)
+            self.assertEqual(question.call_count, 2)
+            QTest.keyClick(organizer.viewer, Qt.Key.Key_Escape)
+            self.wait_for(lambda: organizer.stack.currentIndex() == 0 and grid.count() == 1, organizer.summary.text)
+            self.assertEqual(set(grid.selected), set())
+
+    def test_manual_move_confirms_once_and_remembers_valid_destination(self):
+        for name, color in (("a.png", "red"), ("b.png", "blue")):
+            with Image.new("RGB", (14, 14), color) as frame:
+                frame.save(self.source / name)
+        destination = self.paths.project_root / "destino de prueba"
+        destination.mkdir()
+        with Image.new("RGB", (15, 15), "green") as blocker:
+            blocker.save(destination / "b.png")
+        original_destination = (destination / "b.png").read_bytes()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            image_id, digest = conn.execute("SELECT id,sha256 FROM images WHERE name='a.png'").fetchone()
+            edit_label(conn, image_id, "anime", "naruto")
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        library = window.library
+        self.wait_for(lambda: library.grid.count() == 2 and not library._loading, library.count.text)
+        library.select_page_button.click()
+        entry = library.grid.item(0).data(Qt.ItemDataRole.UserRole)
+        def destination_dialog(dialog):
+            self.assertEqual(dialog.next_button.text(), "Elegir destino")
+            dialog.path.setText(str(destination))
+            return QDialog.DialogCode.Accepted
+
+        menu = library._build_context_menu(entry)
+        move = next(action for action in menu.actions() if action.text() == "Mover a carpeta…")
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        with patch("animelibrary.file_ui.DestinationDialog.exec", new=destination_dialog), patch(
+            "animelibrary.file_ui.PreviewDialog.exec", side_effect=AssertionError("Listado previo")
+        ), patch("animelibrary.file_ui.ResultDialog.exec", return_value=QDialog.DialogCode.Accepted), patch(
+            "animelibrary.file_ui.QMessageBox.question", side_effect=(no, yes)
+        ) as confirm, patch("animelibrary.file_ui.QMessageBox.warning") as warned:
+            move.trigger()
+            self.wait_for(lambda: not window.file_actions.active, "No terminó el primer intento")
+            confirm.assert_called_once()
+            self.assertTrue((self.source / "a.png").exists() and (self.source / "b.png").exists())
+            self.assertIsNone(self.paths.load_manual_destination())
+            move.trigger()
+            self.wait_for(lambda: not window.file_actions.active, "No terminó el movimiento")
+            self.assertEqual(confirm.call_count, 2)
+            message = confirm.call_args.args[2]
+            self.assertIn("2", message)
+            self.assertIn(str(destination), message)
+            self.assertIn("nombres alternativos", message)
+            warned.assert_not_called()
+        self.assertEqual({item.name for item in destination.iterdir()}, {"a.png", "b (1).png", "b.png"})
+        self.assertEqual((destination / "b.png").read_bytes(), original_destination)
+        self.assertEqual(library.selected_ids, set())
+        self.assertEqual(self.paths.load_manual_destination(), destination)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT sha256 FROM images WHERE id=?", (image_id,)).fetchone()[0], digest)
+            self.assertEqual(conn.execute("""
+                SELECT t.name FROM image_tags x JOIN tags t ON t.id=x.tag_id
+                WHERE x.image_id=? AND x.source='manual'
+            """, (image_id,)).fetchone()[0], "naruto")
+            self.assertEqual(storage.destination(conn), self.source)
+
+        close()
+        reopened = MainWindow(self.paths, None)
+        reopened.show()
+        self.addCleanup(reopened.close)
+        starts = []
+
+        def observe_start(dialog):
+            starts.append(Path(dialog.path.text()))
+            return QDialog.DialogCode.Rejected
+
+        with patch("animelibrary.file_ui.DestinationDialog.exec", new=observe_start):
+            reopened.file_actions.move((image_id,))
+            destination.rename(self.paths.project_root / "destino trasladado")
+            reopened.file_actions.move((image_id,))
+        self.assertEqual(starts, [destination, self.paths.project_root])
+        self.assertIn("ya no está disponible", reopened.statusBar().currentMessage())
+        self.assertEqual(self.paths.load_manual_destination(), destination)
+        reopened.close()
+        self.wait_for(lambda: not reopened.isVisible(), "La segunda ventana no cerró")
+
+    def test_organization_manual_review_and_file_confirmation(self):
+        for name, color in (("a.png", "orange"), ("b.png", "red"), ("c.png", "cyan"), ("d.png", "blue")):
+            with Image.new("RGB", (18, 24), color) as picture:
+                picture.save(self.source / name)
+        self.paths.save_roots([self.source])
+        destination = self.paths.project_root / "destino confirmado"
+        with closing(connect(self.paths.database)) as conn:
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name in ("a.png", "b.png"):
+                edit_label(conn, ids[name], "anime", "naruto")
+            storage.configure(conn, "destination", destination, self.paths.data)
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La biblioteca no cerró")
+
+        self.addCleanup(close)
+        organizer, library = window.organization, window.library
+        self.assertNotIn("Sin identificar", [window.tabs.tabText(i) for i in range(window.tabs.count())])
+        self.assertFalse(hasattr(library, "category_tabs"))
+        window.tabs.setCurrentWidget(organizer)
+        self.assertEqual(organizer.root.text(), str(destination))
+        page = organizer.grid.parentWidget()
+        action_row = page.layout().itemAt(page.layout().count() - 1).layout()
+        actions = [widget for i in range(action_row.count())
+                   if isinstance(widget := action_row.itemAt(i).widget(), QPushButton)]
+        self.assertEqual([widget.text() for widget in actions],
+                         ["Detalles", "Asignar anime…", "Mover", "Aprobar propuestas"])
+        self.assertTrue(all(widget.toolTip() for widget in actions))
+        self.assertTrue(all(button.text() != "Excluir" for button in organizer.findChildren(QPushButton)))
+        self.assertTrue(all(left.geometry().right() < right.geometry().left()
+                            for left, right in zip(actions, actions[1:])))
+        self.assertEqual(actions[-1].geometry().right(), page.rect().right())
+        actions[0].click()
+        self.assertTrue(organizer.detail.isVisible())
+        actions[0].click()
+        self.assertTrue(organizer.detail.isHidden())
+        organizer._analyze()
+        self.wait_for(lambda: organizer.grid.isEnabled() and "2 identificadas" in organizer.summary.text(), organizer.status.text)
+        self.assertIn("4 pendientes de mover", organizer.summary.text())
+        tools, = (item for item in organizer.findChildren(QPushButton) if item.text() == "Herramientas")
+        self.assertEqual([action.text() for action in tools.menu().actions()], [
+            "Aprobar identificadas del filtro…", "Animes y carpetas…", "Agrupar series…",
+            "Umbrales de identificación…", "Historial de movimientos…",
+        ])
+        self.assertFalse(organizer.approve.isEnabled())
+        self.assertEqual(
+            organizer.approve.toolTip(),
+            "Revisa las propuestas de organización y permite confirmar el movimiento de las imágenes seleccionadas.",
+        )
+
+        organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(2))
+        self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 2, organizer.status.text)
+        self.assertEqual({organizer.grid.item(i).text() for i in range(2)}, {"c.png", "d.png"})
+        first = organizer.grid.item(0).data(Qt.ItemDataRole.UserRole)
+        organizer.grid.itemActivated.emit(organizer.grid.item(0))
+        self.wait_for(lambda: not organizer.viewer.surface.picture.isNull(), organizer.viewer.status.text)
+        QTest.keyClick(organizer.viewer, Qt.Key.Key_Right)
+        self.wait_for(lambda: organizer.viewer.entry.id != first.entry.id, "No abrió el siguiente sin identificar")
+        QTest.keyClick(organizer.viewer, Qt.Key.Key_Left)
+        self.wait_for(lambda: organizer.viewer.entry.id == first.entry.id, "No abrió el anterior sin identificar")
+        with closing(connect(self.paths.database)) as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM organization_assignments").fetchone())
+            series, = org.search_series(conn, "Naruto", exact=True)
+        with patch.object(organizer, "_choose", return_value=series), patch(
+            "animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            organizer._assign()
+            self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.status.text)
+            self.wait_for(lambda: organizer.viewer.entry is not None and organizer.viewer.entry.id != first.entry.id,
+                          "No avanzó tras confirmar")
+        self.assertTrue((self.source / first.entry.name).is_file())
+        self.assertFalse(destination.exists())
+
+        organizer._back()
+        organizer.state_filter.setCurrentIndex(0)
+        self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 4, organizer.summary.text)
+        organizer.grid.select_page()
+        with patch.object(organizer.actions, "move") as move:
+            actions[2].click()
+            move.assert_called_once()
+            self.assertEqual(set(move.call_args.args[0]), set(ids.values()))
+        with patch.object(organizer, "_choose", return_value=None) as choose:
+            actions[1].click()
+            choose.assert_called_once()
+        with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            organizer._approve_filter()
+            self.wait_for(lambda: "3 aprobadas" in organizer.summary.text(), organizer.summary.text)
+        self.assertTrue(organizer.approve.isEnabled())
+        accept = False
+        previews = []
+
+        def preview(dialog):
+            previews.append(dialog.windowTitle())
+            if not accept:
+                return QDialog.DialogCode.Rejected
+            dialog.authorize.setChecked(True)
+            return QDialog.DialogCode.Accepted
+
+        with patch("animelibrary.file_ui.PreviewDialog.exec", new=preview), patch(
+            "animelibrary.file_ui.ResultDialog.exec", return_value=QDialog.DialogCode.Accepted
+        ), patch("animelibrary.file_ui.QMessageBox.warning") as errors:
+            organizer.approve.click()
+            self.wait_for(lambda: not window.file_actions.active, organizer.status.text)
+            self.assertEqual(previews, ["Organizar por anime"])
+            self.assertFalse(destination.exists())
+            self.assertEqual(len(list(self.source.glob("*.png"))), 4)
+            accept = True
+            organizer.approve.click()
+            self.wait_for(lambda: not window.file_actions.active
+                          and "1 pendiente de mover" in organizer.summary.text(), organizer.summary.text)
+            remaining, = self.source.glob("*.png")
+            window.tabs.setCurrentWidget(library)
+            self.wait_for(lambda: library.grid.count() == 3 and not library._loading
+                          and library.catalog_count.text() == "3 organizadas", library.catalog_count.text)
+            self.assertTrue(all(library.grid.item(i).data(Qt.ItemDataRole.UserRole).path.parent == destination / "Naruto"
+                                for i in range(3)))
+            window.file_actions.undo()
+            self.wait_for(lambda: not window.file_actions.active and library.grid.count() == 0
+                          and library.catalog_count.text() == "0 organizadas", library.catalog_count.text)
+            self.assertFalse(errors.called, errors.call_args)
+        window.tabs.setCurrentWidget(organizer)
+        self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 4
+                      and "4 pendientes de mover" in organizer.summary.text(), organizer.summary.text)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM images").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_operations WHERE state='complete'").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT tag_id FROM organization_assignments").fetchone()[0],
+                             conn.execute("SELECT id FROM tags WHERE kind='anime' AND name='naruto'").fetchone()[0])
+
+        organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(2))
+        self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1
+                      and organizer.drop_list.count() > 0, organizer.status.text)
+        grid = organizer.grid
+        point = grid.visualItemRect(grid.item(0)).center()
+        QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(len(grid.selected), 1)
+        target = organizer.drop_list.item(0)
+        accepted = []
+        drop = SimpleNamespace(
+            source=lambda: organizer.grid,
+            position=lambda: QPointF(organizer.drop_list.visualItemRect(target).center()),
+            setDropAction=lambda action: self.assertEqual(action, Qt.DropAction.CopyAction),
+            accept=lambda: accepted.append(True), ignore=lambda: self.fail("El destino rechazó el arrastre"),
+        )
+        with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), patch(
+            "animelibrary.library_widgets.QDrag"
+        ) as drag:
+            drag.return_value.exec.side_effect = lambda _: organizer.drop_list.dropEvent(drop)
+            QTest.mousePress(grid.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            grid.mouseMoveEvent(SimpleNamespace(
+                buttons=lambda: Qt.MouseButton.LeftButton, position=lambda: QPointF(point.x() + 40, point.y()),
+            ))
+            drag.assert_called_once_with(grid)
+            self.wait_for(lambda: organizer.grid.count() == 0 and not organizer.writing, organizer.status.text)
+        self.assertEqual(accepted, [True])
+        self.assertTrue(remaining.is_file())
+
+    def test_organization_active_tag_aliases_candidates_and_filtered_viewer(self):
+        destination = self.paths.project_root / "destino"
+        offline = self.paths.project_root / "origen desconectado"
+        profiles = (
+            (self.source, "0.png", "orange"), (self.source, "a.png", "red"),
+            (self.source, "b.png", "green"), (self.source, "c.png", "blue"),
+            (self.source, "d.png", "yellow"), (self.source, "e.png", "purple"),
+            (self.source, "f.png", "pink"), (self.source, "h.png", "white"),
+            (destination, "ordenada.png", "cyan"), (offline, "desconectada.png", "black"),
+        )
+        for folder, name, color in profiles:
+            folder.mkdir(exist_ok=True)
+            with Image.new("RGB", (16, 12), color) as image:
+                image.save(folder / name)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "source", offline, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination, offline])
+            rows = {row["name"]: (row["id"], row["sha256"]) for row in conn.execute("SELECT id,name,sha256 FROM images")}
+            looney = org.save_series(conn, "Looney Tunes", "", ("lt clásicos", "looney_tunes_classic"))
+            with conn:
+                alias = ensure_tag(conn, "anime", "looney_tunes_classic")
+                other = ensure_tag(conn, "anime", "Adventure Time")
+                third = ensure_tag(conn, "anime", "Teen Titans")
+                visual = ensure_tag(conn, "visual", "Looney Tunes")
+                for name, evidence in (
+                    ("0.png", ((looney.id, .99), (other, .98))),
+                    ("a.png", ((alias, .99), (other, 1))),
+                    ("b.png", ((other, 1), (third, 1))),
+                    ("c.png", ((looney.id, 1), (other, 1))),
+                    ("d.png", ((looney.id, 1),)),
+                    ("f.png", ((visual, 1),)),
+                    ("ordenada.png", ((looney.id, 1),)),
+                    ("desconectada.png", ((looney.id, 1),)),
+                ):
+                    image_id, digest = rows[name]
+                    conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',0,NULL)", (image_id, digest, "test"))
+                    conn.executemany(
+                        "INSERT INTO image_tags VALUES (?,?,?,?)",
+                        ((image_id, tag_id, PIXAI_SOURCE, score) for tag_id, score in evidence),
+                    )
+                conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (rows["e.png"][0], looney.id, AI_SOURCE, 1))
+            edit_label(conn, rows["h.png"][0], "anime", "Looney Tunes")
+            org.analyze(conn)
+            labels = tuple(map(tuple, conn.execute("SELECT * FROM image_tags ORDER BY image_id,tag_id,source")))
+            self.assertEqual(
+                [series.id for series in org.search_series(conn, "LOONEY", tagged=True)],
+                [looney.id],
+            )
+
+        (self.source / "0.png").rename(self.paths.project_root / "faltante.png")
+        offline.rename(self.paths.project_root / "resguardo sintético")
+        window = MainWindow(self.paths, None)
+        organizer = window.organization
+        self.enterContext(patch.object(organizer.grid, "visible_capacity", return_value=1))
+        window.tabs.setCurrentWidget(organizer)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "Organización no cerró")
+
+        self.addCleanup(close)
+        grid = organizer.grid
+
+        def wait_grid(name, total):
+            self.wait_for(
+                lambda: grid.isEnabled() and grid.count() == 1 and grid.item(0).text() == name
+                and f"{total} con los filtros activos" in organizer.summary.text(),
+                organizer.summary.text,
+            )
+
+        def choose_by_alias(dialog):
+            self.assertEqual(dialog.windowTitle(), "Etiqueta activa")
+            self.assertNotIn("Crear anime", [b.text() for b in dialog.findChildren(QPushButton)])
+            dialog.input.setText("etiqueta desconocida para la prueba")
+            dialog._query()
+            self.assertEqual(dialog.results.count(), 0)
+            self.assertFalse(dialog.take.isEnabled())
+            dialog.input.setText("LT CLÁSICOS")
+            dialog._query()
+            self.assertEqual(dialog.results.count(), 1)
+            self.assertEqual(dialog.results.item(0).text(), "Looney Tunes")
+            dialog._take()
+            return dialog.result()
+
+        with patch.object(org, "analyze", side_effect=AssertionError("El filtro no debe analizar")), patch(
+            "animelibrary.organization_ui.QMessageBox.question", side_effect=AssertionError("El filtro no confirma")
+        ):
+            organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(org.REVIEW))
+            wait_grid("a.png", 3)
+            grid.itemActivated.emit(grid.item(0))
+            self.wait_for(lambda: not organizer.viewer.surface.picture.isNull(), organizer.status.text)
+            chips = organizer.candidate_area.widget().findChildren(QPushButton)
+            self.assertEqual([chip.text() for chip in chips], ["Adventure Time (100 %)", "Looney Tunes (99 %)"])
+            chip = chips[1]
+            self.assertFalse(chip.actions())
+            self._right_release(chip)
+            self.assertIsNone(organizer.active_tag)  # The write happens outside the mouse callback.
+            wait_grid("a.png", 2)
+            self.assertEqual(organizer.active_tag_button.text(), "Looney Tunes")
+            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[1])
+            wait_grid("a.png", 3)
+            self.assertIsNone(organizer.active_tag)
+            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[0])
+            wait_grid("a.png", 3)
+            self.assertEqual(organizer.active_tag.name, "Adventure Time")
+            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[1])
+            wait_grid("a.png", 2)
+            self.assertEqual(organizer.active_tag.name, "Looney Tunes")
+            organizer.viewer.move.emit(True)
+            self.wait_for(lambda: organizer.viewer.entry.name == "c.png", organizer.status.text)
+            organizer.viewer.move.emit(False)
+            self.wait_for(lambda: organizer.viewer.entry.name == "a.png", organizer.status.text)
+            organizer.viewer.back.emit()
+            self.wait_for(lambda: organizer.stack.currentIndex() == 0, organizer.status.text)
+            organizer.next_page.click()
+            wait_grid("c.png", 2)
+            self.assertEqual(organizer.index, 1)
+            organizer.clear_active_tag.click()
+            wait_grid("b.png", 3)
+            self.assertEqual(organizer.index, 1)
+            with patch("animelibrary.organization_ui.SeriesDialog.exec", new=choose_by_alias):
+                organizer.active_tag_button.click()
+            wait_grid("c.png", 2)
+            self.assertEqual(organizer.index, 1)
+            organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(org.UNKNOWN))
+            self.wait_for(lambda: grid.isEnabled() and not grid.count(), organizer.summary.text)
+            self.assertEqual(organizer.index, 0)
+            organizer.state_filter.setCurrentIndex(0)
+            wait_grid("a.png", 4)
+            window.tabs.setCurrentWidget(window.library)
+            window.tabs.setCurrentWidget(organizer)
+            wait_grid("a.png", 4)
+            self.assertEqual(organizer.active_tag_button.text(), "Looney Tunes")
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(tuple(map(tuple, conn.execute(
+                "SELECT * FROM image_tags ORDER BY image_id,tag_id,source"
+            ))), labels)
+            self.assertIsNone(conn.execute("SELECT 1 FROM classification_actions").fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM file_operations").fetchone())
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM images").fetchone()[0], 10)
+
+    def test_organization_candidate_buttons_multi_selection_and_undo(self):
+        self.paths.save_roots([self.source])
+        for name, color in (("a.png", "red"), ("b.png", "blue")):
+            with Image.new("RGB", (12, 16), color) as picture:
+                picture.save(self.source / name)
+        with closing(connect(self.paths.database)) as conn:
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            rows = conn.execute("SELECT id,sha256 FROM images").fetchall()
+            with conn:
+                naruto = ensure_tag(conn, "anime", "naruto")
+                bleach = ensure_tag(conn, "anime", "bleach")
+                for row in rows:
+                    conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',0,NULL)", (row["id"], row["sha256"], "test"))
+                    conn.executemany("INSERT INTO image_tags VALUES (?,?,?,?)", (
+                        (row["id"], naruto, PIXAI_SOURCE, .9923), (row["id"], bleach, PIXAI_SOURCE, .6417),
+                    ))
+        window = MainWindow(self.paths, None)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La ventana no terminó de cerrar")
+
+        self.addCleanup(close)
+        organizer._analyze()
+        self.wait_for(lambda: organizer.grid.count() == 2 and organizer.grid.isEnabled()
+                      and all(organizer.grid.item(i).data(Qt.ItemDataRole.UserRole).candidates for i in range(2)),
+                      organizer.status.text)
+        for i in range(2):
+            grid = organizer.grid
+            item = grid.item(i)
+            modifiers = Qt.KeyboardModifier.ControlModifier if i else Qt.KeyboardModifier.NoModifier
+            grid.gesture.emit(item, modifiers)
+        chips = organizer.candidate_area.widget().findChildren(QPushButton)
+        self.assertEqual([chip.text() for chip in chips], ["Naruto (99 %)", "Bleach (64 %)"])
+        chip = chips[0]
+        with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
+            chip.click()
+            self.assertIn("2 imágenes", question.call_args.args[2])
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
+        with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            chip.click()
+            self.wait_for(lambda: "2 identificadas" in organizer.summary.text(), organizer.status.text)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_tags WHERE source=?", (PIXAI_SOURCE,)).fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 2)
+            self.assertCountEqual((row[0] for row in conn.execute(
+                "SELECT confidence FROM image_tags WHERE source=?", (PIXAI_SOURCE,),
+            )), (.9923, .9923, .6417, .6417))
+
+        with closing(connect(self.paths.database)) as conn:
+            series, = org.search_series(conn, "Bleach", exact=True)
+        with patch.object(organizer, "_choose", return_value=series), patch(
+            "animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            organizer._assign()
+            self.wait_for(lambda: not organizer.writing and "confirmadas como Bleach" in organizer.status.text(), organizer.status.text)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual({row[0] for row in conn.execute("SELECT tag_id FROM organization_assignments")}, {bleach})
+        with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            organizer._undo_classification()
+            self.wait_for(lambda: "Clasificación revertida" in organizer.status.text(), organizer.status.text)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual({row[0] for row in conn.execute("SELECT tag_id FROM organization_assignments")}, {naruto})
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_tags WHERE source=?", (PIXAI_SOURCE,)).fetchone()[0], 4)
+        self.assertEqual(len(list(self.source.glob("*.png"))), 2)
+
+    def test_shared_grids_follow_availability_and_organization_filters(self):
+        external = self.paths.project_root / "unidad temporal"
+        external.mkdir()
+        destination = self.source / "ordenadas"
+        destination.mkdir()
+        for index, name in enumerate(("a.png", "b.png", "c.png", "d.png", "e.png", "f.png")):
+            folder = {"e.png": external, "f.png": destination}.get(name, self.source)
+            with Image.new("RGB", (16, 24), (20 + index * 25, 80, 120)) as image:
+                image.save(folder / name)
+        self.paths.save_roots([self.source, external])
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, external])
+            images = {row["name"]: row for row in conn.execute("SELECT id,name,sha256 FROM images")}
+            with conn:
+                naruto = ensure_tag(conn, "anime", "naruto")
+                bleach = ensure_tag(conn, "anime", "bleach")
+                for name in ("a.png", "c.png", "d.png"):
+                    row = images[name]
+                    conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',0,NULL)", (row["id"], row["sha256"], "test"))
+                    conn.executemany("INSERT INTO image_tags VALUES (?,?,?,?)", (
+                        (row["id"], naruto, PIXAI_SOURCE, .97), (row["id"], bleach, PIXAI_SOURCE, .65),
+                    ))
+            edit_label(conn, images["b.png"]["id"], "anime", "naruto")
+            for image in images.values():
+                edit_label(conn, image["id"], "visual", "marked")
+        ids = {name: row["id"] for name, row in images.items()}
+        window = MainWindow(self.paths, None)
+        window.show()
+
+        def close():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La ventana no terminó de cerrar")
+
+        self.addCleanup(close)
+        library, organizer = window.library, window.organization
+        self.enterContext(patch.object(organizer.grid, "visible_capacity", return_value=2))
+        self.wait_for(lambda: library.grid.count() == 1 and not library._loading, library.count.text)
+        self.assertEqual(library.grid.item(0).text(), "f.png")
+        library.search.setText("marked")
+        library.apply_filters()
+
+        def click(grid, row, modifiers=Qt.KeyboardModifier.NoModifier):
+            item = grid.item(row)
+            grid.scrollToItem(item)
+            QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, modifiers, grid.visualItemRect(item).center())
+
+        window.tabs.setCurrentWidget(organizer)
+        organizer._analyze()
+        self.wait_for(lambda: organizer.grid.isEnabled() and "5 pendientes de mover" in organizer.summary.text(),
+                      organizer.status.text)
+        self.assertIs(type(organizer.grid), type(library.grid))
+        self.assertIs(type(organizer.grid.itemDelegate()), type(library.grid.itemDelegate()))
+        self.assertIs(organizer.grid.cache, library.grid.cache)
+        organizer.sizes.step(5)
+        self.assertEqual(library.thumbnail_size.level.text(), organizer.thumbnail_size.level.text())
+        self.assertEqual(organizer.grid.gridSize(), library.grid.gridSize())
+        self.assertEqual(self.paths.load_thumbnail_size(0), organizer.sizes.index)
+
+        organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(1))
+        grid = organizer.grid
+        self.wait_for(lambda: grid.isEnabled() and [grid.item(i).text() for i in range(grid.count())] == ["a.png", "c.png"],
+                      organizer.summary.text)
+        QTest.mouseDClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=grid.visualItemRect(grid.item(0)).center())
+        self.wait_for(lambda: organizer.viewer.entry is not None, organizer.status.text)
+        QTest.keyClick(organizer.viewer, Qt.Key.Key_Right)
+        self.wait_for(lambda: organizer.viewer.entry.id == ids["c.png"], "El visor salió del filtro")
+        QTest.keyClick(organizer.viewer, Qt.Key.Key_Escape)
+        self.assertEqual(organizer.index, 0)
+        self.assertEqual(organizer.state_filter.currentData(), 1)
+        click(grid, 0)
+        click(grid, 1, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(set(grid.selected), {ids["a.png"], ids["c.png"]})
+        click(grid, 0)
+        organizer.next_page.click()
+        self.wait_for(lambda: grid.isEnabled() and organizer.index == 1, organizer.status.text)
+        click(grid, 0, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(set(grid.selected), {ids["a.png"], ids["d.png"]})
+
+        self.wait_for(lambda: not grid.busy(), "La miniatura aún se está leyendo")
+        (self.source / "d.png").unlink()
+        window.locations.refresh(force=True)
+        self.wait_for(lambda: grid.isEnabled() and organizer.index == 0 and set(grid.selected) == {ids["a.png"]}
+                      and window.locations.hidden[3] == 1, window.locations.hidden_count.text)
+
+        organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(2))
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 1 and grid.item(0).text() == "e.png", organizer.status.text)
+        click(grid, 0)
+        probe = storage._probe
+
+        def disconnect(path):
+            return ("disconnected", "Unidad temporal desconectada", None, None) if path == external else probe(path)
+
+        with patch("animelibrary.locations._probe", side_effect=disconnect):
+            window.locations.refresh(force=True)
+            self.wait_for(lambda: grid.isEnabled() and not grid.count() and not grid.selected
+                          and window.locations.hidden[0] == 1, window.locations.hidden_count.text)
+        with closing(connect(self.paths.database)) as conn:
+            states = {row["id"]: row["present"] for row in conn.execute("SELECT id,present FROM images")}
+            self.assertEqual((states[ids["d.png"]], states[ids["e.png"]]), (0, 1))
+        window.locations.refresh(force=True)
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 1 and window.locations.hidden[0] == 0,
+                      window.locations.hidden_count.text)
+        self.assertEqual(grid.item(0).text(), "e.png")
+        grid.itemActivated.emit(grid.item(0))
+        organizer.viewer.search_tag.emit("marked")
+        self.assertIs(window.tabs.currentWidget(), library)
+        self.wait_for(lambda: library.catalog_count.text() == "1 organizada" and not library._loading, library.count.text)
+        self.assertEqual(library.search.text(), "marked")
+
+    def test_window_pause_resume_cancel_then_reopen_and_finish(self):
+        for filename in ("original.png", "copia.png"):
+            with Image.new("RGB", (15, 15), "olive") as image:
+                image.save(self.source / filename)
+        self.paths.save_roots([self.source])
+
+        window = MainWindow(self.paths, None)
+        window.tabs.setCurrentWidget(window.locations)
+        self.assertTrue(window.locations.isAncestorOf(window.start_button))
+        window.show()
+
+        def close_window():
+            window.close()
+            self.wait_for(lambda: not window.isVisible(), "La ventana no terminó de cerrar")
+
+        self.addCleanup(close_window)
+        began = Event()
+        release = Event()
+
+        def delayed_read(record, checkpoint):
+            began.set()
+            while not release.is_set():
+                checkpoint()
+                release.wait(0.01)
+            return read_image(record, checkpoint)
+
+        with patch("animelibrary.indexer.read_image", side_effect=delayed_read):
+            try:
+                self.assertEqual(window.locations.root_list.count(), 1)
+                QTest.mouseClick(window.start_button, Qt.MouseButton.LeftButton)
+                self.wait_for(began.is_set, "El escaneo no arrancó en segundo plano")
+                QTest.mouseClick(window.pause_button, Qt.MouseButton.LeftButton)
+                self.assertEqual(window.status_text.text(), "Pausado")
+                self.assertTrue(window.resume_button.isEnabled())
+                QTest.mouseClick(window.resume_button, Qt.MouseButton.LeftButton)
+                self.assertTrue(window.pause_button.isEnabled())
+                QTest.mouseClick(window.pause_button, Qt.MouseButton.LeftButton)
+                QTest.mouseClick(window.cancel_button, Qt.MouseButton.LeftButton)
+                self.wait_for(lambda: window.scan_worker is None, "El escaneo pausado no se canceló")
+            finally:
+                release.set()
+
+        self.assertEqual(window.latest.status, "cancelled")
+        self.assertTrue(window.resume_button.isEnabled())
+        close_window()
+
+        with closing(connect(self.paths.database)) as conn:
+            latest = Catalog(conn).latest()
+        reopened = MainWindow(self.paths, latest)
+        reopened.tabs.setCurrentWidget(reopened.locations)
+        try:
+            reopened.show()
+            QTest.mouseClick(reopened.resume_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: reopened.scan_worker is None, "El escaneo guardado no terminó")
+            self.assertEqual(reopened.latest.status, "complete", reopened.log.toPlainText())
+            self.wait_for(lambda: reopened.stats_worker is None, "Estadísticas pendientes")
+            self.assertEqual(reopened.progress_bar.value(), 100)
+            self.assertEqual(reopened.scan_metrics[1].value.text(), "2")
+            self.assertEqual(reopened.stats_metrics[3].value.text(), "1")
+            self.assertEqual(reopened.formats.item(0, 0).text(), "PNG")
+        finally:
+            reopened.close()
+            self.wait_for(lambda: not reopened.isVisible(), "La segunda ventana no cerró")
+
+    def test_library_undo_runs_latest_move_directly(self):
+        with Image.new("RGB", (8, 8), "blue") as image:
+            image.save(self.source / "a.png")
+        elsewhere = self.paths.project_root / "otro destino"
+        elsewhere.mkdir()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            image_id, = conn.execute("SELECT id FROM images").fetchone()
+            edit_label(conn, image_id, "visual", "blue_eyes")
+            service = FileOperations(conn, self.paths.data, (self.source,))
+            result = service.run(service.plan("move", (image_id,), elsewhere), True, lambda: False)
+            self.assertEqual(result.rows[0]["state"], "complete")
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+
+        with patch("animelibrary.file_ui.PreviewDialog.exec", side_effect=AssertionError("Vista previa de Deshacer")), patch(
+            "animelibrary.file_ui.HistoryDialog.exec", side_effect=AssertionError("Deshacer abrió el historial")
+        ), patch("animelibrary.file_ui.ResultDialog.exec", side_effect=AssertionError("Deshacer abrió otro diálogo")):
+            window.library.undo_button.click()
+            self.wait_for(lambda: not window.file_actions.active and window.library.grid.count() == 1,
+                          window.statusBar().currentMessage)
+        self.assertTrue((self.source / "a.png").is_file())
+        self.assertFalse((elsewhere / "a.png").exists())
+        self.assertIn("1 de 1", window.statusBar().currentMessage())
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT related_id FROM file_operations WHERE kind='undo'").fetchone()[0],
+                             result.operation_id)
+            self.assertEqual(labels_for(conn, image_id)[0].name, "blue_eyes")
+
+    def test_locations_retires_multiple_sources_and_keeps_files(self):
+        sibling = self.paths.project_root / "otro origen"
+        target = self.paths.project_root / "destino"
+        sibling.mkdir()
+        target.mkdir()
+        for folder in (self.source, sibling, target):
+            with Image.new("RGB", (8, 8), "purple") as image:
+                image.save(folder / "prueba.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "source", sibling, self.paths.data)
+            storage.configure(conn, "destination", target, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, sibling, target])
+            before = [tuple(row) for row in conn.execute("SELECT id,sha256,present FROM images ORDER BY id")]
+        window = MainWindow(self.paths, None)
+        locations = window.locations
+        window.tabs.setCurrentWidget(locations)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        self.assertEqual(locations.root_list.selectionMode(), QAbstractItemView.SelectionMode.ExtendedSelection)
+        for row in range(locations.root_list.count()):
+            locations.root_list.item(row).setSelected(True)
+        self.assertEqual(len(locations.root_list.selectedItems()), 2)
+        self.assertTrue(locations.remove_source.isEnabled())
+        with patch("animelibrary.locations_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as consent:
+            locations.remove_source.click()
+            self.wait_for(lambda: not locations.editing and locations.root_list.count() == 0, locations.notice.text)
+            consent.assert_called_once()
+            self.assertIn("2 ubicaciones de origen", consent.call_args.args[2])
+        self.assertTrue(all((folder / "prueba.png").is_file() for folder in (self.source, sibling, target)))
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(len(storage.retired_locations(conn)), 2)
+            self.assertEqual(storage.destination(conn), target)
+            self.assertEqual([tuple(row) for row in conn.execute("SELECT id,sha256,present FROM images ORDER BY id")], before)
+
+    def test_tagging_completion_sound_for_all_modes_and_terminal_states(self):
+        cases = (
+            ("PixAI", PIXAI_SOURCE, False, ("running", "complete", "complete"), False, 1),
+            ("WD reanudado", AI_SOURCE, False, ("running", "paused", "running", "complete"), False, 1),
+            ("Clasificación", AI_SOURCE, True, ("running", "complete"), False, 1),
+            ("Pausado", AI_SOURCE, False, ("running", "paused"), False, 0),
+            ("Cancelado", AI_SOURCE, False, ("running", "cancelled"), False, 0),
+            ("Interrumpido", AI_SOURCE, False, ("running", "interrupted"), True, 0),
+            ("Fallo al cerrar", AI_SOURCE, False, ("running", "complete"), True, 0),
+        )
+
+        with patch("animelibrary.ai_ui.model_bundle", return_value=object()), patch(
+            "animelibrary.ai_ui.installed_bundle", return_value=object()
+        ):
+            window = MainWindow(self.paths, None)
+            self.addCleanup(self._close_test_window, window)
+            tags = window.tags
+            for name, source, ratings_only, statuses, fatal, sound_count in cases:
+                with self.subTest(name=name):
+                    jobs = []
+
+                    def job(_conn, options, _bundle, _control, report, log, _model, *, ratings_only):
+                        def run(resume):
+                            jobs.append((options.model, ratings_only, resume))
+                            log("Imagen de prueba · archivo no procesado")
+                            for status in statuses:
+                                report(InferenceProgress(1, status, 2, 2, 1, "CPU"))
+                            if fatal:
+                                raise RuntimeError("Interrupción sintética")
+
+                        return SimpleNamespace(run=run)
+
+                    with patch("animelibrary.ai_ui.load_options", return_value=AiOptions(model=source)), patch(
+                        "animelibrary.ai_ui.InferenceJob", side_effect=job
+                    ), patch("animelibrary.ai_ui.winsound.PlaySound") as sound:
+                        if ratings_only:
+                            tags.complete_ratings.click()
+                        else:
+                            tags.start.click()
+                        self.wait_for(lambda: tags.worker is None, tags.status.text)
+                        self.assertEqual(jobs, [(PIXAI_SOURCE if ratings_only else source, ratings_only, False)])
+                        tags._finished()
+                        self.assertEqual(sound.call_count, sound_count)
+                        if sound_count:
+                            sound.assert_called_once_with(
+                                "SystemNotification",
+                                winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT | winsound.SND_SYSTEM,
+                            )
+                            self.assertIn("1 error", tags.bar.format())
+                        self.assertRegex(tags.bar.format(), r"^2 / 2 · \d{2}:\d{2}:\d{2} · 1 error$")
+                        self.assertFalse(tags.elapsed_timer.isActive())
+                        if sound_count:
+                            self.assertIn("archivo no procesado", tags.log.toPlainText())
+                        if fatal:
+                            self.assertIn("Interrupción sintética", tags.status.text())
+
+    def test_completion_sound_preference_persists_and_controls_both_processes(self):
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+        self.paths.save_completion_sound(False)
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        tags, toggle = window.tags, window.ai_settings.completion_sound
+        settings_tab = window.tabs.widget(window.tabs.count() - 1)
+        self.assertTrue(settings_tab.isAncestorOf(toggle))
+        self.assertEqual(toggle.text(), "Reproducir sonido al finalizar procesos")
+        self.assertIn("etiquetado o el escaneo de Ubicaciones", toggle.toolTip())
+        self.assertFalse(toggle.isChecked())
+        toggle.setChecked(True)
+        started, release = Event(), Event()
+
+        def job(_conn, _options, _bundle, _control, report, _log, _model, *, ratings_only):
+            def run(_resume):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("Prueba de etiquetado agotada")
+                report(InferenceProgress(1, "complete", 2, 2, 0, "CPU"))
+
+            return SimpleNamespace(run=run)
+
+        with patch("animelibrary.ai_ui.installed_bundle", return_value=object()), patch(
+            "animelibrary.ai_ui.InferenceJob", side_effect=job
+        ), patch("animelibrary.ai_ui.winsound.PlaySound") as sound:
+            tags.complete_ratings.click()
+            try:
+                self.wait_for(started.is_set, tags.status.text)
+                toggle.setChecked(False)
+            finally:
+                release.set()
+            self.wait_for(lambda: tags.worker is None, tags.status.text)
+            self.assertIn("Etiquetado finalizado", tags.status.text())
+            window.tabs.setCurrentWidget(window.locations)
+            window.start_button.click()
+            self.wait_for(lambda: window.latest is not None and window.scan_worker is None,
+                          window.status_text.text)
+            self.assertEqual(window.latest.status, "complete")
+            sound.assert_not_called()
+
+        reopened = AiSettingsPane(AppPaths(self.paths.project_root))
+        self.assertFalse(reopened.completion_sound.isChecked())
+        reopened.completion_sound.setChecked(True)
+        reenabled = AiSettingsPane(AppPaths(self.paths.project_root))
+        self.assertTrue(reenabled.completion_sound.isChecked())
+
+    def test_scan_completion_sound_once_with_individual_file_errors(self):
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+        with Image.new("RGB", (16, 16), "red") as image:
+            image.save(self.source / "válida.png")
+        (self.source / "dañada.png").write_bytes(b"invalid image")
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        window.tabs.setCurrentWidget(window.locations)
+        with patch("animelibrary.ai_ui.winsound.PlaySound") as sound:
+            window.start_button.click()
+            self.wait_for(lambda: window.latest is not None and window.scan_worker is None,
+                          window.status_text.text)
+            self.assertEqual(window.latest.status, "complete")
+            self.assertEqual(window.latest.errors, 1)
+            window._scan_finished()
+            sound.assert_called_once()
+
+    def test_scan_sound_ignores_pause_cancel_interruption_and_incomplete(self):
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        window.tabs.setCurrentWidget(window.locations)
+        started, release = Event(), Event()
+        paused = Event()
+        checkpoint = ScanControl.checkpoint
+
+        def visit(_indexer, _directory):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Prueba de escaneo agotada")
+            return False
+
+        def observe_checkpoint(control, before_wait):
+            def acknowledge():
+                before_wait()
+                paused.set()
+            checkpoint(control, acknowledge)
+
+        with patch("animelibrary.ai_ui.winsound.PlaySound") as sound, patch.object(
+            window, "_confirm_new_scan", return_value=True
+        ):
+            with patch.object(Indexer, "_visit", new=visit), patch.object(
+                ScanControl, "checkpoint", new=observe_checkpoint,
+            ):
+                window.start_button.click()
+                try:
+                    self.wait_for(started.is_set, window.status_text.text)
+                    window.pause_button.click()
+                    release.set()
+                    self.wait_for(paused.is_set, window.status_text.text)
+                    self.assertIsNotNone(window.scan_worker)
+                    sound.assert_not_called()
+                finally:
+                    release.set()
+                    window.cancel_button.click()
+                self.wait_for(lambda: window.scan_worker is None, window.status_text.text)
+            self.assertEqual(window.latest.status, "cancelled")
+            sound.assert_not_called()
+
+            with patch.object(Indexer, "_visit", side_effect=RuntimeError("fallo sintético")):
+                window.start_button.click()
+                self.wait_for(lambda: window.scan_worker is None, window.status_text.text)
+            self.assertIn("fallo sintético", window.log.toPlainText())
+            sound.assert_not_called()
+
+            with patch.object(Indexer, "_visit", return_value=True):
+                window.start_button.click()
+                self.wait_for(lambda: window.scan_worker is None, window.status_text.text)
+            self.assertEqual(window.latest.status, "incomplete")
+            sound.assert_not_called()
+
+    def test_tagging_clock_in_progress_bar_survives_pause_resume_and_completion(self):
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        tags = window.tags
+        stamp = 100.0
+        pause_ready, finish = Event(), Event()
+
+        def job(_conn, _options, _bundle, control, report, _log, _model, *, ratings_only):
+            def run(_resume):
+                report(InferenceProgress(1, "running", 400, 125, 0, "CPU"))
+                if not pause_ready.wait(5):
+                    raise TimeoutError("Prueba del cronómetro agotada")
+                control.checkpoint(lambda: report(InferenceProgress(1, "paused", 400, 125, 0, "CPU")))
+                report(InferenceProgress(1, "running", 400, 200, 0, "CPU"))
+                if not finish.wait(5):
+                    raise TimeoutError("La prueba no terminó el etiquetado")
+                report(InferenceProgress(1, "complete", 400, 400, 0, "CPU"))
+
+            return SimpleNamespace(run=run)
+
+        with patch("animelibrary.ai_ui.monotonic", side_effect=lambda: stamp), patch(
+            "animelibrary.ai_ui.installed_bundle", return_value=object()
+        ), patch("animelibrary.ai_ui.InferenceJob", side_effect=job), patch("animelibrary.ai_ui.winsound.PlaySound"):
+            tags.complete_ratings.click()
+            try:
+                self.wait_for(lambda: tags.bar.text() == "125 / 400 · 00:00:00", tags.status.text)
+                self.assertEqual(tags.findChildren(QProgressBar), [tags.bar])
+                self.assertFalse(any("Tiempo transcurrido" in label.text() for label in tags.findChildren(QLabel)))
+                stamp += 15
+                tags.elapsed_timer.timeout.emit()
+                self.assertEqual(tags.bar.text(), "125 / 400 · 00:00:15")
+                tags.pause.click()
+                pause_ready.set()
+                self.wait_for(lambda: not tags.elapsed_timer.isActive(), tags.status.text)
+                stamp += 70
+                tags.elapsed_timer.timeout.emit()
+                self.assertEqual(tags.bar.text(), "125 / 400 · 00:00:15")
+                tags.resume.click()
+                self.wait_for(lambda: tags.bar.text() == "200 / 400 · 00:00:15", tags.status.text)
+                self.assertTrue(tags.elapsed_timer.isActive())
+                stamp += 50
+            finally:
+                pause_ready.set()
+                tags.resume.click()
+                finish.set()
+            self.wait_for(lambda: tags.worker is None, tags.status.text)
+            self.assertFalse(tags.elapsed_timer.isActive())
+            self.assertEqual(tags.bar.text(), "400 / 400 · 00:01:05")
+
+    def test_analysis_animation_follows_actual_work_and_error(self):
+        window = MainWindow(self.paths, None)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        self.wait_for(lambda: not organizer.activity_timer.isActive(), organizer.status.text)
+        started, release = Event(), Event()
+
+        def analyze(_):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Prueba de análisis agotada")
+            return 0
+
+        with patch.object(org, "analyze", side_effect=analyze):
+            try:
+                organizer._analyze()
+                self.wait_for(started.is_set, organizer.status.text)
+                self.assertTrue(organizer.activity_timer.isActive())
+                initial = organizer.activity.text()
+                self.wait_for(lambda: organizer.activity.text() != initial, "Los puntos no avanzaron")
+            finally:
+                release.set()
+            self.wait_for(lambda: not organizer.writing and not organizer.activity_timer.isActive(), organizer.status.text)
+
+        with patch.object(org, "analyze", side_effect=ValueError("fallo sintético")):
+            organizer._analyze()
+            self.wait_for(lambda: not organizer.writing and not organizer.activity_timer.isActive(), organizer.status.text)
+            self.assertIn("fallo sintético", organizer.status.text())
+        self.assertTrue(window.stats_button.toolTip())
+        self.assertTrue(window.library.move_selected.toolTip())
+        self.assertTrue(organizer.active_tag_button.toolTip())
+        self.assertTrue(window.locations.add_source.toolTip())
+        self.assertTrue(window.tags.complete_ratings.toolTip())
+        self.assertTrue(window.ai_settings.test_button.toolTip())
+
+    def test_main_starts_and_releases_the_catalog_lock(self):
+        code = """
+import sys
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QShortcut
+from PySide6.QtWidgets import QPushButton
+
+class BlockAudioImports:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in {"faster_whisper", "ctranslate2", "av"} or fullname in {
+            "PySide6.QtMultimedia", "animelibrary.voice", "animelibrary.voice_ui"
+        }:
+            raise AssertionError(f"Importación de audio: {fullname}")
+
+sys.meta_path.insert(0, BlockAudioImports())
+
+from animelibrary import __main__ as entry
+from animelibrary.config import AppPaths
+from animelibrary.ui import MainWindow
+
+class StartupWindow(MainWindow):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert [self.tabs.tabText(i) for i in range(self.tabs.count())] == [
+            "Biblioteca", "Organización", "Ubicaciones", "Etiquetas", "Estadísticas", "Configuración"
+        ]
+        assert self.locations.isAncestorOf(self.start_button)
+        assert all(button.text() != "Revisar imágenes" for button in self.tags.findChildren(QPushButton))
+        assert not hasattr(self.organization, "microphone")
+        assert not hasattr(self, "voice_settings")
+        assert all(shortcut.key().toString() != "F9" for shortcut in self.findChildren(QShortcut))
+        assert all("voz" not in button.text().casefold() for button in self.findChildren(QPushButton))
+        print("Ventana creada", flush=True)
+        QTimer.singleShot(100, self.close)
+
+entry.AppPaths = lambda: AppPaths(Path(sys.argv[1]))
+entry.MainWindow = StartupWindow
+raise SystemExit(entry.main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(self.paths.project_root)],
+            cwd=PROJECT_ROOT, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Ventana creada", result.stdout)
+        self.assertFalse(self.paths.lock.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

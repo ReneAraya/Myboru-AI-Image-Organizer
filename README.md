@@ -1,0 +1,149 @@
+# AnimeLibrary
+
+Biblioteca local con visor, búsqueda y etiquetas. El catálogo conserva las etiquetas, confirmaciones y sesiones de inferencia, además de los registros históricos de comparación.
+
+Indexador local de imágenes para Windows 10 (1809 o posterior) y Windows 11 de 64 bits. Requiere Python 3.14. [Compatibilidad de PySide6](https://doc.qt.io/qtforpython-6/overviews/qtdoc-supported-platforms.html).
+
+## Abrir la aplicación
+
+1. Abre esta carpeta en el Explorador.
+2. Haz doble clic en **AnimeLibrary.bat**.
+3. En **Ubicaciones**, añade una o varias carpetas de origen y selecciona la carpeta raíz de destino. Para los orígenes, usa **Elegir carpetas…**. La aplicación avisa si dos raíces de origen se solapan.
+4. En **Ubicaciones → Indexación**, pulsa **Iniciar escaneo**. Desde esa sección puedes ver el avance, pausar, cancelar y reanudar. Para incorporar imágenes que ya están en el destino, marca **Incluir la carpeta de destino** o usa **Indexar carpetas existentes**.
+5. Abre **Biblioteca** para buscar imágenes del destino. Abre **Organización** para clasificar y mover imágenes de las carpetas de origen. Cada vista tiene su propio contador.
+
+El orden de las pestañas es **Biblioteca**, **Organización**, **Ubicaciones**, **Etiquetas**, **Estadísticas** y **Configuración**.
+
+Para preparar una copia nueva, ejecuta estos comandos en PowerShell desde la carpeta del proyecto. La instalación inicial requiere acceso a los paquetes, incluido PySide6 Essentials. La aplicación funciona sin conexión.
+
+~~~powershell
+py -3.14 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install --no-cache-dir -e .
+~~~
+
+## Versión estable y archivos locales
+
+La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` parte de esa misma versión y queda reservada para el desarrollo futuro de Myboru.
+
+El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite y la configuración reproducible de PixAI. El catálogo, las miniaturas, las preferencias, las colecciones, los pesos descargados y el entorno `.venv` quedan en el equipo local. Consulta las secciones de PixAI y WD SwinV2 para preparar los modelos en una instalación nueva.
+
+## Unidades y rutas
+
+En **Ubicaciones**, **Elegir carpetas…** abre el diálogo nativo en Windows 10 y 11. Usa la barra de direcciones para navegar entre unidades y carpetas. Selecciona una carpeta, añade varias con **Ctrl** o elige un rango con **Mayús**, y pulsa **Añadir** una sola vez. AnimeLibrary vuelve a la última carpeta que visitaste en el diálogo, incluso si cancelaste. AnimeLibrary guarda las rutas válidas e indica cuáles se rechazaron y por qué. La indexación se inicia desde su propio control.
+
+Ubicaciones guarda las rutas de origen y destino en el catálogo. La migración conserva la selección anterior y muestra las rutas históricas cuyo uso requiere confirmación. Puedes identificarlas como origen o destino. Sus registros quedan fuera de las vistas principales hasta que se clasifique la ruta.
+
+Biblioteca y Organización muestran las imágenes de sus ubicaciones configuradas y disponibles. Una desconexión oculta sus imágenes y conserva sus registros y miniaturas. **Ubicaciones** muestra el estado, la última ruta y el recuento de imágenes ocultas. **Comprobar conexiones** actualiza los estados en segundo plano. Si cambia la ruta, **Volver a vincular…** comprueba la identidad de la carpeta o los SHA-256 antes de reasociar los registros.
+
+Selecciona orígenes con **Ctrl** o **Mayús** y usa **Quitar seleccionadas** para retirarlos juntos. Sus imágenes salen de las vistas activas y sus archivos se conservan. **Ubicaciones retiradas…** permite recuperar una carpeta como origen o destino, o desvincular sus registros conservando los archivos, las etiquetas y los hashes. Ambas acciones requieren confirmación. Si cambia una ruta, vuelve a revisar los movimientos pendientes que dependían de ella.
+
+## Biblioteca y etiquetas
+
+- Pulsa una etiqueta de la biblioteca o del visor para añadirla a la búsqueda. Puedes escribir términos como `1girl blue_eyes` o `naruto -sakura_haruno`. Se admiten hasta diez términos distintos, incluidas las exclusiones. Pulsa la × de un término para quitarlo y usa las flechas junto a la barra para recorrer el historial de búsqueda. Los prefijos `anime:`, `personaje:` y `general:` limitan la categoría.
+- Usa los filtros y el orden de la izquierda. Una búsqueda vacía permite recorrer las imágenes disponibles del destino. En el visor, usa las flechas para avanzar por los resultados filtrados, la rueda del ratón para ampliar, arrastra para desplazarte y pulsa **Escape** para volver a tu página.
+- Abre el menú **⋯** junto a una etiqueta del visor para editarla, quitarla o confirmarla. La procedencia puede consultarse al pasar el puntero. En **Etiquetas → Nombres y alias** puedes añadir términos alternativos para animes y personajes. WD sugiere etiquetas generales y personajes. PixAI añade predicciones de anime o franquicia, estilo, metadatos y clasificación. Las franquicias salen de su categoría de origen y se guardan como sugerencias revisables.
+- El control **Miniatura** de Biblioteca y Organización muestra el nivel actual de los seis tamaños disponibles. Usa **−** o **+** para cambiar de nivel. El paginador queda centrado bajo la cuadrícula y el número de imágenes por página se ajusta al espacio visible. La búsqueda, los filtros y la selección se conservan y el tamaño queda guardado en `data/vista.json`.
+- El escaneo detecta archivos desaparecidos. Las cuadrículas también comprueban en segundo plano los archivos de la página visible antes de mostrar sus miniaturas.
+- Las miniaturas se generan en segundo plano y se reutilizan en todos los tamaños desde `data/thumbnails`. La caché ocupa hasta 256 MiB y vuelve a generar archivos faltantes o dañados.
+- El visor ajusta la imagen a un máximo de 1920 × 1080, conservando la proporción. Reproduce GIF y WebP animados cuando Qt admite el códec y la imagen queda dentro del presupuesto de animación. Si no puede reproducirla, intenta mostrar el primer fotograma.
+- La decodificación reducida de libvips admite hasta 150 MP y archivos de hasta 256 MiB, con límites adicionales según el formato y la memoria estimada. Los formatos que requieren decodificación completa tienen un presupuesto menor.
+
+### Filtro de contenido
+
+En **Biblioteca**, usa **Contenido** para elegir **Todas**, **SFW**, **NSFW** o **Sin clasificar**. El filtro se combina con la búsqueda por etiquetas y también limita el recorrido del visor. **Escape** vuelve a la cuadrícula con el filtro activo. La elección dura durante la sesión.
+
+**SFW** reúne General y Sensitive, y **NSFW** reúne Questionable y Explicit. Se reutilizan las etiquetas `rating:g`, `rating:s`, `rating:q` y `rating:e` que PixAI guardó al superar su umbral. Cuando hay varias predicciones, se toma la de mayor confianza y, en caso de empate, la más restrictiva. La clasificación es una estimación.
+
+En el visor, **Cambiar clasificación…** permite elegir uno de los cuatro niveles. La corrección manual tiene prioridad sobre PixAI. **Restablecer automática** recupera la predicción guardada. Puedes seguir revisando la imagen abierta y luego continuar con las flechas o volver a la cuadrícula.
+
+Para completar las clasificaciones faltantes, usa **Etiquetas → Completar clasificación de Biblioteca**. Esta acción ejecuta PixAI localmente solo sobre las imágenes ordenadas disponibles sin clasificación. Conserva las correcciones manuales, la confianza y la procedencia de las predicciones, y guarda únicamente los resultados de clasificación.
+
+## Seleccionar y administrar archivos
+
+- Un clic selecciona solo esa imagen y un doble clic abre el visor. **Ctrl + clic** añade o quita imágenes. **Mayús + clic** selecciona un rango dentro de la página visible. Cambiar de página conserva la selección. Haz clic en un espacio vacío para vaciarla. Biblioteca también ofrece **Limpiar** y **Toda la página**. Si una imagen deja de estar disponible, sale de la selección.
+- Haz clic derecho sobre una miniatura o sobre la imagen abierta para abrirla, ubicarla en el Explorador, copiar su ruta, moverla o enviarla a la Papelera. Sobre una miniatura seleccionada, **Mover** y **Eliminar** trabajan con el conjunto seleccionado.
+- En **Mover a carpeta…**, pega la ruta o usa **Examinar…**. La confirmación reúne el total, la ruta de destino y los avisos sobre conflictos o carpetas fuera de las raíces de origen. Los nombres ocupados reciben un sufijo y el informe muestra el resultado por archivo. El selector recuerda el último destino manual confirmado y avisa si tiene que abrir otra ubicación.
+- **Deshacer** en Biblioteca revierte directamente la última operación pendiente. Para restaurar desde la Papelera, comprueba la referencia que devolvió Windows, la identidad del archivo, la huella SHA-256 y que la ruta original esté libre. Los envíos anteriores a esta versión que carecen de referencia necesitan recuperación desde la Papelera de Windows. **Herramientas → Historial de movimientos…** conserva el registro completo.
+- Entre unidades, la aplicación copia a un temporal del destino, verifica tamaño y SHA-256, publica el archivo sin sobrescritura y registra la copia antes de retirar el origen. Si el retiro falla, conserva ambos archivos. La acción **Eliminar** pide una sola confirmación con el número de imágenes. Usa la Papelera de Windows mediante Qt 6.12.0 y se cancela si el sistema propone una eliminación permanente. El resultado aparece en la barra de estado y cada envío queda registrado en Historial. [Implementación de Qt para Windows](https://github.com/qt/qtbase/blob/v6.12.0/src/corelib/io/qfilesystemengine_win.cpp).
+- Pulsa **Supr** en la cuadrícula para enviar la selección a la Papelera de Windows, o en el visor para enviar la imagen abierta. Este atajo ejecuta el envío directamente. El menú contextual pide confirmación. La barra de estado muestra el resultado y ofrece **Archivos sin enviar…** si hay fallos.
+- Si envías la imagen abierta a la Papelera, el visor continúa con la siguiente imagen disponible de la búsqueda actual, o con la anterior si llegaste al final. Si se agotan los resultados, vuelve a la cuadrícula. Una cancelación o un error conserva la imagen abierta.
+
+## PixAI local
+
+PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. En **Configuración** puedes cambiar de modelo, dispositivo o umbrales por categoría y pulsar **Guardar ajustes**. **Probar una imagen…** muestra el resultado de una prueba local en Configuración. Las etiquetas del catálogo se guardan mediante **Etiquetar biblioteca**.
+
+Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración**, selecciona PixAI y pulsa **Importar modelo local…**. AnimeLibrary comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
+
+Si hace falta preparar el entorno de PixAI para Windows, instala primero PyTorch desde su índice CUDA. [Paquetes oficiales de PyTorch](https://pytorch.org/get-started/previous-versions/).
+
+~~~powershell
+& .\.venv\Scripts\python.exe -m pip install --no-cache-dir torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+& .\.venv\Scripts\python.exe -m pip install --no-cache-dir -e ".[pixai]"
+~~~
+
+PixAI carga el modelo una vez por lote y procesa una imagen a la vez en un proceso local independiente. Conserva la precisión FP32, el preprocesador oficial y un presupuesto según la VRAM libre. Para imágenes de más de 32 MP, genera en memoria una versión reducida que mantiene la proporción. El catálogo asocia las etiquetas al original. Puedes pausar, cancelar y reanudar, y se reutilizan resultados cuando coinciden el archivo, el modelo y los ajustes de inferencia.
+
+Si aparece un error de CUDA o de memoria, elige **Solo CPU** y ejecuta **Probar una imagen…**.
+
+La barra de **Etiquetas** muestra el total procesado y el tiempo activo en formato HH:MM:SS para PixAI, WD SwinV2 y **Completar clasificación de Biblioteca**. El tiempo se detiene al pausar y continúa al reanudar. Al terminar o cancelar, el tiempo final permanece junto al resultado.
+
+El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Reproducir sonido al finalizar procesos** puedes cambiar el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
+
+## WD SwinV2 v3 como alternativa
+
+1. Descarga manualmente `model.onnx` (467 MB) y `selected_tags.csv` y guárdalos juntos. [Archivos oficiales de WD SwinV2 Tagger v3](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/main).
+2. En **Configuración**, pulsa **Importar modelo local…** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. El visor y la búsqueda funcionan desde el primer arranque.
+3. En **Etiquetas**, pulsa **Etiquetar biblioteca**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
+4. Usa **Pausar**, **Cancelar** o **Reanudar**. Con el mismo modelo y umbrales se reutiliza el etiquetado de archivos sin cambios. Puedes revisar las predicciones inciertas con **Pendientes de revisión** en Biblioteca.
+
+Para instalar las dependencias de WD, elige una de las dos variantes.
+
+~~~powershell
+& .\.venv\Scripts\python.exe -m pip install --no-cache-dir -e ".[ia]"
+# Alternativa con ONNX Runtime solo para CPU
+& .\.venv\Scripts\python.exe -m pip install --no-cache-dir -e ".[ia-cpu]"
+~~~
+
+La instalación de dependencias y la descarga manual del modelo pueden requerir conexión. La aplicación analiza localmente y vuelve a usar los archivos importados. [Proveedor CUDA de ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html).
+
+## Indexación en Ubicaciones y Estadísticas
+
+- **Pausar** detiene el trabajo en el siguiente punto de control. **Cancelar** guarda el avance. Usa **Reanudar** después de cancelar, cerrar la aplicación o reiniciar Windows. Se retoman las carpetas pendientes y se revisa desde el principio la carpeta que quedó a medias.
+- Un escaneo nuevo detecta altas, modificaciones y desapariciones dentro de las carpetas seleccionadas. Las carpetas solapadas se recorren una vez. Las carpetas inaccesibles se pueden reintentar. La conciliación de desapariciones solo se ejecuta cuando todas las carpetas se han recorrido correctamente.
+- La barra mide las carpetas visitadas entre las descubiertas. El total aumenta a medida que aparecen subcarpetas. Las copias duplicadas son los archivos adicionales que comparten un SHA-256.
+- Se catalogan JPG/JPEG, PNG/APNG, WebP, GIF, BMP, TIFF, ICO y AVIF. Un archivo legible con cabecera no reconocida o que excede el presupuesto de lectura puede conservar su SHA-256 y aparecer con dimensiones vacías y un aviso en el registro.
+- El catálogo, la selección y el registro persistente de errores están en **data**. **Estadísticas** muestra formatos, tamaño, duplicados y archivos desaparecidos. El recorrido se limita a directorios locales regulares. Excluye enlaces, uniones de directorio y la carpeta de datos.
+- El escaneo y la IA abren los originales en modo lectura. Windows gestiona la fecha de último acceso según la configuración del sistema de archivos. [Comportamiento de NTFS](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior).
+- El indexador reutiliza la huella cuando coinciden tamaño, fechas e identidad del archivo. Los cambios en una carpeta ya visitada durante una sesión se detectan en un escaneo nuevo.
+
+La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
+
+## Icono de Windows
+
+El recurso `animelibrary/assets/AnimeLibrary.ico` contiene tamaños de 16 a 256 píxeles y se incluye con el paquete. El futuro ejecutable de Windows debe usar este mismo archivo como icono del ejecutable e incluirlo también como recurso de la aplicación.
+
+## Organización por anime
+
+Las acciones de la esquina inferior derecha son **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**, en ese orden.
+
+1. Configura la carpeta raíz en **Ubicaciones**. En **Organización** aparece el destino guardado. Si elegiste una carpeta nueva por ruta, se crea al aplicar el primer movimiento autorizado.
+2. Pulsa **Analizar etiquetas**. Se usan las confirmaciones y las predicciones de PixAI guardadas. Para cambiar los criterios de confianza, abre **Herramientas → Umbrales de identificación…**. Una predicción de franquicia suficientemente fuerte y sin ambigüedad queda identificada. Las alternativas, los crossovers y las predicciones inciertas requieren revisión. Una etiqueta de personaje por sí sola no identifica la serie.
+3. Revisa las miniaturas y abre **Detalles** para ver el archivo, su estado y las advertencias. Pulsa un botón de candidato para confirmar el anime. Los porcentajes se ordenan de mayor a menor confianza. Usa Ctrl o Mayús para seleccionar varias imágenes y confirma el número de afectadas. Una asignación prepara el movimiento. El menú **Deshacer…** permite revertir la última clasificación o abrir el deshacer de movimientos.
+4. Para preparar las identificadas del filtro, usa **Herramientas → Aprobar identificadas del filtro…**. Pulsa **Aprobar propuestas** para abrir la vista previa del lote aprobado. Revisa las imágenes y los nombres finales antes de confirmar. Para mover manualmente la selección a otra carpeta, usa **Mover**. Para rutas fuera de las raíces escaneadas se pide autorización adicional. Cada ejecución procesa hasta 500 imágenes aprobadas. Los nombres ocupados reciben un sufijo y las carpetas de origen se conservan.
+5. En **Herramientas → Historial de movimientos…**, consulta el resultado por archivo o reanuda un lote cancelado o interrumpido. La recuperación verifica y registra el estado sin retirar archivos. **Deshacer…** ofrece revertir el último movimiento compatible.
+
+En **Herramientas**, **Animes y carpetas…** permite editar el destino individual y los alias de cada anime. Con **Agrupar series…**, selecciona dos o más series y asigna una carpeta común. Las etiquetas de cada serie se conservan. Dentro del diálogo del grupo, **Revisar imágenes ordenadas** abre una vista previa de los movimientos de ese grupo en el destino. Editar o eliminar un grupo cambia el destino de futuras propuestas.
+
+En **Organización**, el filtro **Sin identificar** muestra las imágenes de origen que aún carecen de una identificación. Abre una miniatura y usa las flechas para recorrer ese filtro. Selecciona una o varias imágenes y pulsa **Asignar anime…** para buscar o crear un anime. También puedes abrir **Clasificar por arrastre** y arrastrar la selección sobre un anime de la lista. La asignación confirmada queda guardada como etiqueta manual y prepara esas imágenes para la vista previa de Organización.
+
+**Etiqueta activa** busca animes y franquicias por su nombre canónico o alias. Combínala con un estado, como **Requiere confirmación**, para ver únicamente las imágenes pendientes que cumplen ambos filtros. Se incluyen las etiquetas visibles de PixAI y las confirmadas manualmente. La selección se conserva durante la sesión y **Limpiar** elimina el filtro de etiqueta.
+
+El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
+
+## Ejecutar las pruebas
+
+~~~powershell
+& .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+~~~
+
+Las pruebas usan catálogos pequeños, imágenes sintéticas y un modelo ONNX diminuto, con archivos temporales dentro de **data**.
