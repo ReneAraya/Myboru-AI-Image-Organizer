@@ -24,7 +24,7 @@ from animelibrary import locations as storage
 from animelibrary import organization as org
 from animelibrary import siglip_assets
 from animelibrary.ai_jobs import InferenceProgress
-from animelibrary.ai_model import AiOptions, load_options
+from animelibrary.ai_model import AiOptions, Bundle, load_options
 from animelibrary.ai_ui import AiSettingsPane
 from animelibrary.__main__ import startup_preferences
 from animelibrary.branding import APP_NAME
@@ -41,6 +41,7 @@ from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
 from animelibrary.style import DARK
+from animelibrary.tagging import TagSuggestion
 from animelibrary.ui import MainWindow
 
 
@@ -330,7 +331,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(library.profile_indicator.text(), profile.currentText())
 
         self.assertEqual(library.profile_indicator.toolTip(),
-                         "Indica qué tipo de imágenes está mostrando actualmente la biblioteca.")
+                         "Indica el perfil activo. El filtro de tipo cambia solo la vista de Biblioteca.")
         expect(["a.png", "c.png", "f.png"])
         self.wait_for(lambda: library.catalog_count.text() == "3 organizadas", library.catalog_count.text)
         library.search.setText("coincide")
@@ -360,7 +361,16 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.selected_ids, {ids["b.png"]})
         self.assertEqual(library.search.text(), "coincide")
         self.assertEqual(library.content_filter.currentData(), "sfw")
-        self.assertTrue(library.type_display.isHidden())
+        self.assertTrue(library.type_display.isVisible())
+        saved, theme = self.paths.profile_settings.read_bytes(), self.app.styleSheet()
+        library.type_display.setCurrentIndex(library.type_display.findData("all"))
+        expect(["a.png", "b.png", "c.png", "d.png"])
+        self.assertIn("fuera del perfil", library.type_scope_note.text())
+        self.assertEqual(profile.currentData(), "real")
+        self.assertEqual(self.paths.profile_settings.read_bytes(), saved)
+        self.assertEqual(self.app.styleSheet(), theme)
+        library.type_display.setCurrentIndex(library.type_display.findData("profile"))
+        expect(["b.png"])
 
         def classify(item, title):
             entry = item.data(Qt.ItemDataRole.UserRole)
@@ -430,9 +440,10 @@ class GuiTests(unittest.TestCase):
             window.tabs.setCurrentWidget(library)
             self.wait_for(lambda: not library._loading and library.count.text() == "Sin resultados", library.count.text)
             self.assertFalse(calls)
-            library.all_types_button.click()
+            library.type_display.setCurrentIndex(library.type_display.findData("all"))
             self.wait_for(lambda: not library._loading and library.grid.count() == 3, library.count.text)
-            self.assertEqual(library.profile_indicator.text(), "Ambos")
+            self.assertEqual(library.profile_indicator.text(), "Arte digital")
+            self.assertEqual(window.preferences.profile, "art")
             self.assertEqual(library.type_display.currentData(), "all")
             self.assertFalse(calls)
             library.type_display.setCurrentIndex(library.type_display.findData("pending"))
@@ -449,7 +460,94 @@ class GuiTests(unittest.TestCase):
             window.tabs.setCurrentWidget(library)
             self.wait_for(lambda: not library._loading and library.grid.count() == 0, library.count.text)
             library.type_display.setCurrentIndex(library.type_display.findData("profile"))
-            self.wait_for(lambda: not library._loading and library.grid.count() == 3, library.count.text)
+            self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
+            self.assertEqual(library.grid.item(0).text(), "old-art.png")
+
+    def test_mixed_source_reports_empty_specialist_and_refreshes_organization(self):
+        names = ("anime.png", "foto.png", "dudosa.png")
+        for index, name in enumerate(names):
+            with Image.new("RGB", (14, 14), (index * 45, 30, 0)) as image:
+                image.save(self.source / name)
+        originals = {path: path.read_bytes() for path in self.source.iterdir()}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+
+        class Classifier:
+            device = "CPU"
+            fallback = ""
+
+            def predict(self, path, _):
+                kind, category = (REAL_LIFE, "photo") if path.name == "foto.png" else (UNCLASSIFIED, "ambiguous")
+                return ImageTypeDecision(kind, category, {}, 2.0, 1.0)
+
+            def close(self):
+                pass
+
+        tagged = []
+
+        class Specialist:
+            device = "CPU"
+
+            def predict(self, path, _):
+                tagged.append(path.name)
+                return [TagSuggestion("anime", "naruto", PIXAI_SOURCE, .98)], False
+
+        bundle = Bundle(self.paths.models, "mixed", PIXAI_SOURCE)
+        with patch("animelibrary.ai_ui.model_bundle", return_value=bundle), patch(
+            "animelibrary.ai_ui.installed_bundle", return_value=bundle
+        ) as configured, patch("animelibrary.ai_ui.open_model", return_value=Specialist()) as opened, patch(
+            "animelibrary.type_ui.installed_siglip", return_value=self.paths.models
+        ), patch("animelibrary.type_ui.SiglipModel", return_value=Classifier()), patch.object(
+            AiSettingsPane, "notify_completion"
+        ) as notify:
+            window = MainWindow(self.paths, None)
+            window.show()
+            self.addCleanup(self._close_test_window, window)
+            library, organizer, pane, tags = window.library, window.organization, window.type_classification, window.tags
+            window.tabs.setCurrentWidget(tags)
+            tags.start.click()
+            self.wait_for(lambda: tags.worker is None, tags.status.text)
+            self.assertIn("0 imágenes elegibles", tags.status.text())
+            self.assertIn("3 disponibles para clasificar con SigLIP 2", tags.status.text())
+            opened.assert_not_called()
+            notify.assert_not_called()
+            with closing(connect(self.paths.database)) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM tag_sessions").fetchone()[0], 0)
+                anime_id = conn.execute("SELECT id FROM images WHERE name='anime.png'").fetchone()[0]
+                set_image_type(conn, (anime_id,), DIGITAL_ART)
+
+            tags.classify_types.click()
+            self.assertIs(tags.analysis_tabs.currentWidget(), pane)
+            with patch("animelibrary.type_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                pane.pending.click()
+                self.wait_for(lambda: pane.worker is None, pane.status.text)
+            self.assertIn("1 vida real · 1 para revisión", pane.status.text())
+
+            organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(org.IDENTIFIED))
+            self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 0, organizer.summary.text)
+            tags.analysis_tabs.setCurrentIndex(0)
+            tags.start.click()
+            self.wait_for(lambda: tags.worker is None, tags.status.text)
+            configured.assert_called_with(self.paths, PIXAI_SOURCE)
+            opened.assert_called_once()
+            self.assertEqual(tagged, ["anime.png"])
+            self.assertTrue(tags.bar.format().startswith("1 / 1 · "))
+
+            window.tabs.setCurrentWidget(organizer)
+            self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.summary.text)
+            self.assertEqual(organizer.grid.item(0).text(), "anime.png")
+            window.tabs.setCurrentWidget(library)
+            library.type_display.setCurrentIndex(library.type_display.findData("all"))
+            self.wait_for(lambda: not library._loading and library.grid.count() == 0, library.count.text)
+
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM pixai_inference WHERE state='done'").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_type_predictions").fetchone()[0], 2)
+            self.assertIn("naruto", {label.name.casefold().replace(" ", "_") for label in labels_for(conn, anime_id)})
+            self.assertEqual(conn.execute("SELECT image_type_source FROM images WHERE id=?", (anime_id,)).fetchone()[0],
+                             "manual")
+        self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
 
     def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
         cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))

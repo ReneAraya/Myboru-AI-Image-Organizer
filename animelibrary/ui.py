@@ -107,7 +107,6 @@ class MainWindow(QMainWindow):
         self.library = LibraryPane(paths, open_locations=self._open_locations, profile=self.preferences.profile)
         self.library.can_classify = lambda: self._can_edit_locations() and not self.locations.editing
         self.library.image_types_changed.connect(self._image_types_changed)
-        self.library.all_types_requested.connect(self._show_all_types)
         self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
         self.tags = TagsPane(paths, self.ai_settings)
         self.type_classification = TypePane(
@@ -156,7 +155,7 @@ class MainWindow(QMainWindow):
             self._closing or self._maintenance_active or self.type_classification.busy()
             or self.file_actions.active or self.tags.worker
         )
-        self.tags.changed.connect(self._tagging_changed)
+        self.tags.changed.connect(self._refresh_labels)
         self.tags.idle.connect(self._close_when_idle)
         self.ai_settings.idle.connect(self._close_when_idle)
         self.tabs.addTab(self.library, "Biblioteca")
@@ -210,11 +209,6 @@ class MainWindow(QMainWindow):
         self.ai_settings.set_profile(profile)
         self.tags.set_profile(profile)
 
-    def _show_all_types(self):
-        profile = self.profile_settings.profile
-        profile.setCurrentIndex(profile.findData("both"))
-        self.library.show_all_types()
-
     def _can_classify_types(self):
         return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
                     or self.file_actions.active or self.ai_settings.importing or self.ai_settings.testing
@@ -247,12 +241,6 @@ class MainWindow(QMainWindow):
         for pane in (self.library, self.organization):
             if pane.viewer.entry is not None:
                 pane.viewer.editor.set_entry(pane.viewer.entry)
-
-    def _tagging_changed(self):
-        if self.tags.reanalysis:
-            self._refresh_labels()
-        else:
-            self.library.modified()
 
     def _catalog_cleaned(self, mode):
         if mode != "wd" or self.ai_settings.active_source == AI_SOURCE:

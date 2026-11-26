@@ -33,9 +33,9 @@ En **Configuración → Perfil**, elige **Arte digital**, **Vida real** o **Ambo
 
 **Modelos activos** muestra la selección, la instalación local y la disponibilidad. En Arte digital, PixAI es el modelo inicial y WD SwinV2 es la alternativa. Vida real usa SigLIP 2 para clasificar el tipo general. Marca **Cambiar modelo** para editar la selección y pulsa **Guardar modelo**. Ambos usa las selecciones de cada perfil. La importación de PixAI y WD, las pruebas de imágenes y los ajustes de dispositivo y umbrales están en **Configuración → Modelos locales**.
 
-Biblioteca indica el perfil activo junto a **Filtros**. Arte digital y Vida real muestran sus tipos respectivos. Ambos muestra los dos tipos. Usa **Todos los tipos** para consultar también los pendientes o **Tipo sin clasificar** para revisarlos por separado. En los perfiles individuales, **Ver todos los tipos** abre esa consulta en Ambos. El tipo se combina con la búsqueda y con SFW/NSFW, se aplica en el visor y conserva las selecciones que sigan siendo compatibles al cambiar de perfil.
+Biblioteca indica el perfil activo junto a **Filtros**. **Solo este perfil** muestra los tipos clasificados del perfil elegido. **Ver todos los tipos** incluye los pendientes y los demás tipos. **Tipo sin clasificar** muestra solo los pendientes. Las tres vistas están disponibles en cada perfil y conservan su tema y preferencia guardada. El filtro se combina con la búsqueda y SFW/NSFW y se aplica también en el visor y la paginación. Biblioteca sigue mostrando las imágenes en ubicaciones de destino disponibles.
 
-Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. Al actualizar el catálogo, una asignación explícita de anime corroborada por PixAI vigente puede conservarse como evidencia de arte digital. El resto queda pendiente de revisión.
+Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. La actualización recupera como Arte digital las asignaciones manuales de anime acompañadas de un movimiento por anime completado y con la misma huella del archivo actual. Conserva las decisiones manuales y las revisiones vigentes de SigLIP 2. Las demás imágenes históricas sin tipo quedan accesibles en **Tipo sin clasificar** y se pueden evaluar con SigLIP 2 cuando el usuario lo solicite.
 
 **Análisis de arte** activa PixAI y WD SwinV2 en Arte digital y Ambos. Desactívalo para bloquear la ejecución de los dos modelos mientras conservas el acceso a la biblioteca y a los resultados guardados. Cambiar el perfil o el tema mantiene el catálogo compartido y no inicia inferencias. El análisis local de rostros, personas, animales, objetos y documentos se incorporará más adelante. La disponibilidad de cada familia de análisis se controla por separado.
 
@@ -49,7 +49,7 @@ Una vez instalado, el cargador abre la configuración, el tokenizador y los peso
 
 **Clasificar pendientes…** pide confirmar el número de imágenes. Omite decisiones manuales y resultados vigentes ya procesados. **Clasificar selección…** vuelve a evaluar las imágenes elegidas y conserva las decisiones manuales. Pausar y cancelar conservan el avance ya guardado. Al terminar, Biblioteca y Organización se actualizan y se usa el ajuste de sonido existente.
 
-SigLIP 2 compara dos descripciones inglesas por categoría para fotografía, anime 2D, dibujo o ilustración, render 3D y documento físico. También puntúa capturas, páginas digitales e imágenes ambiguas para decidir cuándo abstenerse. Guarda la categoría, los logits, el margen, el dispositivo, la revisión oficial, el método y la fecha en el registro de predicciones automáticas. Las decisiones manuales conservan su propia procedencia. PixAI y WD etiquetan imágenes catalogadas como **Arte digital**.
+SigLIP 2 compara dos descripciones inglesas por categoría para fotografía, anime 2D, dibujo o ilustración, render 3D y documento físico. También puntúa capturas, páginas digitales e imágenes ambiguas para decidir cuándo abstenerse. Guarda la categoría, los logits, el margen, el dispositivo, la revisión oficial, el método y la fecha en el registro de predicciones automáticas. Las decisiones manuales conservan su propia procedencia. PixAI y WD etiquetan imágenes catalogadas como **Arte digital**. Después de indexar una carpeta mixta, ejecuta primero **Clasificar pendientes…** y luego **Etiquetar arte digital**. El etiquetador indica cuántas imágenes son elegibles y cuántas están disponibles para SigLIP 2. Si hay cero elegibles, muestra el motivo y ofrece acceso a la clasificación de tipo. Las propuestas que resulten de las nuevas etiquetas aparecen en **Organización** mientras los archivos estén en origen.
 
 ### Regla piloto y resultados
 
@@ -104,7 +104,7 @@ Para completar las clasificaciones faltantes, usa **Etiquetas → Completar clas
 
 ## PixAI local
 
-PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. El modelo principal se cambia en **Configuración → Perfil**. En **Modelos locales** puedes ajustar el dispositivo y los umbrales, guardar los ajustes y usar **Probar una imagen…** para revisar un resultado local. Las etiquetas del catálogo se guardan mediante **Etiquetar biblioteca**.
+PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. El modelo principal se cambia en **Configuración → Perfil**. En **Modelos locales** puedes ajustar el dispositivo y los umbrales, guardar los ajustes y usar **Probar una imagen…** para revisar un resultado local. Las etiquetas del catálogo se guardan mediante **Etiquetar arte digital**.
 
 Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos locales → Importar modelo local…**, elige **PixAI v1.0**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
 
@@ -121,13 +121,13 @@ Si aparece un error de CUDA o de memoria, elige **Solo CPU** y ejecuta **Probar 
 
 La barra de **Etiquetas** muestra el total procesado y el tiempo activo en formato HH:MM:SS para PixAI, WD SwinV2 y **Completar clasificación de Biblioteca**. El tiempo se detiene al pausar y continúa al reanudar. Al terminar o cancelar, el tiempo final permanece junto al resultado.
 
-El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Perfil**, la opción **Reproducir sonido al finalizar procesos** cambia el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
+El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones, interrupciones y los intentos sin imágenes elegibles permanecen en silencio. En **Configuración → Perfil**, la opción **Reproducir sonido al finalizar procesos** cambia el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
 
 ## WD SwinV2 v3 como alternativa
 
 1. Descarga manualmente `model.onnx` (467 MB) y `selected_tags.csv` y guárdalos juntos. [Archivos oficiales de WD SwinV2 Tagger v3](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/main).
 2. En **Configuración → Modelos locales → Importar modelo local…**, elige **WD SwinV2 v3** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. Para usar WD en futuros etiquetados, elígelo y guárdalo en **Configuración → Perfil → Arte digital**.
-3. En **Etiquetas**, pulsa **Etiquetar biblioteca**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
+3. En **Etiquetas**, pulsa **Etiquetar arte digital**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
 4. Usa **Pausar**, **Cancelar** o **Reanudar**. Con el mismo modelo y umbrales se reutiliza el etiquetado de archivos sin cambios. Puedes revisar las predicciones inciertas con **Pendientes de revisión** en Biblioteca.
 
 Para instalar las dependencias de WD, elige una de las dos variantes.

@@ -7,11 +7,13 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
+from animelibrary import locations as storage
 from animelibrary.ai_jobs import InferenceJob, latest_session
 from animelibrary.ai_model import AiOptions, Bundle, WdModel, import_bundle, load_bundle
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import quick_record, signature
+from animelibrary.image_types import DIGITAL_ART, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.tag_store import AI_SOURCE, edit_label, labels_for, needs_review
 from animelibrary.tagging import TagSuggestion
@@ -129,9 +131,11 @@ class AiTests(unittest.TestCase):
         self.assertEqual(model.device, "CPU")
         self.assertEqual([label.name for label in labels], ["blue_eyes"])
 
+        storage.configure(self.conn, "source", original, self.paths.data)
         Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run([original])
-        InferenceJob(self.conn, options, bundle, ScanControl(), lambda _: None, lambda _: None).run()
         image_id = self.conn.execute("SELECT id FROM images").fetchone()[0]
+        set_image_type(self.conn, (image_id,), DIGITAL_ART)
+        InferenceJob(self.conn, options, bundle, ScanControl(), lambda _: None, lambda _: None).run()
         item, = labels_for(self.conn, image_id)
         self.assertFalse(item.manual)
         self.assertAlmostEqual(item.confidence, 1.0)

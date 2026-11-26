@@ -11,7 +11,9 @@ from animelibrary.config import AppPaths
 from animelibrary.database import SCHEMA_VERSION, Catalog, connect, initialize
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.library import Query, ordered_count, page
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag
+from test_library import record
 
 
 class ImageTypeTests(unittest.TestCase):
@@ -97,6 +99,55 @@ class ImageTypeTests(unittest.TestCase):
         with closing(connect(backup)) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
         self.assert_legacy_data(originals, protected)
+
+    def test_v10_recovers_confirmed_moves_and_keeps_other_history_visible(self):
+        initialize(self.paths.database)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            with conn:
+                conn.execute("PRAGMA user_version=10")
+                conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
+                historical = [record(conn, self.source, f"anime-{number:03}.png", number)
+                              for number in range(1, 241)]
+                pending, manual_photo, manual_pending, siglip_review, stale, no_move = (
+                    record(conn, self.source, name, number)
+                    for number, name in enumerate(("only-path.png", "photo.png", "manual-pending.png",
+                                                   "siglip-review.png", "changed.png", "not-moved.png"), 241)
+                )
+                conn.execute("UPDATE images SET location_id=(SELECT id FROM locations WHERE role='destination')")
+                assigned = [*historical, manual_photo, manual_pending, siglip_review, stale, no_move]
+                tag = ensure_tag(conn, "anime", "naruto")
+                conn.executemany("INSERT INTO image_tags VALUES (?,?,'manual',NULL)",
+                                 ((image, tag) for image in assigned))
+                conn.executemany("INSERT INTO organization_assignments SELECT id,sha256,? FROM images WHERE id=?",
+                                 ((tag, image) for image in assigned))
+                operation = conn.execute("INSERT INTO file_operations(kind,state) VALUES('move','complete')").lastrowid
+                conn.execute("INSERT INTO organization_jobs VALUES (?,?)", (operation, str(self.source)))
+                conn.executemany(
+                    """INSERT INTO file_operation_items(operation_id,image_id,origin,destination,digest,state)
+                       SELECT ?,id,'old',path,sha256,'complete' FROM images WHERE id=?""",
+                    ((operation, image) for image in [pending, *assigned[:-1]]),
+                )
+                conn.execute("UPDATE file_operation_items SET digest=? WHERE image_id=?", (b"z" * 32, stale))
+                conn.execute("""INSERT INTO image_type_predictions
+                    (image_id,digest,model,revision,method,image_type,device,status)
+                    SELECT id,sha256,'siglip','test','test','unclassified','CPU','review' FROM images WHERE id=?""",
+                    (siglip_review,))
+            set_image_type(conn, (manual_photo,), REAL_LIFE)
+            set_image_type(conn, (manual_pending,), UNCLASSIFIED)
+
+        initialize(self.paths.database)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(ordered_count(conn, (DIGITAL_ART,)), len(historical))
+            self.assertEqual(ordered_count(conn, (REAL_LIFE,)), 1)
+            self.assertEqual(ordered_count(conn), 246)
+            art = Query(location="destination", image_types=(DIGITAL_ART,))
+            self.assertEqual(page(conn, art, 3).total, len(historical))
+            self.assertEqual(len(page(conn, art, 3).rows), 24)
+            review = page(conn, Query(location="destination", image_types=(UNCLASSIFIED,)), 0)
+            self.assertEqual({entry.id for entry in review.rows}, {pending, manual_pending, siglip_review, stale, no_move})
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_tags").fetchone()[0], len(assigned))
+            self.assertEqual(conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], 0)
 
     def test_type_change_is_manual_and_atomic_for_an_unavailable_selection(self):
         initialize(self.paths.database)

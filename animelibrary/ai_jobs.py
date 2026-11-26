@@ -12,6 +12,7 @@ from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
 from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
 from .tagging import TagSuggestion
+from .type_jobs import count_candidates
 
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
@@ -35,6 +36,7 @@ class InferenceProgress:
     processed: int
     errors: int
     device: str = ""
+    pending_types: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +88,9 @@ class InferenceJob:
             self.pending = PENDING.format(table=self.table)
             self.pending_args = (self.key,)
         self.device = ""
+        self.pending_types = 0
 
-    def _start(self, resume: bool) -> sqlite3.Row:
+    def _start(self, resume: bool) -> sqlite3.Row | None:
         if resume and self.reanalysis:
             raise ValueError("Vuelve a elegir la selección para iniciar un reanálisis.")
         with self.conn:
@@ -106,23 +109,30 @@ class InferenceJob:
                 ).fetchone()
                 if self.reanalysis and row[0] != self.conn.execute("SELECT count(*) FROM pixai_selection").fetchone()[0]:
                     raise ValueError("Cambió la selección. Vuelve a elegir las imágenes disponibles.")
-                session_id = self.conn.execute(
+                if row[0] == 0:
+                    return None
+                self.conn.execute(
                     """INSERT INTO tag_sessions(status, model_key, max_id, total, model_source)
                        VALUES ('running', ?, ?, ?, ?)""", (self.key, row[1], row[0], self.session_source),
-                ).lastrowid
+                )
         return latest_session(self.conn, self.session_source)
 
-    def _status(self, status: str):
+    def _status(self, status: str, *, report=True):
         with self.conn:
             self.conn.execute(
                 "UPDATE tag_sessions SET status = ? WHERE id = ?", (status, self.session_id)
             )
-        self._report()
+        if report:
+            self._report()
+
+    def _report_empty(self, session_id=0):
+        self.report(InferenceProgress(session_id, "empty", 0, 0, 0, pending_types=self.pending_types))
 
     def _report(self):
         row = self.conn.execute("SELECT * FROM tag_sessions WHERE id = ?", (self.session_id,)).fetchone()
         self.report(InferenceProgress(
-            row["id"], row["status"], row["total"], row["processed"], row["errors"], self.device
+            row["id"], row["status"], row["total"], row["processed"], row["errors"],
+            self.device, self.pending_types,
         ))
 
     def _rows(self, last_id: int, max_id: int):
@@ -176,8 +186,7 @@ class InferenceJob:
                         (image_id, self.source),
                     )
                     self._save_labels(image_id, result.labels)
-                    if self.reanalysis:
-                        updated_reviews.append(image_id)
+                    updated_reviews.append(image_id)
                 if not self.ratings_only and not (self.reanalysis and result.error):
                     self.conn.execute(
                         f"""INSERT OR REPLACE INTO {self.table}
@@ -200,7 +209,12 @@ class InferenceJob:
         results.clear()
 
     def run(self, resume: bool = False):
+        if not self.reanalysis and not self.ratings_only:
+            self.pending_types = count_candidates(self.conn)
         session = self._start(resume)
+        if session is None:
+            self._report_empty()
+            return
         self.session_id = session["id"]
         current_id, max_id = session["last_id"], session["max_id"]
         self._report()
@@ -243,7 +257,9 @@ class InferenceJob:
                 self._flush(results)
                 self._report()
             self.control.check_cancel()
-            self._status("complete")
+            self._status("complete", report=model is not None)
+            if model is None:
+                self._report_empty(self.session_id)
         except ScanCancelled:
             self._flush(results)
             self._status("cancelled")

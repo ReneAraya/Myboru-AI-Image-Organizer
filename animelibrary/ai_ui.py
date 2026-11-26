@@ -29,6 +29,7 @@ STATES = {
     "cancelled": "Etiquetado cancelado · avance guardado",
     "interrupted": "Etiquetado interrumpido · avance guardado",
     "complete": "Etiquetado finalizado",
+    "empty": "0 imágenes elegibles para etiquetar",
 }
 
 
@@ -61,8 +62,8 @@ class AiWorker(QThread):
                 last_status = update.status
                 if update.device:
                     self.model_state.emit(source, f"Último dispositivo · {update.device}")
-                elif update.status == "complete":
-                    self.model_state.emit(source, "Sin imágenes pendientes")
+                elif update.status == "empty":
+                    self.model_state.emit(source, "0 imágenes elegibles para el modelo")
                 self.progress.emit(update)
 
             with exclusive_inference(), closing(connect(self.paths.database)) as conn:
@@ -406,6 +407,7 @@ class TagsPane(QWidget):
 
     def add_type_classification(self, pane):
         self.analysis_tabs.addTab(pane, "Clasificar tipo de imagen")
+        self.classify_types.clicked.connect(lambda: self.analysis_tabs.setCurrentWidget(pane))
 
     def set_profile(self, profile):
         real = profile == "real"
@@ -420,7 +422,7 @@ class TagsPane(QWidget):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         action = QHBoxLayout()
-        self.start = QPushButton("Etiquetar biblioteca")
+        self.start = QPushButton("Etiquetar arte digital")
         self.start.setToolTip("Etiqueta las imágenes de Arte digital pendientes con el modelo seleccionado.")
         self.start.setObjectName("primary")
         self.pause = QPushButton("Pausar")
@@ -442,7 +444,10 @@ class TagsPane(QWidget):
         layout.addLayout(action)
         self.status = QLabel()
         self.status.setObjectName("statusText")
+        self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.classify_types = QPushButton("Ir a clasificación con SigLIP 2")
+        layout.addWidget(self.classify_types, alignment=Qt.AlignmentFlag.AlignLeft)
         self.bar = QProgressBar()
         self.bar.setObjectName("taggingProgress")
         self.bar.setAccessibleName("Progreso y tiempo de etiquetado")
@@ -670,19 +675,29 @@ class TagsPane(QWidget):
     def _show(self, progress):
         self._shown_progress = progress
         if not self.ratings_only and not self.reanalysis:
-            self.latest = progress
+            if progress.status != "empty":
+                self.latest = progress
+            elif progress.id:
+                self.latest = None
         if self.worker is not None:
             if progress.status == "running":
                 self._start_elapsed_time()
             else:
                 self._stop_elapsed_time()
         device = f" · {progress.device}" if progress.device else ""
-        if not self.cancelling or progress.status in ("cancelled", "complete", "interrupted"):
+        if not self.cancelling or progress.status in ("cancelled", "complete", "interrupted", "empty"):
             if self.reanalysis:
                 activity = "Reanálisis con PixAI · "
             else:
                 activity = "Clasificación de contenido · " if self.ratings_only else ""
-            self.status.setText(activity + STATES[progress.status] + device)
+            message = activity + STATES[progress.status] + device
+            if progress.status in ("running", "empty") and not self.ratings_only:
+                model = MODEL_NAMES[PIXAI_SOURCE if self.reanalysis else self.loaded_source]
+                message = (f"{message} · {progress.total} elegibles para {model}"
+                           if progress.status == "running" else f"{message} con {model}")
+            if progress.pending_types:
+                message += f" · {progress.pending_types} disponibles para clasificar con SigLIP 2"
+            self.status.setText(message)
         self.bar.setMaximum(max(1, progress.total))
         value = self.bar.maximum() if progress.status == "complete" else progress.processed
         self.bar.setValue(min(value, self.bar.maximum()))

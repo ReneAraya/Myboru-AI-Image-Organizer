@@ -3,8 +3,8 @@ from dataclasses import dataclass
 
 PROFILES = {
     "art": ("Arte digital", "Muestra anime, ilustraciones y arte digital, con herramientas de anime."),
-    "real": ("Vida real", "Muestra fotografías y otras imágenes de vida real."),
-    "both": ("Ambos", "Muestra los dos tipos y permite revisar imágenes con el tipo pendiente."),
+    "real": ("Vida real", "Muestra fotografías y documentos clasificados como Vida real."),
+    "both": ("Ambos", "Muestra Arte digital y Vida real."),
 }
 REAL_UNAVAILABLE = "El reconocimiento especializado de personas, animales y objetos se incorporará más adelante."
 
