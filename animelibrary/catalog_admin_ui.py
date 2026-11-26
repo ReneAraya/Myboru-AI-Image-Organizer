@@ -132,7 +132,7 @@ class CatalogDataPane(QWidget):
         ids = self.selected_ids(role)
         selection = self._read(lambda conn: tuple((row["id"], row["sha256"]) for row in conn.execute(
             f"""SELECT i.id,i.sha256 FROM images i WHERE {ACTIVE_IMAGES}
-                AND i.id IN (SELECT value FROM json_each(?))
+                AND i.image_type='digital_art' AND i.id IN (SELECT value FROM json_each(?))
                 AND i.location_id IN (SELECT id FROM locations WHERE role=?) ORDER BY i.id""",
             (json.dumps(ids), role),
         )))
@@ -144,7 +144,7 @@ class CatalogDataPane(QWidget):
         images = "1 imagen disponible" if len(selection) == 1 else f"{len(selection):,} imágenes disponibles"
         message = f"¿Actualizar las predicciones PixAI de {images} de la selección?".replace(",", ".")
         if unavailable := len(ids) - len(selection):
-            message += f"\nImágenes de la selección que ya no están disponibles: {unavailable}."
+            message += f"\nImágenes no disponibles o fuera de Arte digital: {unavailable}."
         message += "\nSe conservarán las confirmaciones manuales y los archivos originales."
         box = QMessageBox(
             QMessageBox.Icon.Question, "Reanalizar con PixAI", message,

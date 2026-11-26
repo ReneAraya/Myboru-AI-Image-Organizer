@@ -401,6 +401,9 @@ class TagsPane(QWidget):
         self._buttons()
         self._catalog_refresh()
 
+    def add_type_classification(self, pane):
+        self.analysis_tabs.addTab(pane, "Clasificar tipo de imagen")
+
     def set_profile(self, profile):
         real = profile == "real"
         was_real = self.analysis_tabs.currentWidget() is self.real_tab
@@ -415,7 +418,7 @@ class TagsPane(QWidget):
         layout = QVBoxLayout(widget)
         action = QHBoxLayout()
         self.start = QPushButton("Etiquetar biblioteca")
-        self.start.setToolTip("Inicia el etiquetado de las imágenes pendientes con el modelo seleccionado.")
+        self.start.setToolTip("Etiqueta las imágenes de Arte digital pendientes con el modelo seleccionado.")
         self.start.setObjectName("primary")
         self.pause = QPushButton("Pausar")
         self.pause.setToolTip("Suspende el procesamiento cuando llegue al siguiente punto seguro.")
@@ -424,7 +427,7 @@ class TagsPane(QWidget):
         self.cancel = QPushButton("Cancelar")
         self.cancel.setToolTip("Detiene la inferencia y guarda el trabajo ya completado.")
         self.complete_ratings = QPushButton("Completar clasificación de Biblioteca")
-        self.complete_ratings.setToolTip("Usa PixAI en imágenes ordenadas sin clasificación.")
+        self.complete_ratings.setToolTip("Usa PixAI para completar SFW/NSFW en imágenes de Arte digital ordenadas.")
         self.complete_ratings.clicked.connect(lambda: self._launch(False, ratings_only=True))
         self.start.clicked.connect(lambda: self._launch(False))
         self.pause.clicked.connect(self._pause)

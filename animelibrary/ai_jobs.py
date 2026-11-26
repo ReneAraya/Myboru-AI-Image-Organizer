@@ -17,7 +17,7 @@ from .tagging import TagSuggestion
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
 SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
 
-PENDING = """i.present = 1 AND i.sha256 IS NOT NULL
+PENDING = """i.present = 1 AND i.sha256 IS NOT NULL AND i.image_type='digital_art'
 AND i.location_detached=0
 AND (i.location_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM location_configuration WHERE imported=1))
 AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=i.location_id AND (l.status!='available' OR l.role='retired'))
@@ -71,14 +71,14 @@ class InferenceJob:
             self.session_source = SELECTION_SESSION
             conn.execute("CREATE TEMP TABLE pixai_selection(id INTEGER PRIMARY KEY, digest BLOB NOT NULL)")
             conn.executemany("INSERT INTO pixai_selection VALUES (?,?)", selection)
-            self.pending = f"""{ACTIVE_IMAGES} AND EXISTS (
+            self.pending = f"""{ACTIVE_IMAGES} AND i.image_type='digital_art' AND EXISTS (
                 SELECT 1 FROM pixai_selection s WHERE s.id=i.id AND s.digest=i.sha256
             )"""
             self.pending_args = ()
         elif ratings_only:
             if self.source != PIXAI_SOURCE:
                 raise ValueError("La clasificación de contenido requiere PixAI v1.0.")
-            self.pending = f"""{ACTIVE_IMAGES} AND i.location_detached=0
+            self.pending = f"""{ACTIVE_IMAGES} AND i.location_detached=0 AND i.image_type='digital_art'
                 AND i.location_id IN (SELECT id FROM locations WHERE role='destination')
                 AND {EFFECTIVE_RATING} IS NULL"""
             self.pending_args = ()

@@ -68,6 +68,7 @@ class PixaiTests(unittest.TestCase):
         with conn:
             conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
             image = record(conn, self.paths.project_root, "sintetica.png", 1)
+            conn.execute("UPDATE images SET image_type='digital_art' WHERE id=?", (image,))
             rejected = resolve_tag(conn, "style", "ignored")
         remove_label(conn, image, rejected)
         calls = []
@@ -130,7 +131,8 @@ class PixaiTests(unittest.TestCase):
                 ("origen.png", origin),
             ), 1):
                 ids[name] = record(conn, folder, name, pos)
-                conn.execute("UPDATE images SET path_key=? WHERE id=?", (path_key(folder / name), ids[name]))
+                conn.execute("UPDATE images SET path_key=?,image_type='digital_art' WHERE id=?",
+                             (path_key(folder / name), ids[name]))
             already = resolve_tag(conn, "rating", "rating:g")
             conn.execute("INSERT INTO image_tags VALUES (?,?,?,.92)", (ids["existente.png"], already, PIXAI_SOURCE))
             manual = resolve_tag(conn, "rating", "rating:s")

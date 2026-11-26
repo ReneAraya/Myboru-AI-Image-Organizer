@@ -29,6 +29,7 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
+from animelibrary.siglip import ImageTypeDecision
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
 from animelibrary.library_widgets import SELECTED_ROLE
@@ -243,7 +244,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.selected_ids, {ids["b.png"]})
         self.assertEqual(library.search.text(), "coincide")
         self.assertEqual(library.content_filter.currentData(), "sfw")
-        self.assertTrue(library.type_pending.isHidden())
+        self.assertTrue(library.type_display.isHidden())
 
         def classify(item, title):
             entry = item.data(Qt.ItemDataRole.UserRole)
@@ -258,7 +259,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.selected_ids, set())
         choose_profile("both")
         expect(["a.png", "c.png"])
-        library.type_pending.setChecked(True)
+        library.type_display.setCurrentIndex(library.type_display.findData("pending"))
         expect(["b.png", "d.png"])
         grid.select_page()
         classify(grid.item(0), "Arte digital")
@@ -268,7 +269,7 @@ class GuiTests(unittest.TestCase):
         expect(["e.png"])
         choose_profile("art")
         expect(["f.png"])
-        self.assertFalse(library.type_pending.isChecked())
+        self.assertEqual(library.type_display.currentData(), "profile")
 
         with closing(connect(self.paths.database)) as conn:
             types = {row["name"]: (row["image_type"], row["image_type_source"]) for row in conn.execute(
@@ -279,6 +280,60 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(types["e.png"], (UNCLASSIFIED, None))
             self.assertEqual(conn.execute("SELECT count(*) FROM image_tags").fetchone()[0], 12)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
+
+    def test_type_classifier_refreshes_library_and_recovers_all_types(self):
+        for index, name in enumerate(("old-art.png", "old-photo.png", "manual.png")):
+            with Image.new("RGB", (14, 14), (index * 30, 10, 0)) as image:
+                image.save(self.source / name)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            manual = conn.execute("SELECT id FROM images WHERE name='manual.png'").fetchone()[0]
+            set_image_type(conn, (manual,), REAL_LIFE)
+        calls = []
+
+        class Fake:
+            device = "CPU"
+            fallback = ""
+
+            def predict(self, path, _):
+                calls.append(path.name)
+                return (ImageTypeDecision(DIGITAL_ART, "anime", {}, 2.0, 1.0) if "art" in path.name
+                        else ImageTypeDecision(REAL_LIFE, "photo", {}, 2.0, 1.0))
+
+            def close(self):
+                pass
+
+        with patch("animelibrary.type_ui.installed_siglip", return_value=self.paths.models), patch(
+            "animelibrary.type_ui.SiglipModel", side_effect=lambda *_: Fake()
+        ), patch.object(AiSettingsPane, "notify_completion") as notify:
+            window = MainWindow(self.paths, None)
+            window.show()
+            self.addCleanup(self._close_test_window, window)
+            library, pane = window.library, window.type_classification
+            window.tabs.setCurrentWidget(library)
+            self.wait_for(lambda: not library._loading and library.count.text() == "Sin resultados", library.count.text)
+            self.assertFalse(calls)
+            library.all_types_button.click()
+            self.wait_for(lambda: not library._loading and library.grid.count() == 3, library.count.text)
+            self.assertEqual(library.profile_indicator.text(), "Ambos")
+            self.assertEqual(library.type_display.currentData(), "all")
+            self.assertFalse(calls)
+            library.type_display.setCurrentIndex(library.type_display.findData("pending"))
+            self.wait_for(lambda: not library._loading and library.grid.count() == 2, library.count.text)
+            window.tabs.setCurrentWidget(window.tags)
+            window.tags.analysis_tabs.setCurrentWidget(pane)
+            with patch("animelibrary.type_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                pane.pending.click()
+                self.wait_for(lambda: pane.worker is None, pane.status.text)
+            self.assertEqual(set(calls), {"old-art.png", "old-photo.png"})
+            self.assertIn("1 arte · 1 vida real", pane.status.text())
+            self.assertTrue(pane.bar.text().startswith("2 / 2 · "))
+            notify.assert_called_once()
+            window.tabs.setCurrentWidget(library)
+            self.wait_for(lambda: not library._loading and library.grid.count() == 0, library.count.text)
+            library.type_display.setCurrentIndex(library.type_display.findData("profile"))
+            self.wait_for(lambda: not library._loading and library.grid.count() == 3, library.count.text)
 
     def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
         cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))
@@ -356,7 +411,7 @@ class GuiTests(unittest.TestCase):
             with patch.object(QMessageBox, "exec", new=reject):
                 data.reanalysis_button.click()
             self.assertIn("1 imagen disponible", messages[0])
-            self.assertIn("ya no están disponibles: 1", messages[0])
+            self.assertIn("no disponibles o fuera de Arte digital: 1", messages[0])
             reanalyze.assert_not_called()
             with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes):
                 data.reanalysis_button.click()

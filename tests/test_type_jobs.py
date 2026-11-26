@@ -1,0 +1,178 @@
+import hashlib
+import io
+import json
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PIL import Image
+
+from animelibrary import locations as storage, siglip_assets
+from animelibrary.ai_jobs import InferenceJob
+from animelibrary.ai_model import AiOptions, Bundle
+from animelibrary.config import AppPaths
+from animelibrary.database import Catalog, connect, initialize
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
+from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.siglip import ImageTypeDecision, METHOD, PROMPTS, image_type_decision
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label
+from animelibrary.type_jobs import TypeJob, count_candidates
+
+
+class TypeDecisionTests(unittest.TestCase):
+    def test_pilot_decision_abstains_for_disagreement_ties_and_screen_material(self):
+        scores = dict.fromkeys(PROMPTS, (-12.0, -12.0))
+        for changes, expected in (
+            ({"photo": (-7.0, -7.2)}, REAL_LIFE),
+            ({"anime": (-5.0, -5.5)}, DIGITAL_ART),
+            ({"photo": (-8.5, -8.5)}, UNCLASSIFIED),
+            ({"photo": (-2.0, -9.0), "render": (-15.0, -7.0)}, UNCLASSIFIED),
+            ({"anime": (-4.0, -4.0), "drawing": (-5.1, -5.1)}, UNCLASSIFIED),
+            ({"document": (-3.0, -3.0), "screen": (-4.8, -4.8)}, UNCLASSIFIED),
+            ({"document": (-3.0, -3.1), "screen": (-6.0, -6.0)}, REAL_LIFE),
+            ({"screen": (1.0, 2.0)}, UNCLASSIFIED),
+        ):
+            with self.subTest(scores=changes):
+                self.assertEqual(image_type_decision({**scores, **changes}).image_type, expected)
+
+
+class TypeJobsTests(unittest.TestCase):
+    def setUp(self):
+        base = AppPaths()
+        base.prepare()
+        directory = self.enterContext(TemporaryDirectory(dir=base.data, prefix="test-types-job-"))
+        self.paths = AppPaths(Path(directory))
+        self.paths.prepare()
+        self.source = self.paths.project_root / "destino"
+        self.source.mkdir()
+        initialize(self.paths.database)
+        for index, name in enumerate(("a.png", "b.png", "c.png", "d.png", "manual.png")):
+            with Image.new("RGB", (12, 15), (index * 40, 60, 80)) as image:
+                image.save(self.source / name)
+        self.originals = {path: path.read_bytes() for path in self.source.iterdir()}
+        self.conn = self.enterContext(closing(connect(self.paths.database)))
+        storage.configure(self.conn, "destination", self.source, self.paths.data)
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run([self.source])
+        self.ids = {row["name"]: row["id"] for row in self.conn.execute("SELECT id,name FROM images")}
+        set_image_type(self.conn, (self.ids["manual.png"],), REAL_LIFE)
+
+    def test_results_cache_selected_retry_and_manual_priority(self):
+        conn, ids = self.conn, self.ids
+        edit_label(conn, ids["a.png"], "anime", "naruto")
+        with conn:
+            for table in ("tag_inference", "pixai_inference"):
+                conn.execute(f"""INSERT INTO {table}
+                    SELECT id,sha256,'historical','done',0,NULL FROM images WHERE id=?""", (ids["a.png"],))
+        protected = {name: [tuple(row) for row in conn.execute(f"SELECT * FROM {name}")]
+                     for name in ("image_tags", "tag_inference", "pixai_inference")}
+        calls, events = [], []
+
+        class Fake:
+            device = "CUDA"
+            fallback = ""
+
+            def predict(self, path, _):
+                calls.append(path.name)
+                if path.name == "d.png":
+                    raise OSError("dañado")
+                kind, category = {
+                    "a.png": (DIGITAL_ART, "anime"),
+                    "b.png": (REAL_LIFE, "photo"),
+                    "c.png": (UNCLASSIFIED, "screen"),
+                }[path.name]
+                return ImageTypeDecision(kind, category, {key: (-1.0, -2.0) for key in PROMPTS}, 2.0, 1.0)
+
+            def close(self):
+                events.append("closed")
+
+        self.assertEqual(count_candidates(conn), 4)
+        first = TypeJob(conn, None, ScanControl(), Fake, lambda _: None, events.append).run()
+        self.assertEqual((first.art, first.real, first.review, first.errors), (1, 1, 1, 1))
+        self.assertEqual(calls, ["a.png", "b.png", "c.png", "d.png"])
+        self.assertEqual(count_candidates(conn), 1)  # A failed decode can be retried.
+        self.assertEqual(count_candidates(conn, (ids["a.png"], ids["manual.png"])), 1)
+        again = TypeJob(conn, (ids["a.png"], ids["manual.png"]), ScanControl(), Fake,
+                        lambda _: None, events.append).run()
+        self.assertEqual(again.processed, 1)
+        self.assertEqual(calls[-1], "a.png")
+        result = conn.execute("SELECT * FROM image_type_predictions WHERE image_id=?", (ids["a.png"],)).fetchone()
+        self.assertEqual((result["method"], result["category"], result["device"]), (METHOD, "anime", "CUDA"))
+        self.assertEqual(set(json.loads(result["scores"])), set(PROMPTS))
+        self.assertTrue(result["analyzed_at"])
+        self.assertEqual([tuple(row) for row in conn.execute(
+            "SELECT image_type,image_type_source FROM images WHERE name='manual.png'",
+        )], [(REAL_LIFE, "manual")])
+        for name, rows in protected.items():
+            self.assertEqual([tuple(row) for row in conn.execute(f"SELECT * FROM {name}")], rows)
+        self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, self.originals)
+
+    def test_pause_resume_cancel_then_finish_reuses_written_progress(self):
+        control = ScanControl()
+        calls, statuses = [], []
+
+        class Fake:
+            device = "CPU"
+            fallback = ""
+
+            def predict(self, path, _):
+                calls.append(path.name)
+                if len(calls) == 1:
+                    control.pause()
+                elif len(calls) == 2:
+                    control.cancel()
+                return ImageTypeDecision(DIGITAL_ART, "drawing", {}, 2.0, 1.0)
+
+            def close(self):
+                pass
+
+        def report(progress):
+            statuses.append(progress.status)
+            if progress.status == "paused":
+                control.resume()
+
+        stopped = TypeJob(self.conn, None, control, Fake, report, lambda _: None).run()
+        self.assertEqual(statuses, ["running", "paused", "running", "cancelled"])
+        self.assertEqual(stopped.processed, 2)
+        self.assertEqual(count_candidates(self.conn), 2)
+        completed = TypeJob(self.conn, None, ScanControl(), Fake, lambda _: None, lambda _: None).run()
+        self.assertEqual((completed.status, completed.processed), ("complete", 2))
+        self.assertEqual(calls, ["a.png", "b.png", "c.png", "d.png"])
+
+    def test_specialists_operate_only_on_digital_art(self):
+        set_image_type(self.conn, (self.ids["a.png"],), DIGITAL_ART)
+        calls = []
+
+        class Model:
+            device = "CPU"
+
+            def __init__(self, bundle, _):
+                self.source = bundle.source
+
+            def predict(self, path, _):
+                calls.append((self.source, path.name))
+                return [], False
+
+        for source in (PIXAI_SOURCE, AI_SOURCE):
+            InferenceJob(
+                self.conn, AiOptions(model=source), Bundle(self.paths.models, "fixture", source),
+                ScanControl(), lambda _: None, lambda _: None, Model,
+            ).run()
+        self.assertEqual(calls, [(PIXAI_SOURCE, "a.png"), (AI_SOURCE, "a.png")])
+
+    def test_explicit_installer_verifies_and_does_not_download_twice(self):
+        sample = b"synthetic model bytes"
+        files = {"model.safetensors": (len(sample), hashlib.sha256(sample).hexdigest())}
+        with patch.object(siglip_assets, "FILES", files), patch.object(
+            siglip_assets, "urlopen", side_effect=lambda *_args, **_kwargs: io.BytesIO(sample)
+        ) as request:
+            self.assertIsNone(siglip_assets.installed_siglip(self.paths))
+            request.assert_not_called()
+            folder = siglip_assets.install_siglip(self.paths)
+            self.assertEqual(siglip_assets.installed_siglip(self.paths), folder)
+            self.assertEqual(siglip_assets.install_siglip(self.paths), folder)
+            request.assert_called_once()
+            (folder / "model.safetensors").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "cambiaron"):
+                siglip_assets.installed_siglip(self.paths)

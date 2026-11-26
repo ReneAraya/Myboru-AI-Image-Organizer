@@ -29,6 +29,7 @@ from .win_actions import reveal_in_explorer
 class LibraryPane(QWidget):
     availability_changed = Signal(bool)
     image_types_changed = Signal()
+    all_types_requested = Signal()
 
     def __init__(self, paths, *, open_locations, sizes=None, profile="art"):
         super().__init__()
@@ -171,11 +172,19 @@ class LibraryPane(QWidget):
         self.review_only = QCheckBox("Pendientes de revisión")
         self.review_only.setToolTip("Muestra imágenes marcadas para revisión o con predicciones inciertas.")
         side.addWidget(self.review_only)
-        self.type_pending = QCheckBox("Tipo sin clasificar")
-        self.type_pending.setToolTip("Consulta solo las imágenes cuyo tipo está pendiente de clasificación.")
-        self.type_pending.setVisible(self.profile == "both")
-        self.type_pending.toggled.connect(self._type_scope_changed)
-        side.addWidget(self.type_pending)
+        self.type_display = QComboBox()
+        self.type_display.addItem("Tipos clasificados", "profile")
+        self.type_display.addItem("Todos los tipos", "all")
+        self.type_display.addItem("Tipo sin clasificar", "pending")
+        self.type_display.setToolTip("Consulta tipos clasificados, pendientes o todos los registros disponibles.")
+        self.type_display.setVisible(self.profile == "both")
+        self.type_display.currentIndexChanged.connect(self._type_scope_changed)
+        side.addWidget(self.type_display)
+        self.all_types_button = QPushButton("Ver todos los tipos")
+        self.all_types_button.setToolTip("Abre Ambos e incluye las imágenes con el tipo sin clasificar.")
+        self.all_types_button.setVisible(self.profile != "both")
+        self.all_types_button.clicked.connect(self.all_types_requested)
+        side.addWidget(self.all_types_button)
         self.sort.currentIndexChanged.connect(self.apply_filters)
         self.format.currentIndexChanged.connect(self.apply_filters)
         self.review_only.toggled.connect(self.apply_filters)
@@ -378,14 +387,19 @@ class LibraryPane(QWidget):
         self.profile = profile
         self.profile_indicator.setText(PROFILES[profile][0])
         if profile != "both":
-            with QSignalBlocker(self.type_pending):
-                self.type_pending.setChecked(False)
-        self.type_pending.setVisible(profile == "both")
+            with QSignalBlocker(self.type_display):
+                self.type_display.setCurrentIndex(0)
+        self.type_display.setVisible(profile == "both")
+        self.all_types_button.setVisible(profile != "both")
         self._type_scope_changed()
 
+    def show_all_types(self):
+        if self.profile == "both":
+            self.type_display.setCurrentIndex(self.type_display.findData("all"))
+
     def _type_scope_changed(self):
-        pending = self.profile == "both" and self.type_pending.isChecked()
-        types = (UNCLASSIFIED,) if pending else PROFILE_TYPES[self.profile]
+        mode = self.type_display.currentData() if self.profile == "both" else "profile"
+        types = {"pending": (UNCLASSIFIED,), "all": ()}.get(mode, PROFILE_TYPES[self.profile])
         self.query = replace(self.query, image_types=types)
         self.view_query = replace(self.view_query, image_types=types)
         self.history = [(replace(query, image_types=types), 0) for query, _ in self.history]

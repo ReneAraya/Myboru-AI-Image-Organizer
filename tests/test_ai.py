@@ -67,6 +67,7 @@ class AiTests(unittest.TestCase):
             self.conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
             ids = [record(self.conn, self.paths.project_root, f"{item}.png", item)
                    for item in range(1, 5)]
+            self.conn.execute("UPDATE images SET image_type='digital_art',image_type_source='manual'")
         options = AiOptions(batch=2)
         bundle = Bundle(self.paths.models, "test")
         control = ScanControl()

@@ -41,6 +41,7 @@ class CatalogAdminTests(unittest.TestCase):
             Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
             self.rows = {row["name"]: row for row in conn.execute("SELECT * FROM images")}
             with conn:
+                conn.execute("UPDATE images SET image_type='digital_art',image_type_source='manual'")
                 for row in self.rows.values():
                     for model, table, confidence in (
                         (AI_SOURCE, "tag_inference", .99), (PIXAI_SOURCE, "pixai_inference", .88),

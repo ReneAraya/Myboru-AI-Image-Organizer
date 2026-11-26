@@ -26,6 +26,7 @@ from .profiles import ART, Preferences
 from .profiles_ui import ProfilePane
 from .style import apply_theme
 from .tag_store import AI_SOURCE
+from .type_ui import TypePane
 from .worker import ScanWorker, StatsWorker
 
 
@@ -106,14 +107,21 @@ class MainWindow(QMainWindow):
         self.library = LibraryPane(paths, open_locations=self._open_locations, profile=self.preferences.profile)
         self.library.can_classify = lambda: self._can_edit_locations() and not self.locations.editing
         self.library.image_types_changed.connect(self._image_types_changed)
+        self.library.all_types_requested.connect(self._show_all_types)
         self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
         self.tags = TagsPane(paths, self.ai_settings)
+        self.type_classification = TypePane(
+            paths, self._can_classify_types, self._maintenance_selection, self.ai_settings.notify_completion,
+        )
+        self.type_classification.changed.connect(self._image_types_changed)
+        self.type_classification.idle.connect(self._close_when_idle)
+        self.tags.add_type_classification(self.type_classification)
         self.profile_settings = ProfilePane(paths, self.preferences, self._can_change_analysis)
         self.profile_settings.changed.connect(self._preferences_changed)
         self.file_actions = FileActions(
             self, paths, lambda: tuple(row.path for row in self.locations.sources),
             lambda: not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
-                         or self.ai_settings.testing or self.locations.editing or self.organization.writing),
+                         or self.type_classification.busy() or self.ai_settings.testing or self.locations.editing or self.organization.writing),
         )
         self.library.attach_file_actions(self.file_actions)
         self.organization = OrganizationPane(
@@ -139,11 +147,12 @@ class MainWindow(QMainWindow):
         self.file_actions.recycled.connect(lambda ids: self._files_changed(ids, recycled=True))
         self.file_actions.idle.connect(self._close_when_idle)
         self.tags.can_start = lambda: not (
-            self._maintenance_active or self.file_actions.active or self.ai_settings.testing or self.locations.editing
-            or self.organization.writing
+            self._maintenance_active or self.type_classification.busy() or self.file_actions.active
+            or self.ai_settings.testing or self.locations.editing or self.organization.writing
         )
         self.ai_settings.can_test = lambda: not (
-            self._closing or self._maintenance_active or self.file_actions.active or self.tags.worker
+            self._closing or self._maintenance_active or self.type_classification.busy()
+            or self.file_actions.active or self.tags.worker
         )
         self.tags.changed.connect(self._tagging_changed)
         self.tags.idle.connect(self._close_when_idle)
@@ -199,6 +208,16 @@ class MainWindow(QMainWindow):
         self.ai_settings.set_profile(profile)
         self.tags.set_profile(profile)
 
+    def _show_all_types(self):
+        profile = self.profile_settings.profile
+        profile.setCurrentIndex(profile.findData("both"))
+        self.library.show_all_types()
+
+    def _can_classify_types(self):
+        return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
+                    or self.file_actions.active or self.ai_settings.importing or self.ai_settings.testing
+                    or self.locations.editing or self.organization.writing)
+
     def _image_types_changed(self):
         self.library.image_types_updated()
         self.organization.refresh()
@@ -240,7 +259,7 @@ class MainWindow(QMainWindow):
 
     def _can_edit_locations(self):
         return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
-                    or self.file_actions.active or self.organization.writing)
+                    or self.type_classification.busy() or self.file_actions.active or self.organization.writing)
 
     def _can_organize(self):
         return self.organization.anime_enabled and self._can_edit_locations() and not self.locations.editing
@@ -454,7 +473,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _launch(self, resume_id: int | None, *, roots=None) -> None:
-        if (self._maintenance_active or self.scan_worker or self.locations.editing
+        if (self._maintenance_active or self.type_classification.busy() or self.scan_worker or self.locations.editing
                 or self.file_actions.active or self.organization.writing):
             self._log("Espera a que termine la operación de archivos u organización.")
             return
@@ -605,7 +624,7 @@ class MainWindow(QMainWindow):
     def _busy(self) -> bool:
         return bool(
             self._maintenance_active or self.scan_worker or self.stats_worker or self.tags.worker or
-            self.ai_settings.importing or self.ai_settings.testing or self.library.busy() or
+            self.type_classification.busy() or self.ai_settings.importing or self.ai_settings.testing or self.library.busy() or
             self.file_actions.active or self.organization.busy() or
             self.locations.busy()
         )
@@ -623,6 +642,7 @@ class MainWindow(QMainWindow):
             self.library.stop()
             self.locations.stop()
             self.tags.stop()
+            self.type_classification.stop()
             self.file_actions.stop()
             self.organization.stop()
             self._cancel()

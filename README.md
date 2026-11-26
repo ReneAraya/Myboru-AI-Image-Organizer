@@ -23,7 +23,7 @@ py -3.14 -m venv .venv
 
 ## Versión estable y archivos locales
 
-La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` contiene los cambios de Myboru a partir de esa versión. El tipo de imagen usa el esquema v9. Para abrir la versión estable con tus datos anteriores, usa un catálogo v8. Myboru puede restaurar y actualizar los respaldos v8.
+La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` contiene los cambios de Myboru a partir de esa versión. El catálogo de Myboru 3.3.1 usa el esquema v10. Para abrir la versión estable con tus datos anteriores, usa un catálogo v8. Myboru puede restaurar y actualizar respaldos v8 y v9.
 
 El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite y la configuración reproducible de PixAI. El catálogo, las miniaturas, las preferencias, las colecciones, los pesos descargados y el entorno `.venv` quedan en el equipo local. Consulta las secciones de PixAI y WD SwinV2 para preparar los modelos en una instalación nueva.
 
@@ -31,11 +31,33 @@ El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite
 
 En **Configuración → Perfil**, elige **Arte digital**, **Vida real** o **Ambos**. El perfil aplica su tema y configura las imágenes y herramientas visibles. Arte digital conserva el tema de AnimeLibrary. Vida real usa negro y gris plomo. Ambos usa grafito, azul petróleo e índigo. Las instalaciones que usaban Arte siguen en Arte digital y conservan su configuración de modelos.
 
-Biblioteca indica el perfil activo junto a **Filtros**. Arte digital y Vida real muestran sus tipos respectivos. Ambos muestra los dos tipos y permite consultar los pendientes mediante **Tipo sin clasificar**. El tipo se combina con la búsqueda y con SFW/NSFW, se aplica en el visor y conserva las selecciones que sigan siendo compatibles al cambiar de perfil.
+Biblioteca indica el perfil activo junto a **Filtros**. Arte digital y Vida real muestran sus tipos respectivos. Ambos muestra los dos tipos. Usa **Todos los tipos** para consultar también los pendientes o **Tipo sin clasificar** para revisarlos por separado. En los perfiles individuales, **Ver todos los tipos** abre esa consulta en Ambos. El tipo se combina con la búsqueda y con SFW/NSFW, se aplica en el visor y conserva las selecciones que sigan siendo compatibles al cambiar de perfil.
 
 Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. Al actualizar el catálogo, una asignación explícita de anime corroborada por PixAI vigente puede conservarse como evidencia de arte digital. El resto queda pendiente de revisión.
 
 **Análisis de arte** activa PixAI y WD SwinV2 en Arte digital y Ambos. Desactívalo para bloquear la ejecución de los dos modelos mientras conservas el acceso a la biblioteca y a los resultados guardados. Cambiar el perfil o el tema mantiene el catálogo compartido y no inicia inferencias. El análisis local de rostros, personas, animales, objetos y documentos se incorporará más adelante. La disponibilidad de cada familia de análisis se controla por separado.
+
+## Clasificar el tipo de imagen
+
+En **Etiquetas → Clasificar tipo de imagen**, instala **Google SigLIP 2 Base · 224 px** mediante el botón de descarga. Los archivos oficiales (~1,54 GB) se guardan y verifican en `data/models/siglip2-base-patch16-224`. El modelo usa la licencia Apache 2.0. [Ficha de Google SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224).
+
+Si ya usas las dependencias de PixAI de este proyecto, SigLIP 2 reutiliza PyTorch 2.10, torchvision 0.25 y Transformers 4.57.6. Para una instalación nueva con NVIDIA, instala primero las ruedas CUDA del bloque de PixAI y después el extra `.[siglip2]`. Para instalar solo el clasificador en CPU, usa las ruedas de PyTorch para CPU. [Instalación oficial de PyTorch](https://pytorch.org/get-started/previous-versions/).
+
+Una vez instalado, el análisis se ejecuta localmente. **Automático** intenta CUDA y pasa a CPU si no puede usar la GPU. Puedes elegir **Solo CPU**. PixAI, WD y SigLIP 2 comparten un único turno de inferencia. El selector de perfil y la instalación del modelo no inician análisis.
+
+**Clasificar pendientes…** pide confirmar el número de imágenes. Omite decisiones manuales y resultados vigentes ya procesados. **Clasificar selección…** vuelve a evaluar las imágenes elegidas y conserva las decisiones manuales. Pausar y cancelar conservan el avance ya guardado. Al terminar, Biblioteca y Organización se actualizan y se usa el ajuste de sonido existente.
+
+SigLIP 2 compara dos descripciones inglesas por categoría para fotografía, anime 2D, dibujo o ilustración, render 3D y documento físico. También puntúa capturas, páginas digitales e imágenes ambiguas para decidir cuándo abstenerse. Guarda la categoría, los logits, el margen, el dispositivo, la revisión oficial, el método y la fecha en el registro de predicciones automáticas. Las decisiones manuales conservan su propia procedencia. PixAI y WD etiquetan imágenes catalogadas como **Arte digital**.
+
+### Regla piloto y resultados
+
+La regla `myboru-siglip2-prompts-v1` exige que ambas formulaciones elijan la misma categoría. El promedio ganador debe ser al menos −8 y superar al segundo por 1,25 logits. Para documentos físicos se exige un margen de 2,5. Las categorías de pantalla y medio ambiguo siempre quedan **Sin clasificar**. La regla se fijó después de medir una muestra exploratoria con la revisión `75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2`. Los casos aceptados tuvieron promedios de al menos −7,67 y márgenes de al menos 1,47. El collage obtuvo un margen de 1,15. Son criterios conservadores para esta revisión y estas descripciones. Un raster por sí solo puede ser insuficiente para distinguir un documento digital de uno escaneado o un render fotorrealista de una foto. [Documentación de SigLIP 2](https://huggingface.co/docs/transformers/model_doc/siglip2).
+
+Se midieron 15 muestras con los pesos oficiales y la red desactivada. En la RTX 2060, la lectura y puntuación de la muestra tardó 0,75 s y PyTorch registró un pico asignado de 1448 MiB. En CPU tardó 3,39 s. Los tiempos excluyen la carga del modelo. La diferencia máxima entre logits de CPU y CUDA fue de 0,000038 y las decisiones coincidieron. Un fallo CUDA simulado activó la inferencia real por CPU.
+
+En el catálogo temporal, se asignaron 4 imágenes de Arte digital y 4 de Vida real. Quedaron pendientes el retrato, la captura de interfaz, el collage, la página digital y dos muestras adicionales de fotografía e ilustración. La decisión manual quedó intacta. La muestra sirvió para diseñar y comprobar la regla piloto. Su tamaño y selección no permiten estimar precisión general.
+
+Las muestras públicas incluyeron el retrato, el animal, el café y la página escaneada de scikit-image, la escena de baloncesto de OpenCV, el paisaje de Yosemite de Jon Sullivan, *Sylva* de Cyastis, *Animegirl* de j4p4n, *Sunset* de Raghukamath y renders de Psycho y KaiaVintr. La captura, el collage y la página digital fueron generados para la prueba. Los archivos de muestra quedaron fuera de Git. [scikit-image](https://github.com/scikit-image/scikit-image/tree/v0.25.2/skimage/data), [OpenCV](https://github.com/opencv/opencv/blob/4.11.0/samples/data/basketball1.png), [Yosemite](https://commons.wikimedia.org/wiki/File:Yosemite_valley.jpg), [Sylva](https://commons.wikimedia.org/wiki/File:Sylva_vector_art.svg), [Animegirl](https://commons.wikimedia.org/wiki/File:Animegirl.svg), [Sunset](https://commons.wikimedia.org/wiki/File:Sunset_-_Landscape_digital_painting_made_in_krita.png), [render estilizado](https://commons.wikimedia.org/wiki/File:Blender3D_Suzanne_Render.png), [render fotorrealista](https://commons.wikimedia.org/wiki/File:Rendering_techniques_example,_path_tracing,_realistic,_Blender_Cycles.jpg).
 
 ## Unidades y rutas
 
