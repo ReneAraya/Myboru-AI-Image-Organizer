@@ -15,7 +15,7 @@ from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton
 
 from animelibrary import locations as storage
 from animelibrary import organization as org
@@ -28,6 +28,7 @@ from animelibrary.config import AppPaths, PROJECT_ROOT
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
 from animelibrary.library_widgets import SELECTED_ROLE
@@ -56,6 +57,11 @@ class GuiTests(unittest.TestCase):
         self.source = self.paths.project_root / "colección sintética"
         self.source.mkdir()
         initialize(self.paths.database)
+
+    def _index_art(self, conn, roots):
+        Indexer(Catalog(conn), self.paths.data, ScanControl()).run(roots)
+        with conn:
+            conn.execute("UPDATE images SET image_type='digital_art', image_type_source='manual'")
 
     def wait_for(self, predicate, reason):
         deadline = time.monotonic() + 10
@@ -86,7 +92,10 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(dialog.windowTitle(), "Bienvenido a Myboru")
             self.assertIn("¿Qué tipo de imágenes quieres organizar?",
                           {label.text() for label in dialog.findChildren(QLabel)})
-            self.assertEqual(len(dialog.choices.buttons()), 3)
+            self.assertEqual([dialog.choices.button(i).text() for i in range(3)], [
+                "Arte digital, anime e ilustraciones", "Fotografías, personas y objetos reales",
+                "Ambos tipos de imágenes",
+            ])
             dialog.choices.button(1).setChecked(True)
             return QDialog.DialogCode.Accepted
 
@@ -101,10 +110,13 @@ class GuiTests(unittest.TestCase):
         with patch.object(WelcomeDialog, "exec") as welcome:
             self.assertEqual(startup_preferences(fresh), Preferences(profile="real"))
             self.assertEqual(startup_preferences(self.paths), Preferences())
+            self.paths._save_json(self.paths.profile_settings, {"profile": "art", "theme": "real", "art_enabled": False})
+            self.assertEqual(startup_preferences(self.paths), Preferences(art_enabled=False))
             welcome.assert_not_called()
         self.assertEqual(self.paths.load_roots(), [self.source])
         self.assertEqual(self.paths.load_thumbnail_size(1), 4)
         self.assertFalse(self.paths.load_completion_sound())
+        self.assertNotIn("theme", self.paths.profile_settings.read_text(encoding="utf-8"))
 
     def test_myboru_profiles_themes_and_model_gating_do_not_change_catalog(self):
         with closing(connect(self.paths.database)) as conn:
@@ -113,9 +125,11 @@ class GuiTests(unittest.TestCase):
             window = MainWindow(self.paths, None)
             self.addCleanup(self._close_test_window, window)
             self.assertEqual(window.windowTitle(), APP_NAME)
-            self.assertEqual(window.settings_tabs.tabText(0), "Perfil y apariencia")
+            self.assertEqual(window.settings_tabs.tabText(0), "Perfil")
             self.assertEqual(window.settings_tabs.tabText(2), "Datos de la biblioteca")
             pane = window.profile_settings
+            self.assertEqual(pane.findChildren(QComboBox), [pane.profile])
+            self.assertEqual(pane.profile.currentText(), "Arte digital")
             self.assertEqual(self.app.styleSheet(), DARK)
             self.assertTrue(window.tags.start.isEnabled())
             self.assertFalse(pane.real.isEnabled())
@@ -130,7 +144,10 @@ class GuiTests(unittest.TestCase):
                 self.assertFalse(window.tags.start.isEnabled())
                 self.assertFalse(window.tags.complete_ratings.isEnabled())
                 self.assertFalse(window.ai_settings.test_button.isEnabled())
-                self.assertFalse(window.catalog_data.reanalysis_button.isEnabled())
+                self.assertTrue(window.catalog_data.reanalysis_button.isHidden())
+                self.assertTrue(window.ai_settings.art_model_panel.isHidden())
+                self.assertFalse(window.tags.analysis_tabs.isTabVisible(0))
+                self.assertTrue(window.tags.analysis_tabs.isTabVisible(2))
                 window.tags._launch(False)
                 window.ai_settings._test()
                 model.assert_not_called()
@@ -146,22 +163,181 @@ class GuiTests(unittest.TestCase):
                     self.assertTrue(pane.art.isChecked())
                 pane.art.setChecked(False)
                 self.assertFalse(window.preferences.can_run(ART))
-                pane.theme.setCurrentIndex(pane.theme.findData("art"))
-                self.assertEqual(self.app.styleSheet(), DARK)
+                self.assertEqual(self.app.property("myboruTheme"), "both")
                 pane.art.setChecked(True)
                 self.assertTrue(window.tags.start.isEnabled())
+                pane.profile.setCurrentIndex(pane.profile.findData("art"))
+                self.assertEqual(self.app.styleSheet(), DARK)
                 model.assert_not_called()
 
-            self.assertEqual(AppPaths(self.paths.project_root).load_preferences(), Preferences("both", "art", True))
+            self.assertEqual(AppPaths(self.paths.project_root).load_preferences(), Preferences("art", True))
             with closing(connect(self.paths.database)) as conn:
                 self.assertEqual(list(conn.iterdump()), prior)
+
+    def test_library_profiles_compose_filters_pages_viewer_and_type_corrections(self):
+        cases = (
+            ("a.png", DIGITAL_ART, "g"), ("b.png", REAL_LIFE, "g"),
+            ("c.png", DIGITAL_ART, "g"), ("d.png", UNCLASSIFIED, "g"),
+            ("e.png", UNCLASSIFIED, "q"), ("f.png", DIGITAL_ART, "e"),
+        )
+        for index, (name, _, _) in enumerate(cases):
+            with Image.new("RGB", (16, 16), (index * 30, 0, 0)) as image:
+                image.save(self.source / name)
+        originals = {path: path.read_bytes() for path in self.source.iterdir()}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name, kind, rating in cases:
+                if kind != UNCLASSIFIED:
+                    set_image_type(conn, (ids[name],), kind)
+                edit_label(conn, ids[name], "visual", "coincide")
+                edit_label(conn, ids[name], "rating", f"rating:{rating}")
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library, profile = window.library, window.profile_settings.profile
+        window.tabs.setCurrentWidget(library)
+        grid = library.grid
+
+        def visible_names():
+            return [grid.item(i).text() for i in range(grid.count())]
+
+        def expect(names):
+            self.wait_for(lambda: not library._loading and visible_names() == names,
+                          lambda: f"{library.count.text()} · {visible_names()}")
+
+        def choose_profile(value):
+            profile.setCurrentIndex(profile.findData(value))
+            self.assertEqual(library.profile_indicator.text(), profile.currentText())
+
+        self.assertEqual(library.profile_indicator.toolTip(),
+                         "Indica qué tipo de imágenes está mostrando actualmente la biblioteca.")
+        expect(["a.png", "c.png", "f.png"])
+        self.wait_for(lambda: library.catalog_count.text() == "3 organizadas", library.catalog_count.text)
+        library.search.setText("coincide")
+        library.apply_filters()
+        library.content_filter.setCurrentIndex(library.content_filter.findData("sfw"))
+        expect(["a.png", "c.png"])
+        library._resize_page(1)
+        expect(["a.png"])
+        self.assertEqual(library.page_label.text(), "Página 1 / 2")
+        library._open_item(grid.item(0))
+        library.viewer.next.click()
+        self.wait_for(lambda: library.viewer.entry.name == "c.png", library.viewer.status.text)
+        self.assertEqual(library.stack.currentIndex(), 1)
+        library._back()
+        library._resize_page(20)
+        expect(["a.png", "c.png"])
+
+        grid.select_page()
+        choose_profile("both")
+        expect(["a.png", "b.png", "c.png"])
+        self.assertEqual(library.selected_ids, {ids["a.png"], ids["c.png"]})
+        grid.select_page()
+        library._open_item(grid.item(0))
+        choose_profile("real")
+        self.assertEqual(library.stack.currentIndex(), 0)
+        expect(["b.png"])
+        self.assertEqual(library.selected_ids, {ids["b.png"]})
+        self.assertEqual(library.search.text(), "coincide")
+        self.assertEqual(library.content_filter.currentData(), "sfw")
+        self.assertTrue(library.type_pending.isHidden())
+
+        def classify(item, title):
+            entry = item.data(Qt.ItemDataRole.UserRole)
+            menu = library._build_context_menu(entry)
+            type_menu = next(action.menu() for action in menu.actions() if action.menu() is not None)
+            action = next(action for action in type_menu.actions() if action.text() == title)
+            action.trigger()
+            menu.deleteLater()
+
+        classify(grid.item(0), "Sin clasificar")
+        expect([])
+        self.assertEqual(library.selected_ids, set())
+        choose_profile("both")
+        expect(["a.png", "c.png"])
+        library.type_pending.setChecked(True)
+        expect(["b.png", "d.png"])
+        grid.select_page()
+        classify(grid.item(0), "Arte digital")
+        expect([])
+        self.assertEqual(library.selected_ids, set())
+        library.content_filter.setCurrentIndex(library.content_filter.findData("nsfw"))
+        expect(["e.png"])
+        choose_profile("art")
+        expect(["f.png"])
+        self.assertFalse(library.type_pending.isChecked())
+
+        with closing(connect(self.paths.database)) as conn:
+            types = {row["name"]: (row["image_type"], row["image_type_source"]) for row in conn.execute(
+                "SELECT name,image_type,image_type_source FROM images",
+            )}
+            self.assertEqual(types["b.png"], (DIGITAL_ART, "manual"))
+            self.assertEqual(types["d.png"], (DIGITAL_ART, "manual"))
+            self.assertEqual(types["e.png"], (UNCLASSIFIED, None))
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_tags").fetchone()[0], 12)
+        self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
+
+    def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
+        cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))
+        for index, (name, _) in enumerate(cases):
+            with Image.new("RGB", (16, 16), (index * 45, 0, 0)) as image:
+                image.save(self.source / name)
+        target = self.paths.project_root / "destino"
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", target, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name, kind in cases:
+                if kind != UNCLASSIFIED:
+                    set_image_type(conn, (ids[name],), kind)
+            series, = org.search_series(conn, "naruto", exact=True)
+            org.assign(conn, tuple(item.entry for item in org.page(conn, 0, target)[0]), series)
+            self.assertEqual({row["image_id"] for row in org.approved_targets(conn, target, 100)},
+                             {ids["arte.png"], ids["pendiente.png"]})
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        organizer, profile = window.organization, window.profile_settings.profile
+        window.tabs.setCurrentWidget(organizer)
+
+        def expect(names):
+            grid = organizer.grid
+            self.wait_for(lambda: grid.isEnabled() and {grid.item(i).text() for i in range(grid.count())} == names,
+                          organizer.summary.text)
+
+        expect({"arte.png", "pendiente.png"})
+        self.assertTrue(organizer.assign_anime.isVisible())
+        self.assertTrue(organizer.approve.isEnabled())
+        profile.setCurrentIndex(profile.findData("real"))
+        expect({"foto.png", "pendiente.png"})
+        self.assertTrue(organizer.assign_anime.isHidden())
+        self.assertTrue(organizer.approve.isHidden())
+        self.assertTrue(organizer.analyze_button.isHidden())
+        self.assertTrue(organizer.manual_move.isVisible())
+        self.assertFalse(window._can_organize())
+        self.assertNotIn("identificadas", organizer.summary.text())
+        profile.setCurrentIndex(profile.findData("both"))
+        expect({"arte.png", "pendiente.png"})
+        self.assertTrue(organizer.assign_anime.isVisible())
+        self.assertTrue(organizer.system_selector.isVisible())
+        organizer.system_selector.setCurrentIndex(organizer.system_selector.findData("real"))
+        expect({"foto.png", "pendiente.png"})
+        self.assertTrue(organizer.assign_anime.isHidden())
+        organizer.system_selector.setCurrentIndex(organizer.system_selector.findData("art"))
+        expect({"arte.png", "pendiente.png"})
+        self.assertFalse(target.exists())
 
     def test_catalog_data_reanalysis_uses_only_the_confirmed_view_selection(self):
         with Image.new("RGB", (16, 16), "red") as image:
             image.save(self.source / "arte.png")
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "source", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             image = tuple(conn.execute("SELECT id,sha256 FROM images").fetchone())
         window = MainWindow(self.paths, None)
         self.addCleanup(self._close_test_window, window)
@@ -263,7 +439,7 @@ class GuiTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in self.source.glob("*.png")}
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
             with conn:
                 for name, code in (("a.png", "g"), ("b.png", "e"), ("c.png", "s"), ("d.png", "s")):
@@ -327,7 +503,7 @@ class GuiTests(unittest.TestCase):
                        duration=35, loop=0)
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             for row in conn.execute("SELECT id,name FROM images").fetchall():
                 edit_label(conn, row["id"], "character", "uzumaki_naruto")
                 if row["name"] != "b.png":
@@ -377,7 +553,7 @@ class GuiTests(unittest.TestCase):
                 image.save(self.source / f"{index:02}.png")
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             for row in conn.execute("SELECT id FROM images").fetchall():
                 edit_label(conn, row["id"], "visual", "blue_eyes")
 
@@ -473,7 +649,7 @@ class GuiTests(unittest.TestCase):
                 image.save(self.source / f"{number}.png")
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
         window = MainWindow(self.paths, None)
         library = window.library
         library._page_size = 3
@@ -543,7 +719,7 @@ class GuiTests(unittest.TestCase):
             frame.save(path)
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             image_id = conn.execute("SELECT id FROM images").fetchone()[0]
             for number in range(11):
                 edit_label(conn, image_id, "visual", f"term_{number:02d}")
@@ -600,7 +776,7 @@ class GuiTests(unittest.TestCase):
         destination.mkdir()
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
             for name in ("a.png", "c.png"):
                 edit_label(conn, ids[name], "visual", "tagged")
@@ -638,7 +814,7 @@ class GuiTests(unittest.TestCase):
                 image.save(self.source / f"{name}.png")
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
             for name in ("a.png", "b.png", "c.png", "e.png"):
                 edit_label(conn, ids[name], "visual", "tagged")
@@ -728,7 +904,7 @@ class GuiTests(unittest.TestCase):
         trash.mkdir()
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
         window = MainWindow(self.paths, None)
         window.show()
 
@@ -802,7 +978,7 @@ class GuiTests(unittest.TestCase):
                 image.save(self.source / f"{name}.png")
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "source", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
         trash = self.paths.project_root / "papelera simulada"
         trash.mkdir()
         window = MainWindow(self.paths, None)
@@ -865,7 +1041,7 @@ class GuiTests(unittest.TestCase):
         original_destination = (destination / "b.png").read_bytes()
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             image_id, digest = conn.execute("SELECT id,sha256 FROM images WHERE name='a.png'").fetchone()
             edit_label(conn, image_id, "anime", "naruto")
         window = MainWindow(self.paths, None)
@@ -945,7 +1121,7 @@ class GuiTests(unittest.TestCase):
         self.paths.save_roots([self.source])
         destination = self.paths.project_root / "destino confirmado"
         with closing(connect(self.paths.database)) as conn:
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
             for name in ("a.png", "b.png"):
                 edit_label(conn, ids[name], "anime", "naruto")
@@ -1117,7 +1293,7 @@ class GuiTests(unittest.TestCase):
             storage.configure(conn, "source", self.source, self.paths.data)
             storage.configure(conn, "source", offline, self.paths.data)
             storage.configure(conn, "destination", destination, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination, offline])
+            self._index_art(conn, [self.source, destination, offline])
             rows = {row["name"]: (row["id"], row["sha256"]) for row in conn.execute("SELECT id,name,sha256 FROM images")}
             looney = org.save_series(conn, "Looney Tunes", "", ("lt clásicos", "looney_tunes_classic"))
             with conn:
@@ -1249,7 +1425,7 @@ class GuiTests(unittest.TestCase):
             with Image.new("RGB", (12, 16), color) as picture:
                 picture.save(self.source / name)
         with closing(connect(self.paths.database)) as conn:
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             rows = conn.execute("SELECT id,sha256 FROM images").fetchall()
             with conn:
                 naruto = ensure_tag(conn, "anime", "naruto")
@@ -1325,7 +1501,7 @@ class GuiTests(unittest.TestCase):
         self.paths.save_roots([self.source, external])
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", destination, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, external])
+            self._index_art(conn, [self.source, external])
             images = {row["name"]: row for row in conn.execute("SELECT id,name,sha256 FROM images")}
             with conn:
                 naruto = ensure_tag(conn, "anime", "naruto")
@@ -1494,7 +1670,7 @@ class GuiTests(unittest.TestCase):
         elsewhere.mkdir()
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "destination", self.source, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            self._index_art(conn, [self.source])
             image_id, = conn.execute("SELECT id FROM images").fetchone()
             edit_label(conn, image_id, "visual", "blue_eyes")
             service = FileOperations(conn, self.paths.data, (self.source,))
@@ -1530,7 +1706,7 @@ class GuiTests(unittest.TestCase):
             storage.configure(conn, "source", self.source, self.paths.data)
             storage.configure(conn, "source", sibling, self.paths.data)
             storage.configure(conn, "destination", target, self.paths.data)
-            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, sibling, target])
+            self._index_art(conn, [self.source, sibling, target])
             before = [tuple(row) for row in conn.execute("SELECT id,sha256,present FROM images ORDER BY id")]
         window = MainWindow(self.paths, None)
         locations = window.locations

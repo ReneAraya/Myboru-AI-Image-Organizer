@@ -1,4 +1,6 @@
 from contextlib import closing
+from dataclasses import replace
+from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import QSignalBlocker, QSize, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -12,24 +14,29 @@ from .background import TaskPool, submit
 from .content_rating import CONTENT_FILTERS
 from .database import connect
 from .image_io import ThumbnailCache
+from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, set_image_type
 from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
 )
 from .library_widgets import SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
 from .locations import checked_neighbor, checked_page, verify_entries, visible_selection
+from .profiles import PROFILES
 from .viewer import Viewer
 from .win_actions import reveal_in_explorer
 
 
 class LibraryPane(QWidget):
     availability_changed = Signal(bool)
+    image_types_changed = Signal()
 
-    def __init__(self, paths, *, open_locations, sizes=None):
+    def __init__(self, paths, *, open_locations, sizes=None, profile="art"):
         super().__init__()
         self.paths = paths
         self.open_locations = open_locations
-        self.query = Query(location="destination")
+        self.profile = profile
+        self.can_classify = lambda: True
+        self.query = Query(location="destination", image_types=PROFILE_TYPES[profile])
         self.view_query = self.query
         self.page_index = 0
         self.history = [(self.query, 0)]
@@ -84,6 +91,9 @@ class LibraryPane(QWidget):
         notice.addWidget(locations)
         layout.addWidget(self.destination_notice)
         search_bar = QHBoxLayout()
+        self.profile_indicator = QLabel(PROFILES[self.profile][0])
+        self.profile_indicator.setObjectName("libraryProfile")
+        self.profile_indicator.setToolTip("Indica qué tipo de imágenes está mostrando actualmente la biblioteca.")
         self.history_back = QPushButton("←")
         self.history_next = QPushButton("→")
         self.history_back.setToolTip("Búsqueda anterior")
@@ -138,7 +148,10 @@ class LibraryPane(QWidget):
         filters.setFixedWidth(178)
         side = QVBoxLayout(filters)
         side.setContentsMargins(11, 10, 11, 10)
-        side.addWidget(QLabel("Filtros"))
+        filter_heading = QHBoxLayout()
+        filter_heading.addWidget(QLabel("Filtros"), 1)
+        filter_heading.addWidget(self.profile_indicator)
+        side.addLayout(filter_heading)
         self.sort = QComboBox()
         self.sort.setToolTip("Cambia el orden de las miniaturas y del recorrido del visor.")
         for title, mode in (
@@ -158,6 +171,11 @@ class LibraryPane(QWidget):
         self.review_only = QCheckBox("Pendientes de revisión")
         self.review_only.setToolTip("Muestra imágenes marcadas para revisión o con predicciones inciertas.")
         side.addWidget(self.review_only)
+        self.type_pending = QCheckBox("Tipo sin clasificar")
+        self.type_pending.setToolTip("Consulta solo las imágenes cuyo tipo está pendiente de clasificación.")
+        self.type_pending.setVisible(self.profile == "both")
+        self.type_pending.toggled.connect(self._type_scope_changed)
+        side.addWidget(self.type_pending)
         self.sort.currentIndexChanged.connect(self.apply_filters)
         self.format.currentIndexChanged.connect(self.apply_filters)
         self.review_only.toggled.connect(self.apply_filters)
@@ -326,7 +344,7 @@ class LibraryPane(QWidget):
         text = " ".join(tokens[:MAX_SEARCH_TAGS])
         self.search.setText(text)
         query = Query(text, self.sort.currentData(), self.format.currentData(), self.review_only.isChecked(),
-                      "destination", self.content_filter.currentData())
+                      "destination", self.content_filter.currentData(), self.query.image_types)
         if query == self.query:
             self._render_search()
             return
@@ -343,6 +361,7 @@ class LibraryPane(QWidget):
             return
         self.history_index = index
         query, page_index = self.history[index]
+        query = replace(query, image_types=self.query.image_types)
         self.search.setText(query.text)
         with (QSignalBlocker(self.sort), QSignalBlocker(self.format),
               QSignalBlocker(self.review_only), QSignalBlocker(self.content_filter)):
@@ -352,6 +371,60 @@ class LibraryPane(QWidget):
             self.content_filter.setCurrentIndex(self.content_filter.findData(query.content))
         self._notice("")
         self._set_query(query, page_index)
+
+    def set_profile(self, profile):
+        if profile == self.profile:
+            return
+        self.profile = profile
+        self.profile_indicator.setText(PROFILES[profile][0])
+        if profile != "both":
+            with QSignalBlocker(self.type_pending):
+                self.type_pending.setChecked(False)
+        self.type_pending.setVisible(profile == "both")
+        self._type_scope_changed()
+
+    def _type_scope_changed(self):
+        pending = self.profile == "both" and self.type_pending.isChecked()
+        types = (UNCLASSIFIED,) if pending else PROFILE_TYPES[self.profile]
+        self.query = replace(self.query, image_types=types)
+        self.view_query = replace(self.view_query, image_types=types)
+        self.history = [(replace(query, image_types=types), 0) for query, _ in self.history]
+        self.page_index = 0
+        self.image_types_updated()
+
+    def image_types_updated(self):
+        self._generation += 1
+        self._counts_generation += 1
+        self._view_generation += 1
+        self._navigating = False
+        self._loading = True
+        self.grid.setEnabled(False)
+        self.catalog_count.clear()
+        self.count.clear()
+        picked = self.selected_ids
+        anchor = self.viewer.entry
+
+        def lookup(conn):
+            current = visible_selection(conn, tuple(picked), "destination", image_types=self.query.image_types)
+            viewed = image_in_query(conn, self.view_query, anchor.id) if anchor else None
+            return current, viewed
+
+        try:
+            current, viewed = self._query(lookup)
+        except (OSError, SqlError) as error:
+            current, viewed = set(), None
+            self._notice(f"No se pudo comprobar el tipo de las imágenes. {error}")
+        self.grid.forget(picked - current)
+        self._sync_selection()
+        self.modified()
+        if anchor:
+            if viewed is None:
+                self._back()
+            else:
+                self.viewer.previous.setEnabled(True)
+                self.viewer.next.setEnabled(True)
+                if viewed != anchor:
+                    self.viewer.open_entry(viewed)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -367,11 +440,14 @@ class LibraryPane(QWidget):
             self._counts_dirty = False
             self._counts_generation += 1
             counts_token = self._counts_generation
-            submit(self._query_pool, lambda: self._query(ordered_count),
+            types = self.query.image_types
+            submit(self._query_pool, lambda: self._query(lambda conn: ordered_count(conn, types)),
                    lambda counts: self._show_counts(counts_token, counts), lambda _: None)
         if self._popular_dirty:
             self._popular_dirty = False
-            submit(self._query_pool, lambda: self._query(popular_labels), self._show_popular, lambda _: None)
+            types = self.query.image_types
+            submit(self._query_pool, lambda: self._query(lambda conn: popular_labels(conn, image_types=types)),
+                   lambda labels: self._show_popular(labels) if types == self.query.image_types else None, lambda _: None)
 
     def _show_counts(self, token, counts):
         if self._closed or token != self._counts_generation:
@@ -385,8 +461,11 @@ class LibraryPane(QWidget):
         self.destination_notice.setVisible(not has_destination)
         picked = tuple(self.grid.selected)
         if picked:
-            submit(self._query_pool, lambda: self._query(lambda conn: visible_selection(conn, picked, "destination")),
-                   lambda current: self.grid.forget(set(picked) - current), lambda _: None)
+            types = self.query.image_types
+            submit(self._query_pool, lambda: self._query(
+                lambda conn: visible_selection(conn, picked, "destination", image_types=types),
+            ), lambda current: self.grid.forget(set(picked) - current) if types == self.query.image_types else None,
+                   lambda _: None)
         self._counts_dirty = True
         if self.viewer.entry is not None:
             anchor, query = self.viewer.entry, self.view_query
@@ -476,7 +555,8 @@ class LibraryPane(QWidget):
                 return result.rows, result.total, result.index
 
             rows, total, current, changed = checked_page(conn, fetch, lambda entry: entry)
-            return Page(rows, total, current), changed, set(picked) - visible_selection(conn, picked, "destination")
+            compatible = visible_selection(conn, picked, "destination", image_types=query.image_types)
+            return Page(rows, total, current), changed, set(picked) - compatible
 
         def ready(payload):
             result, changed, invalid = payload
@@ -506,7 +586,9 @@ class LibraryPane(QWidget):
         self.prior.setEnabled(result.index > 0)
         self.first_page.setEnabled(result.index > 0)
         self.following.setEnabled(result.index + 1 < pages)
-        self.grid.set_entries(result.rows, lambda entry: entry, lambda entry: str(entry.path))
+        self.grid.set_entries(
+            result.rows, lambda entry: entry, lambda entry: f"{entry.path}\nTipo · {TYPE_LABELS[entry.image_type]}",
+        )
     def _page_error(self, token, error):
         if not self._closed and token == self._generation:
             self._loading = False
@@ -551,11 +633,11 @@ class LibraryPane(QWidget):
         self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
         self.select_page_button.setEnabled(not self._loading and self.grid.count() > 0)
         self.clear_selection_button.setEnabled(bool(self.selected_ids))
-        self.move_selected.setEnabled(bool(self.selected_ids) and self.file_actions is not None)
+        self.move_selected.setEnabled(not self._loading and bool(self.selected_ids) and self.file_actions is not None)
         self.undo_button.setEnabled(self.file_actions is not None)
 
     def _move_selection(self):
-        if self.file_actions is not None and self.selected_ids:
+        if not self._loading and self.file_actions is not None and self.selected_ids:
             self.file_actions.move(tuple(sorted(self.selected_ids)))
 
     def _undo_move(self):
@@ -595,6 +677,14 @@ class LibraryPane(QWidget):
         trash.setEnabled(self.file_actions is not None)
         if ids is None:
             ids = tuple(sorted(self.selected_ids)) if entry.id in self.selected_ids else (entry.id,)
+        type_menu = menu.addMenu("Tipo de imagen" if len(ids) == 1 else f"Tipo de {len(ids)} imágenes")
+        type_menu.setEnabled(self.can_classify())
+        for kind, title in TYPE_LABELS.items():
+            classify = type_menu.addAction(title)
+            if len(ids) == 1:
+                classify.setCheckable(True)
+                classify.setChecked(kind == entry.image_type)
+            classify.triggered.connect(lambda _, value=kind: self._classify(ids, value))
         open_image.triggered.connect(opener if opener is not None else lambda: self._open_entry(entry))
         copy.triggered.connect(lambda: QApplication.clipboard().setText(str(entry.path)))
         reveal.triggered.connect(lambda: self._reveal(entry.path))
@@ -602,6 +692,17 @@ class LibraryPane(QWidget):
             move.triggered.connect(lambda: self.file_actions.move(ids))
             trash.triggered.connect(lambda: self.file_actions.recycle(ids))
         return menu
+
+    def _classify(self, ids, image_type):
+        if not self.can_classify():
+            return
+        try:
+            count = self._query(lambda conn: set_image_type(conn, ids, image_type))
+        except (OSError, SqlError, ValueError) as error:
+            QMessageBox.warning(self, "Tipo de imagen", str(error))
+            return
+        self.image_types_changed.emit()
+        self.window().statusBar().showMessage(f"Tipo actualizado · {TYPE_LABELS[image_type]} · {count}", 5000)
 
     def _reveal(self, path):
         try:

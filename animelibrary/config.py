@@ -46,11 +46,15 @@ class AppPaths:
             if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError(f"El archivo de datos debe ser privado y regular: {path}")
 
-    def load_preferences(self) -> Preferences | None:
+    def load_preferences(self, *, migrate=False) -> Preferences | None:
         try:
-            return Preferences.from_json(json.loads(self.profile_settings.read_text(encoding="utf-8")))
+            value = json.loads(self.profile_settings.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+        preferences = Preferences.from_json(value)
+        if migrate and isinstance(value, dict) and "theme" in value:
+            self.save_preferences(preferences)
+        return preferences
 
     def save_preferences(self, preferences: Preferences) -> None:
         self._save_json(self.profile_settings, asdict(preferences))

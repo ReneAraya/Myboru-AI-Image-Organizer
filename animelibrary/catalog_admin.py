@@ -158,7 +158,8 @@ def _verify(path):
     if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError("El respaldo debe ser un archivo SQLite regular y privado.")
     with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if not 8 <= version <= SCHEMA_VERSION:
             raise ValueError("La versión del respaldo no es compatible.")
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite detectó daños al verificar el respaldo.")
@@ -244,6 +245,9 @@ def restore_catalog(paths, snapshot):
     try:
         with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro&immutable=1", uri=True)) as source:
             _copy(source, replacement)
+        initialize(replacement)
+        _checkpoint(replacement)
+        _verify(replacement)
         previous = None
         if paths.database.exists():
             with closing(connect(paths.database)) as conn:

@@ -8,7 +8,7 @@ from animelibrary.ai_jobs import InferenceJob, RATING_SESSION, latest_session
 from animelibrary.ai_model import AiOptions, Bundle
 from animelibrary.config import AppPaths, PROJECT_ROOT
 from animelibrary.content_rating import rating_for
-from animelibrary.database import connect, initialize
+from animelibrary.database import SCHEMA_VERSION, connect, initialize
 from animelibrary.files import path_key
 from animelibrary.indexer import ScanControl
 from animelibrary.library import Query, page
@@ -54,7 +54,7 @@ class PixaiTests(unittest.TestCase):
             )
 
         upgraded = self.open_database()
-        self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(upgraded.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(upgraded.execute("PRAGMA foreign_key_check").fetchall(), [])
         item, = labels_for(upgraded, image)

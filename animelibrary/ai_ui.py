@@ -19,6 +19,7 @@ from .files import open_original, signature
 from .indexer import ScanControl
 from .model_registry import exclusive_inference, import_model, installed_bundle, model_bundle, open_model
 from .pixai_assets import PIXAI_FOLDER, WEIGHTS
+from .profiles import REAL_UNAVAILABLE
 from .tag_store import AI_SOURCE, MODEL_NAMES, PIXAI_SOURCE, add_aliases, catalog_entries
 
 
@@ -94,8 +95,16 @@ class AiSettingsPane(QWidget):
         self.bundle = None
         self.active_source = AI_SOURCE
         self.observations = {}
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 15, 18, 15)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 15, 18, 15)
+        self.art_model_panel = QWidget()
+        layout = QVBoxLayout(self.art_model_panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.art_model_panel)
+        self.real_model_note = QLabel(REAL_UNAVAILABLE)
+        self.real_model_note.setWordWrap(True)
+        self.real_model_note.hide()
+        root.addWidget(self.real_model_note)
         heading = QLabel("Modelos de IA local")
         heading.setObjectName("sectionTitle")
         layout.addWidget(heading)
@@ -169,6 +178,7 @@ class AiSettingsPane(QWidget):
         save_row.addWidget(save)
         save_row.addStretch()
         layout.addLayout(save_row)
+        layout = root
         self.completion_sound = QCheckBox("Reproducir sonido al finalizar procesos")
         self.completion_sound.setToolTip("Reproduce una notificación breve al finalizar el etiquetado o el escaneo de Ubicaciones.")
         self.completion_sound.setChecked(paths.load_completion_sound())
@@ -194,6 +204,11 @@ class AiSettingsPane(QWidget):
         self.source.currentIndexChanged.connect(self._show_bundle)
         self._show_bundle()
 
+    def set_profile(self, profile):
+        self.art_model_panel.setVisible(profile != "real")
+        self.real_model_note.setVisible(profile == "real")
+        self._show_bundle()
+
     @staticmethod
     def _threshold():
         widget = QDoubleSpinBox()
@@ -217,7 +232,7 @@ class AiSettingsPane(QWidget):
             observed = self.observations.get(key)
             entries.append(f"{title} · {state}{active}" + (f" · {observed}" if observed else ""))
         if not self.art_enabled:
-            entries.insert(0, "Análisis de arte desactivado en Perfil y apariencia.")
+            entries.insert(0, "Análisis de arte desactivado en Perfil.")
         self.model_status.setText("\n".join(entries))
         self.bundle = bundles[self.active_source]
         pixai = source == PIXAI_SOURCE
@@ -279,7 +294,7 @@ class AiSettingsPane(QWidget):
 
     def _test(self):
         if not self.art_enabled:
-            self.notice.setText("Activa el análisis de arte en Perfil y apariencia.")
+            self.notice.setText("Activa el análisis de arte en Perfil.")
             return
         if self.testing or self.importing or not self.can_test():
             self.notice.setText("Espera a que termine la operación activa.")
@@ -371,14 +386,29 @@ class TagsPane(QWidget):
         self.cancelling = False
         self.closing = False
         layout = QVBoxLayout(self)
-        tabs = QTabWidget()
-        tabs.addTab(self._job_tab(), "Etiquetado y revisión")
-        tabs.addTab(self._catalog_tab(), "Nombres y alias")
-        layout.addWidget(tabs)
+        self.analysis_tabs = QTabWidget()
+        self.analysis_tabs.addTab(self._job_tab(), "Etiquetado y revisión")
+        self.analysis_tabs.addTab(self._catalog_tab(), "Nombres y alias")
+        self.real_tab = QLabel(REAL_UNAVAILABLE)
+        self.real_tab.setMargin(12)
+        self.real_tab.setWordWrap(True)
+        self.real_tab.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.analysis_tabs.addTab(self.real_tab, "Vida real")
+        self.analysis_tabs.setTabVisible(2, False)
+        layout.addWidget(self.analysis_tabs)
         self.settings.changed.connect(self._model_changed)
         self._load_latest()
         self._buttons()
         self._catalog_refresh()
+
+    def set_profile(self, profile):
+        real = profile == "real"
+        was_real = self.analysis_tabs.currentWidget() is self.real_tab
+        self.analysis_tabs.setTabVisible(2, real)
+        self.analysis_tabs.setTabVisible(0, not real)
+        if real or was_real:
+            self.analysis_tabs.setCurrentIndex(2 if real else 0)
+        self._buttons()
 
     def _job_tab(self):
         widget = QWidget()
@@ -534,7 +564,7 @@ class TagsPane(QWidget):
         self.cancel.setEnabled(active and not self.cancelling)
         if not active and self._elapsed_seconds is None:
             if not art_enabled:
-                self.status.setText("Activa el análisis de arte en Perfil y apariencia para ejecutar modelos.")
+                self.status.setText("Activa el análisis de arte en Perfil para ejecutar modelos.")
             elif not ready:
                 self.status.setText(f"Importa {MODEL_NAMES[self.settings.active_source]} en Configuración.")
             elif self.latest is None:
@@ -547,7 +577,7 @@ class TagsPane(QWidget):
         if self.worker is not None or self.closing:
             return
         if not self.settings.art_enabled:
-            self.status.setText("Activa el análisis de arte en Perfil y apariencia para ejecutar modelos.")
+            self.status.setText("Activa el análisis de arte en Perfil para ejecutar modelos.")
             return
         if not self.can_start():
             self.status.setText("Espera a que termine la operación de archivos.")

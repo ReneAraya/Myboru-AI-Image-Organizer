@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .duplicates import content_digest
+from .image_types import type_filter
 from .files import (
     is_link, native_path, normalize_roots, open_original, path_key, quick_record, require_plain_directory,
     signature, within,
@@ -379,15 +380,17 @@ def inventory(conn):
     return by_location, offline, archived, outside, missing
 
 
-def visible_selection(conn, ids, role=None):
+def visible_selection(conn, ids, role=None, *, image_types=()):
     scope = "AND i.location_id IN (SELECT id FROM locations WHERE role=?)" if role else ""
     args = (role,) if role else ()
+    kind, types = type_filter(image_types)
     remaining = set()
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         placeholders = ",".join("?" for _ in chunk)
         remaining.update(row[0] for row in conn.execute(
-            f"SELECT i.id FROM images i WHERE {ACTIVE_IMAGES} {scope} AND i.id IN ({placeholders})", (*args, *chunk),
+            f"SELECT i.id FROM images i WHERE {ACTIVE_IMAGES} {scope} AND {kind} AND i.id IN ({placeholders})",
+            (*args, *types, *chunk),
         ))
     return remaining
 

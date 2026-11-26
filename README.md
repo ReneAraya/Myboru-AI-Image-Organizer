@@ -23,15 +23,19 @@ py -3.14 -m venv .venv
 
 ## Versión estable y archivos locales
 
-La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` contiene los cambios de Myboru a partir de esa versión.
+La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` contiene los cambios de Myboru a partir de esa versión. El tipo de imagen usa el esquema v9. Para abrir la versión estable con tus datos anteriores, usa un catálogo v8. Myboru puede restaurar y actualizar los respaldos v8.
 
 El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite y la configuración reproducible de PixAI. El catálogo, las miniaturas, las preferencias, las colecciones, los pesos descargados y el entorno `.venv` quedan en el equipo local. Consulta las secciones de PixAI y WD SwinV2 para preparar los modelos en una instalación nueva.
 
-## Perfil y apariencia
+## Perfil y tipo de imagen
 
-En una instalación nueva, elige **Arte**, **Vida real** o **Ambos** en la bienvenida. Al actualizar desde AnimeLibrary, Myboru conserva el catálogo y las preferencias y empieza en **Arte**. Puedes cambiar el perfil y escoger un tema oscuro en **Configuración → Perfil y apariencia**. **Según perfil** empareja Arte con la apariencia anterior, Vida real con grises neutros y Ambos con grafito, azul petróleo e índigo.
+En **Configuración → Perfil**, elige **Arte digital**, **Vida real** o **Ambos**. El perfil aplica su tema y configura las imágenes y herramientas visibles. Arte digital conserva el tema de AnimeLibrary. Vida real usa negro y gris plomo. Ambos usa grafito, azul petróleo e índigo. Las instalaciones que usaban Arte siguen en Arte digital y conservan su configuración de modelos.
 
-**Análisis de arte** activa PixAI y WD SwinV2 en Arte y Ambos. Desactívalo para bloquear la ejecución de los dos modelos mientras conservas el acceso a la biblioteca y a los resultados guardados. Cambiar el perfil o el tema mantiene el catálogo compartido y no inicia inferencias. El análisis local de rostros, personas, animales, objetos y documentos se incorporará más adelante. La disponibilidad de cada familia de análisis se controla por separado.
+Biblioteca indica el perfil activo junto a **Filtros**. Arte digital y Vida real muestran sus tipos respectivos. Ambos muestra los dos tipos y permite consultar los pendientes mediante **Tipo sin clasificar**. El tipo se combina con la búsqueda y con SFW/NSFW, se aplica en el visor y conserva las selecciones que sigan siendo compatibles al cambiar de perfil.
+
+Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. Al actualizar el catálogo, una asignación explícita de anime corroborada por PixAI vigente puede conservarse como evidencia de arte digital. El resto queda pendiente de revisión.
+
+**Análisis de arte** activa PixAI y WD SwinV2 en Arte digital y Ambos. Desactívalo para bloquear la ejecución de los dos modelos mientras conservas el acceso a la biblioteca y a los resultados guardados. Cambiar el perfil o el tema mantiene el catálogo compartido y no inicia inferencias. El análisis local de rostros, personas, animales, objetos y documentos se incorporará más adelante. La disponibilidad de cada familia de análisis se controla por separado.
 
 ## Unidades y rutas
 
@@ -130,7 +134,7 @@ El recurso `animelibrary/assets/AnimeLibrary.ico` contiene tamaños de 16 a 256 
 
 ## Organización por anime
 
-Las acciones de la esquina inferior derecha son **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**, en ese orden.
+En Ambos, el selector de Organización cambia entre las vistas de Arte digital y Vida real. La vista de anime muestra fuentes de arte y de tipo pendiente. Las acciones de la esquina inferior derecha son **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**, en ese orden. Vida real muestra fuentes de vida real y pendientes, con herramientas generales de consulta y movimiento.
 
 1. Configura la carpeta raíz en **Ubicaciones**. En **Organización** aparece el destino guardado. Si elegiste una carpeta nueva por ruta, se crea al aplicar el primer movimiento autorizado.
 2. Pulsa **Analizar etiquetas** para recalcular las propuestas a partir de las etiquetas guardadas. Se priorizan las confirmaciones manuales y después las predicciones válidas de PixAI. Una etiqueta explícita de anime de WD puede aportar un candidato cuando falta evidencia de PixAI. Para cambiar los criterios de confianza, abre **Herramientas → Umbrales de identificación…**. Una predicción de franquicia suficientemente fuerte y sin ambigüedad queda identificada. Las alternativas, los crossovers y las predicciones inciertas requieren revisión. Una etiqueta de personaje por sí sola no identifica la serie.

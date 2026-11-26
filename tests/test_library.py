@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from animelibrary.config import AppPaths
 from animelibrary.content_rating import Rating, rating_for, set_rating
-from animelibrary.database import connect, initialize
+from animelibrary.database import SCHEMA_VERSION, connect, initialize
 from animelibrary.library import Query, neighbor, page, suggestions
 from animelibrary.tag_store import (
     AI_SOURCE, PIXAI_SOURCE, add_aliases, confirm_label, edit_label, labels_for, needs_review,
@@ -51,7 +51,7 @@ class LibraryTests(unittest.TestCase):
         initialize(self.paths.database)
         initialize(self.paths.database)
         with closing(connect(self.paths.database)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0], 1)
             self.assertEqual(page(conn, Query("BLUE_EYES"), 0).rows[0].id, image)
             self.assertEqual(labels_for(conn, image)[0].id, tag)

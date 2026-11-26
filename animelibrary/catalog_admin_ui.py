@@ -82,7 +82,9 @@ class CatalogDataPane(QWidget):
         layout.addWidget(button)
         return button
 
-    def set_art_enabled(self, enabled):
+    def set_art_enabled(self, enabled, *, art_visible=True):
+        self.reanalysis_button.setVisible(art_visible)
+        self.selection_source.setVisible(art_visible)
         self.reanalysis_button.setEnabled(enabled)
         self.selection_source.setEnabled(enabled)
 

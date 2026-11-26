@@ -103,7 +103,9 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
 
         self.tabs = QTabWidget()
-        self.library = LibraryPane(paths, open_locations=self._open_locations)
+        self.library = LibraryPane(paths, open_locations=self._open_locations, profile=self.preferences.profile)
+        self.library.can_classify = lambda: self._can_edit_locations() and not self.locations.editing
+        self.library.image_types_changed.connect(self._image_types_changed)
         self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
         self.tags = TagsPane(paths, self.ai_settings)
         self.profile_settings = ProfilePane(paths, self.preferences, self._can_change_analysis)
@@ -116,7 +118,7 @@ class MainWindow(QMainWindow):
         self.library.attach_file_actions(self.file_actions)
         self.organization = OrganizationPane(
             paths, self.library.cache, self.library.sizes, self.file_actions, self._can_organize, self.library._build_context_menu,
-            open_locations=self._open_locations,
+            open_locations=self._open_locations, profile=self.preferences.profile,
         )
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)
@@ -152,12 +154,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.tags, "Etiquetas")
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
         self.settings_tabs = QTabWidget()
-        self.settings_tabs.addTab(self.profile_settings, "Perfil y apariencia")
+        self.settings_tabs.addTab(self.profile_settings, "Perfil")
         self.settings_tabs.addTab(self.ai_settings, "Modelos y sonido")
         self.catalog_data = CatalogDataPane(
             paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
         )
-        self.catalog_data.set_art_enabled(self.ai_settings.art_enabled)
+        self._profile_tools()
         self.catalog_data.operating.connect(self._set_maintenance)
         self.catalog_data.cleaned.connect(self._catalog_cleaned)
         self.catalog_data.replaced.connect(self.close)
@@ -186,10 +188,20 @@ class MainWindow(QMainWindow):
         if preferences.effective_theme != self.preferences.effective_theme:
             apply_theme(QApplication.instance(), preferences.effective_theme)
         self.preferences = preferences
-        self.ai_settings.art_enabled = preferences.can_run(ART)
-        self.catalog_data.set_art_enabled(self.ai_settings.art_enabled)
-        self.ai_settings._show_bundle()
-        self.tags._buttons()
+        self.library.set_profile(preferences.profile)
+        self.organization.set_profile(preferences.profile)
+        self._profile_tools()
+
+    def _profile_tools(self):
+        profile = self.preferences.profile
+        self.ai_settings.art_enabled = self.preferences.can_run(ART)
+        self.catalog_data.set_art_enabled(self.ai_settings.art_enabled, art_visible=profile != "real")
+        self.ai_settings.set_profile(profile)
+        self.tags.set_profile(profile)
+
+    def _image_types_changed(self):
+        self.library.image_types_updated()
+        self.organization.refresh()
 
     def _can_maintain(self):
         return not self._closing and not self._busy()
@@ -231,7 +243,7 @@ class MainWindow(QMainWindow):
                     or self.file_actions.active or self.organization.writing)
 
     def _can_organize(self):
-        return self._can_edit_locations() and not self.locations.editing
+        return self.organization.anime_enabled and self._can_edit_locations() and not self.locations.editing
 
     def _open_locations(self):
         self.tabs.setCurrentWidget(self.locations)

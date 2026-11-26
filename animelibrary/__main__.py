@@ -18,7 +18,7 @@ from .style import DARK
 
 
 def startup_preferences(paths):
-    preferences = paths.load_preferences()
+    preferences = paths.load_preferences(migrate=True)
     if preferences is not None:
         return preferences
     if paths.is_existing_installation():

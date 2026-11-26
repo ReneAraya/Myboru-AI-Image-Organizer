@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
+from .image_types import ANIME_TYPES, type_filter
 from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, ensure_tag
 from .tagging import normalized_tag
 
@@ -365,16 +366,17 @@ def analyze(conn):
 SOURCE_SCOPE, SOURCE_ARGS = location_filter("source")
 
 
-def totals(conn):
+def totals(conn, image_types=()):
+    kind, types = type_filter(image_types)
     return tuple(conn.execute(
         f"""SELECT count(r.image_id), coalesce(sum(r.state=0),0),
             coalesce(sum(coalesce(r.state,2)!=0),0), coalesce(sum(r.approved=1 AND r.excluded=0),0)
             FROM images i LEFT JOIN organization_review r ON i.id=r.image_id AND i.sha256=r.digest
-            WHERE {ACTIVE_IMAGES} AND {SOURCE_SCOPE}""", SOURCE_ARGS,
+            WHERE {ACTIVE_IMAGES} AND {SOURCE_SCOPE} AND {kind}""", (*SOURCE_ARGS, *types),
     ).fetchone())
 
 
-BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.location_id,
+BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.location_id,i.image_type,
           coalesce(r.state,2) AS state,r.tag_id,coalesce(r.candidates,'[]') AS candidates,
           r.crossover,r.approved,r.excluded,t.name AS series,f.folder,
           coalesce(l.status,'available') AS availability
@@ -383,9 +385,11 @@ BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.locati
           LEFT JOIN locations l ON l.id=i.location_id WHERE {ACTIVE_IMAGES}"""
 
 
-def _filters(state, location="source", *, active_tag=None, navigation=False):
+def _filters(state, location="source", *, active_tag=None, navigation=False, image_types=()):
     scope, args = location_filter(location)
-    where = f" AND {scope}"
+    kind, types = type_filter(image_types)
+    where = f" AND {scope} AND {kind}"
+    args = (*args, *types)
     if state is not None:
         where += " AND coalesce(r.state,2)=?"
         args = (*args, state)
@@ -410,7 +414,8 @@ def _filters(state, location="source", *, active_tag=None, navigation=False):
 def _proposal(conn, row, root):
     origin = Path(row["path"])
     entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
-                       row["format"], row["sha256"], row["id"], row["availability"], row["location_id"])
+                       row["format"], row["sha256"], row["id"], row["availability"], row["location_id"],
+                       row["image_type"])
     anime = Series(row["tag_id"], anime_name(row["series"]), row["folder"]) if row["tag_id"] is not None else None
     targets = root / anime.folder / entry.name if root and anime and anime.folder else None
     issue = ""
@@ -441,9 +446,9 @@ def _proposal(conn, row, root):
                     bool(row["approved"]), bool(row["excluded"]), issue, targets)
 
 
-def page(conn, index, root, *, state=None, location="source", active_tag=None, size=None):
+def page(conn, index, root, *, state=None, location="source", active_tag=None, size=None, image_types=()):
     size = PAGE_SIZE if size is None else size
-    where, args = _filters(state, location, active_tag=active_tag)
+    where, args = _filters(state, location, active_tag=active_tag, image_types=image_types)
     with conn:
         conn.execute("BEGIN")
         total = conn.execute(
@@ -456,14 +461,14 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, s
     return tuple(_proposal(conn, row, root) for row in rows), total, index
 
 
-def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None):
-    where, args = _filters(state, active_tag=active_tag, navigation=True)
+def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, image_types=()):
+    where, args = _filters(state, active_tag=active_tag, navigation=True, image_types=image_types)
     row = conn.execute(BASE + where + " AND i.id=?", (*args, image_id)).fetchone()
     return _proposal(conn, row, root) if row else None
 
 
-def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None):
-    where, args = _filters(state, active_tag=active_tag, navigation=True)
+def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, image_types=()):
+    where, args = _filters(state, active_tag=active_tag, navigation=True, image_types=image_types)
     comparison, direction = (">", "ASC") if forward else ("<", "DESC")
     row = conn.execute(BASE + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
                        (*args, image_id)).fetchone()
@@ -576,8 +581,8 @@ NO_PENDING_JOB = """ AND NOT EXISTS (
 )"""
 
 
-def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None):
-    where, args = _filters(state, active_tag=active_tag)
+def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, image_types=ANIME_TYPES):
+    where, args = _filters(state, active_tag=active_tag, image_types=image_types)
     candidates = f"""SELECT r.image_id FROM organization_review r
         JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
         JOIN effective_anime_folders f ON f.tag_id=r.tag_id
@@ -590,26 +595,28 @@ def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None):
 
 def approved_targets(conn, root, limit):
     current_location = _exclude_current_location(conn, root)
+    kind, types = type_filter(ANIME_TYPES)
     return conn.execute(
         f"""SELECT r.image_id,r.digest,f.folder FROM organization_review r
             JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
             JOIN effective_anime_folders f ON f.tag_id=r.tag_id
-            WHERE r.approved=1 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}"""
+            WHERE r.approved=1 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE} AND {kind}"""
         + current_location + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
-        (*SOURCE_ARGS, limit),
+        (*SOURCE_ARGS, *types, limit),
     )
 
 
 def group_reorganization_targets(conn, root, group_id, limit):
     scope, args = location_filter("destination")
+    kind, types = type_filter(ANIME_TYPES)
     return conn.execute(
         f"""SELECT r.image_id,r.digest,f.folder FROM organization_review r
             JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
             JOIN anime_group_members m ON m.tag_id=r.tag_id
             JOIN effective_anime_folders f ON f.tag_id=r.tag_id
-            WHERE m.group_id=? AND r.state=0 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {scope}"""
+            WHERE m.group_id=? AND r.state=0 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {scope} AND {kind}"""
         + _exclude_current_location(conn, root) + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
-        (group_id, *args, limit),
+        (group_id, *args, *types, limit),
     )
 
 

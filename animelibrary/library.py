@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .content_rating import CONTENT_PREDICATES
+from .image_types import UNCLASSIFIED, type_filter
 from .locations import ACTIVE_IMAGES
 from .tagging import normalized_tag
 from .tag_store import KIND_TERMS, REVIEW_NEEDED
@@ -27,6 +28,7 @@ class Query:
     review_only: bool = False
     location: str | None = None
     content: str = ""
+    image_types: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +43,7 @@ class ImageEntry:
     sort_key: str | int
     availability: str = "available"
     location_id: int | None = None
+    image_type: str = UNCLASSIFIED
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +56,7 @@ class Page:
 def _entry(row: sqlite3.Row) -> ImageEntry:
     return ImageEntry(
         row["id"], Path(row["path"]), row["name"], row["width"], row["height"],
-        row["format"], row["sha256"], row["sort_key"], row["availability"], row["location_id"],
+        row["format"], row["sha256"], row["sort_key"], row["availability"], row["location_id"], row["image_type"],
     )
 
 
@@ -84,10 +87,11 @@ def location_filter(category):
     return "1", ()
 
 
-def ordered_count(conn):
+def ordered_count(conn, image_types=()):
+    kind, args = type_filter(image_types)
     return conn.execute(
         f"""SELECT count(*) FROM images i WHERE {ACTIVE_IMAGES}
-            AND i.location_id IN (SELECT id FROM locations WHERE role='destination')""",
+            AND i.location_id IN (SELECT id FROM locations WHERE role='destination') AND {kind}""", args,
     ).fetchone()[0]
 
 
@@ -104,7 +108,8 @@ def category_counts(conn):
 
 def _filters(query: Query) -> tuple[str, list]:
     scope, arguments = location_filter(query.location)
-    clauses, values = [ACTIVE_IMAGES if query.location else AVAILABLE, scope], list(arguments)
+    kind, types = type_filter(query.image_types)
+    clauses, values = [ACTIVE_IMAGES if query.location else AVAILABLE, scope, kind], [*arguments, *types]
     if query.format:
         clauses.append("i.format = ?")
         values.append(query.format)
@@ -132,7 +137,7 @@ def _filters(query: Query) -> tuple[str, list]:
 
 
 def _select(order: str) -> str:
-    return f"""SELECT i.id, i.path, i.name, i.width, i.height, i.format, i.sha256,i.location_id,
+    return f"""SELECT i.id, i.path, i.name, i.width, i.height, i.format, i.sha256,i.location_id,i.image_type,
                       {order} AS sort_key, coalesce(l.status,'available') AS availability
                       FROM images i LEFT JOIN locations l ON l.id=i.location_id"""
 
@@ -197,11 +202,13 @@ def suggestions(conn: sqlite3.Connection, word: str, limit: int = 20) -> tuple[s
     return tuple(start + row[0] for row in matches)
 
 
-def popular_labels(conn: sqlite3.Connection, limit: int = 18) -> tuple[str, ...]:
+def popular_labels(conn: sqlite3.Connection, limit: int = 18, *, image_types=()) -> tuple[str, ...]:
+    kind, args = type_filter(image_types)
     return tuple(row[0] for row in conn.execute(
         f"""SELECT t.name FROM visible_tags v JOIN tag_catalog t ON t.id = v.tag_id
             JOIN images i ON i.id = v.image_id
             WHERE {ACTIVE_IMAGES} AND i.location_id IN (SELECT id FROM locations WHERE role='destination')
+              AND {kind}
             GROUP BY t.id ORDER BY COUNT(DISTINCT v.image_id) DESC, t.name LIMIT ?""",
-        (limit,),
+        (*args, limit),
     ))

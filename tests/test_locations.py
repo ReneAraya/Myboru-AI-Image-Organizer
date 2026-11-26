@@ -11,7 +11,7 @@ from PIL import Image
 
 from animelibrary import locations as storage, organization as org
 from animelibrary.config import AppPaths, PROJECT_ROOT
-from animelibrary.database import Catalog, UPSERT_IMAGE, connect, initialize
+from animelibrary.database import SCHEMA_VERSION, Catalog, UPSERT_IMAGE, connect, initialize
 from animelibrary.file_ops import FileOperations
 from animelibrary.files import path_key, read_image, signature
 from animelibrary.indexer import Indexer, ScanControl
@@ -80,7 +80,7 @@ class LocationTests(unittest.TestCase):
 
         conn = self.connection()
         storage.migrate(conn, self.paths)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual({r.role: r.path for r in storage.configured(conn)},
                          {"source": self.source, "destination": self.destination, "pending": other})
         self.assertEqual(category_counts(conn), {"source": 1, "destination": 1, "unassigned": 1})
