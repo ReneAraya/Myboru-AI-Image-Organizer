@@ -9,7 +9,7 @@ from pathlib import Path, PureWindowsPath
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
-from .tag_store import PIXAI_SOURCE, _assign_manual, ensure_tag
+from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, ensure_tag
 from .tagging import normalized_tag
 
 
@@ -114,7 +114,12 @@ def _ensure_folder(conn, tag_id, name):
         candidate = f"{stem} ({tag_id}-{index})"
 
 
-ANIME_TAG_SOURCES = f"v.source IN ('manual', '{PIXAI_SOURCE}')"
+ANIME_TAG_SOURCES = f"""(v.source IN ('manual', '{PIXAI_SOURCE}') OR (
+    v.source='{AI_SOURCE}' AND v.confidence>0 AND v.confidence<=1 AND EXISTS (
+        SELECT 1 FROM tag_inference w JOIN images tagged ON tagged.id=w.image_id
+        WHERE w.image_id=v.image_id AND w.digest=tagged.sha256 AND w.state='done'
+    )
+))"""
 
 
 def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
@@ -252,20 +257,34 @@ def remove_group(conn, group_id):
 
 
 ANALYZE = """
-WITH relevant AS (
-    SELECT v.image_id, m.canonical_id AS tag_id, max(v.source='manual') AS manual,
-        max(CASE WHEN v.source='pixai-v1.0' THEN v.confidence END) AS score
-    FROM tags t JOIN visible_tags v ON v.tag_id=t.id
-    JOIN organization_anime_map m ON m.source_id=t.id
-    JOIN images i ON i.id=v.image_id AND i.present=1
-    LEFT JOIN pixai_inference p ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
-    WHERE t.kind='anime' AND ((v.source='manual' AND NOT EXISTS (
+WITH targets AS (
+    SELECT id,sha256 FROM images WHERE present=1 AND sha256 IS NOT NULL {target_filter}
+), current_models AS (
+    SELECT i.id, :pixai AS source, p.uncertain FROM targets i JOIN pixai_inference p
+        ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
+    UNION ALL
+    SELECT i.id, :wd, w.uncertain FROM targets i JOIN tag_inference w
+        ON w.image_id=i.id AND w.digest=i.sha256 AND w.state='done'
+), raw AS (
+    SELECT v.image_id, m.canonical_id AS tag_id, v.source, v.confidence
+    FROM organization_anime_map m JOIN visible_tags v ON m.source_id=v.tag_id
+    JOIN targets i ON i.id=v.image_id
+    WHERE (v.source='manual' AND NOT EXISTS (
         SELECT 1 FROM organization_assignments old
         WHERE old.image_id=i.id AND old.tag_id=v.tag_id AND old.digest != i.sha256
-    )) OR (
-        v.source='pixai-v1.0' AND p.image_id IS NOT NULL AND v.confidence>=:candidate
+    )) OR (v.confidence BETWEEN :candidate AND 1 AND v.confidence>0 AND EXISTS (
+        SELECT 1 FROM current_models model WHERE model.id=i.id AND model.source=v.source
     ))
-    GROUP BY v.image_id,m.canonical_id
+), chosen AS (
+    SELECT image_id, coalesce(max(CASE WHEN source=:pixai THEN source END),
+                             max(CASE WHEN source=:wd THEN source END)) AS source
+    FROM raw GROUP BY image_id
+), relevant AS (
+    SELECT r.image_id, r.tag_id, max(r.source='manual') AS manual,
+        max(CASE WHEN r.source!='manual' THEN r.confidence END) AS score
+    FROM raw r JOIN chosen c ON c.image_id=r.image_id
+    WHERE r.source='manual' OR r.source=c.source
+    GROUP BY r.image_id,r.tag_id
 ), evidence AS (
     SELECT r.image_id, sum(manual) AS confirmed, count(*) AS alternatives,
         max(CASE WHEN manual THEN tag_id END) AS confirmed_tag,
@@ -274,54 +293,72 @@ WITH relevant AS (
     FROM relevant r JOIN tags t ON t.id=r.tag_id GROUP BY r.image_id
 ), crossovers AS (
     SELECT DISTINCT v.image_id FROM tag_names n JOIN tags t ON t.id=n.tag_id
-    JOIN visible_tags v ON v.tag_id=t.id WHERE n.name_key='crossover' AND t.kind='visual'
+    JOIN visible_tags v ON v.tag_id=t.id
+    JOIN targets i ON i.id=v.image_id
+    LEFT JOIN chosen c ON c.image_id=i.id
+    WHERE n.name_key='crossover' AND t.kind='visual'
+        AND (v.source='manual' OR EXISTS (
+            SELECT 1 FROM current_models model WHERE model.id=i.id AND model.source=v.source
+                AND model.source=coalesce(c.source,:pixai)
+        ))
 )
 INSERT INTO organization_review(image_id,digest,state,tag_id,candidates,crossover)
 SELECT i.id,i.sha256,
     CASE WHEN a.tag_id IS NOT NULL OR e.confirmed=1 THEN 0
          WHEN e.confirmed>1 OR e.alternatives>1 OR x.image_id IS NOT NULL THEN 1
          WHEN e.alternatives IS NULL THEN 2
-         WHEN e.best>=:confidence AND coalesce(p.uncertain,0)=0 THEN 0
+         WHEN e.best>=:confidence AND coalesce(model.uncertain,0)=0 THEN 0
          ELSE 1 END,
     CASE WHEN a.tag_id IS NOT NULL THEN coalesce(am.canonical_id,a.tag_id)
          WHEN e.confirmed=1 THEN e.confirmed_tag
          WHEN e.alternatives=1 THEN e.sole_tag END,
     coalesce(e.candidates,'[]'), x.image_id IS NOT NULL
-FROM images i
+FROM targets i
 LEFT JOIN evidence e ON e.image_id=i.id
+LEFT JOIN chosen c ON c.image_id=i.id
 LEFT JOIN organization_assignments a ON a.image_id=i.id AND a.digest=i.sha256
     AND EXISTS (SELECT 1 FROM visible_tags v WHERE v.image_id=a.image_id
                 AND v.tag_id=a.tag_id AND v.source='manual')
 LEFT JOIN organization_anime_map am ON am.source_id=a.tag_id
 LEFT JOIN crossovers x ON x.image_id=i.id
-LEFT JOIN pixai_inference p ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
-WHERE i.present=1 AND i.sha256 IS NOT NULL
+LEFT JOIN current_models model ON model.id=i.id AND model.source=c.source
 """
+
+
+def rebuild_reviews(conn, image_ids=None):
+    """Rebuild derived proposals in the caller's transaction."""
+    scope = " IN (SELECT value FROM json_each(:ids))" if image_ids is not None else ""
+    target_filter = "AND id" + scope if scope else ""
+    review_filter = " AND image_id" + scope if scope else ""
+    arguments = {**dict(settings(conn)), "pixai": PIXAI_SOURCE, "wd": AI_SOURCE,
+                 "ids": json.dumps(image_ids) if scope else None}
+    conn.execute(
+        """CREATE TEMP TABLE organization_marks AS
+           SELECT image_id,digest,tag_id,approved,excluded FROM organization_review
+           WHERE (approved=1 OR excluded=1)""" + review_filter, arguments,
+    )
+    conn.execute("DELETE FROM organization_review WHERE 1=1" + review_filter, arguments)
+    conn.execute(ANALYZE.format(target_filter=target_filter), arguments)
+    conn.execute(
+        """UPDATE organization_review AS r SET excluded=m.excluded,
+           approved=(m.approved=1 AND r.state=0 AND r.tag_id=m.tag_id)
+           FROM organization_marks m WHERE m.image_id=r.image_id AND m.digest=r.digest"""
+    )
+    conn.execute("DROP TABLE organization_marks")
+    for tag in conn.execute(
+        "SELECT DISTINCT t.id,t.name FROM organization_review r JOIN tags t ON t.id=r.tag_id"
+        " WHERE NOT EXISTS (SELECT 1 FROM anime_folders f WHERE f.tag_id=t.id)"
+        + review_filter + " ORDER BY t.id", arguments,
+    ):
+        _ensure_folder(conn, tag["id"], tag["name"])
 
 
 def analyze(conn):
     # SQLite can spill the working sets to disk instead of collecting the collection in Python.
     conn.execute("PRAGMA temp_store=FILE")
+    conn.execute("BEGIN IMMEDIATE")
     with conn:
-        cfg = settings(conn)
-        conn.execute(
-            """CREATE TEMP TABLE organization_marks AS
-               SELECT image_id,digest,tag_id,approved,excluded FROM organization_review
-               WHERE approved=1 OR excluded=1"""
-        )
-        conn.execute("DELETE FROM organization_review")
-        conn.execute(ANALYZE, dict(cfg))
-        conn.execute(
-            """UPDATE organization_review AS r SET excluded=m.excluded,
-               approved=(m.approved=1 AND r.state=0 AND r.tag_id=m.tag_id)
-               FROM organization_marks m WHERE m.image_id=r.image_id AND m.digest=r.digest"""
-        )
-        conn.execute("DROP TABLE organization_marks")
-        for tag in conn.execute(
-            "SELECT DISTINCT t.id,t.name FROM organization_review r JOIN tags t ON t.id=r.tag_id"
-            " WHERE NOT EXISTS (SELECT 1 FROM anime_folders f WHERE f.tag_id=t.id) ORDER BY t.id"
-        ):
-            _ensure_folder(conn, tag["id"], tag["name"])
+        rebuild_reviews(conn)
     return totals(conn)
 
 
@@ -522,6 +559,8 @@ def undo_classification(conn):
                     """UPDATE organization_review SET state=?,tag_id=?,approved=?,excluded=?
                        WHERE image_id=? AND digest=?""", (*json.loads(item["review"]), image, digest),
                 )
+        # Stored marks describe the old approval, while candidates come from current evidence.
+        rebuild_reviews(conn, [item["image_id"] for item in items])
         conn.execute("UPDATE classification_actions SET undone=1 WHERE id=?", (action,))
     return len(items)
 

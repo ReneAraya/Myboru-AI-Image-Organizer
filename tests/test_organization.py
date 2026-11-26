@@ -110,6 +110,39 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual({label.name for label in labels_for(self.conn, unknown.id)}, {"sousou_no_frieren", "blue_eyes"})
         self.assertEqual(self.conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], original_inference)
 
+    def test_model_precedence_and_crossover_scope(self):
+        examples = ("conflicto", "wd", "foto", "manual", "stale")
+        paths = [self.image(self.source, f"{name}.png", (n, 20, 0)) for n, name in enumerate(examples)]
+        indexed = self.index()
+        rows = {name: indexed[path] for name, path in zip(examples, paths)}
+        self.predict(rows["conflicto"], (("naruto", .92), ("naruto_shippuden", .88)))
+        self.predict(rows["manual"], (("one_piece", .91),))
+        self.predict(rows["stale"], (("one_piece", .99),), stale=True)
+        edit_label(self.conn, rows["manual"]["id"], "anime", "frieren")
+        for name, row in rows.items():
+            if name != "foto":
+                self.predict(row, (("bleach", .98),), source=AI_SOURCE)
+            with self.conn:
+                self.conn.execute("INSERT INTO tag_inference VALUES (?,?,?,'done',0,NULL)",
+                                  (row["id"], row["sha256"], "wd"))
+                for label in ("crossover",) if name in ("conflicto", "foto") else ("people",):
+                    tag = ensure_tag(self.conn, "visual", label)
+                    self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (row["id"], tag, AI_SOURCE, .99))
+        before = [tuple(row) for row in self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3")]
+        org.analyze(self.conn)
+        results = self.proposals()
+        conflict = results["conflicto.png"]
+        self.assertEqual(conflict.anime.name, "Naruto")
+        self.assertEqual(conflict.state, org.IDENTIFIED)
+        self.assertFalse(conflict.crossover)
+        self.assertEqual(len(conflict.candidates), 1)
+        self.assertEqual(results["wd.png"].anime.name, "Bleach")
+        self.assertEqual(results["stale.png"].anime.name, "Bleach")
+        self.assertEqual(results["manual.png"].anime.name, "Sousou no Frieren")
+        self.assertEqual(results["foto.png"].state, org.UNKNOWN)
+        self.assertEqual(results["foto.png"].candidates, ())
+        self.assertEqual([tuple(row) for row in self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3")], before)
+
     @unittest.skipUnless(os.name == "nt", "Movimiento nativo de Windows")
     def test_preview_unique_paths_pause_cancel_resume_history_and_undo(self):
         folders = [self.source / f"carpeta-{n}" for n in range(3)]
