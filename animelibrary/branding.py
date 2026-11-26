@@ -6,7 +6,8 @@ from PySide6.QtGui import QIcon
 
 
 ICON_PATH = Path(__file__).with_name("assets") / "AnimeLibrary.ico"
-APP_USER_MODEL_ID = "AnimeLibrary.Local"
+APP_NAME = "Myboru – AI Image Organizer"
+APP_USER_MODEL_ID = "Myboru.AIImageOrganizer"
 
 
 def application_icon() -> QIcon:

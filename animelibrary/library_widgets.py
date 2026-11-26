@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 from .background import TaskPool, submit
+from .style import THEME_COLORS
 
 
 SELECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -155,29 +156,33 @@ class TileDelegate(QStyledItemDelegate):
         tile = option.rect.adjusted(3, 3, -3, -3)
         selected = bool(index.data(SELECTED_ROLE))
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        painter.setPen(QPen(QColor("#b59af9" if selected else "#344057")))
-        painter.setBrush(QColor("#2a2340" if selected else "#20283b" if hovered else "#171e2d"))
+        colors = THEME_COLORS.get(QApplication.instance().property("myboruTheme"), {})
+        def color(original):
+            return QColor(colors.get(original, original))
+
+        painter.setPen(QPen(color("#b59af9" if selected else "#344057")))
+        painter.setBrush(color("#2a2340" if selected else "#20283b" if hovered else "#171e2d"))
         painter.drawRoundedRect(tile, 6, 6)
 
         gap = 4 if selected else 2
         picture = tile.adjusted(gap, gap, -gap, -gap)
-        painter.fillRect(picture, QColor("#101420"))
+        painter.fillRect(picture, color("#101420"))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon) and not icon.isNull():
             icon.paint(painter, picture, Qt.AlignmentFlag.AlignCenter)
         else:
-            painter.setPen(QColor("#9c9dab"))
+            painter.setPen(color("#9c9dab"))
             message = "Sin vista previa" if index.data(THUMBNAIL_ERROR_ROLE) else "Cargando…"
             painter.drawText(picture, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
 
         if selected:
-            painter.setPen(QColor("#e9dcff"))
-            painter.setBrush(QColor("#6645b1"))
+            painter.setPen(color("#e9dcff"))
+            painter.setBrush(color("#6645b1"))
             mark = tile.adjusted(tile.width() - 25, 4, -4, 25 - tile.height())
             painter.drawRoundedRect(mark, 5, 5)
             painter.drawText(mark, Qt.AlignmentFlag.AlignCenter, "✓")
         elif option.state & QStyle.StateFlag.State_HasFocus:
-            painter.setPen(QPen(QColor("#7784a3")))
+            painter.setPen(QPen(color("#7784a3")))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(tile, 6, 6)
         painter.restore()

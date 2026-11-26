@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (
 from . import locations as storage
 from .ai_ui import AiSettingsPane, TagsPane
 from .browser import LibraryPane
-from .branding import application_icon
+from .catalog_admin_ui import CatalogDataPane
+from .branding import APP_NAME, application_icon
 from .config import AppPaths
 from .database import RESUMABLE, connect
 from .file_ui import FileActions
@@ -21,6 +22,10 @@ from .files import path_key
 from .locations_ui import LocationsPane
 from .models import CollectionStats, ScanProgress
 from .organization_ui import OrganizationPane
+from .profiles import ART, Preferences
+from .profiles_ui import ProfilePane
+from .style import apply_theme
+from .tag_store import AI_SOURCE
 from .worker import ScanWorker, StatsWorker
 
 
@@ -68,9 +73,12 @@ class Metric(QFrame):
 class MainWindow(QMainWindow):
     def __init__(
         self, paths: AppPaths, latest: ScanProgress | None, *, initial_errors: tuple[str, ...] = (),
+        preferences: Preferences | None = None,
     ):
         super().__init__()
         self.paths = paths
+        self.preferences = preferences or paths.load_preferences() or Preferences()
+        apply_theme(QApplication.instance(), self.preferences.effective_theme)
         self.latest = latest
         self.scan_worker: ScanWorker | None = None
         self.stats_worker: StatsWorker | None = None
@@ -78,12 +86,13 @@ class MainWindow(QMainWindow):
         self._cancelling = False
         self._closing = False
         self._stats_pending = False
+        self._maintenance_active = False
         with closing(connect(paths.database)) as conn:
             storage.migrate(conn, paths)
             locations = storage.configured(conn)
             has_images = bool(conn.execute("SELECT 1 FROM images LIMIT 1").fetchone())
 
-        self.setWindowTitle("AnimeLibrary")
+        self.setWindowTitle(APP_NAME)
         self.setWindowIcon(application_icon())
         self.resize(1100, 760)
         self.setMinimumSize(755, 640)
@@ -95,12 +104,14 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.library = LibraryPane(paths, open_locations=self._open_locations)
-        self.ai_settings = AiSettingsPane(paths)
+        self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
         self.tags = TagsPane(paths, self.ai_settings)
+        self.profile_settings = ProfilePane(paths, self.preferences, self._can_change_analysis)
+        self.profile_settings.changed.connect(self._preferences_changed)
         self.file_actions = FileActions(
             self, paths, lambda: tuple(row.path for row in self.locations.sources),
-            lambda: not (self._closing or self.scan_worker or self.tags.worker or self.ai_settings.testing
-                         or self.locations.editing or self.organization.writing),
+            lambda: not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
+                         or self.ai_settings.testing or self.locations.editing or self.organization.writing),
         )
         self.library.attach_file_actions(self.file_actions)
         self.organization = OrganizationPane(
@@ -126,11 +137,13 @@ class MainWindow(QMainWindow):
         self.file_actions.recycled.connect(lambda ids: self._files_changed(ids, recycled=True))
         self.file_actions.idle.connect(self._close_when_idle)
         self.tags.can_start = lambda: not (
-            self.file_actions.active or self.ai_settings.testing or self.locations.editing
+            self._maintenance_active or self.file_actions.active or self.ai_settings.testing or self.locations.editing
             or self.organization.writing
         )
-        self.ai_settings.can_test = lambda: not (self._closing or self.file_actions.active or self.tags.worker)
-        self.tags.changed.connect(self.library.modified)
+        self.ai_settings.can_test = lambda: not (
+            self._closing or self._maintenance_active or self.file_actions.active or self.tags.worker
+        )
+        self.tags.changed.connect(self._tagging_changed)
         self.tags.idle.connect(self._close_when_idle)
         self.ai_settings.idle.connect(self._close_when_idle)
         self.tabs.addTab(self.library, "Biblioteca")
@@ -138,7 +151,18 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.locations, "Ubicaciones")
         self.tabs.addTab(self.tags, "Etiquetas")
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
-        self.tabs.addTab(self.ai_settings, "Configuración")
+        self.settings_tabs = QTabWidget()
+        self.settings_tabs.addTab(self.profile_settings, "Perfil y apariencia")
+        self.settings_tabs.addTab(self.ai_settings, "Modelos y sonido")
+        self.catalog_data = CatalogDataPane(
+            paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
+        )
+        self.catalog_data.set_art_enabled(self.ai_settings.art_enabled)
+        self.catalog_data.operating.connect(self._set_maintenance)
+        self.catalog_data.cleaned.connect(self._catalog_cleaned)
+        self.catalog_data.replaced.connect(self.close)
+        self.settings_tabs.addTab(self.catalog_data, "Datos de la biblioteca")
+        self.tabs.addTab(self.settings_tabs, "Configuración")
         layout.addWidget(self.tabs, 1)
         self.setCentralWidget(workspace)
 
@@ -155,9 +179,56 @@ class MainWindow(QMainWindow):
         self.refresh_stats()
         self.file_actions.restore_journal()
 
+    def _can_change_analysis(self):
+        return not (self.tags.worker or self.ai_settings.testing)
+
+    def _preferences_changed(self, preferences):
+        if preferences.effective_theme != self.preferences.effective_theme:
+            apply_theme(QApplication.instance(), preferences.effective_theme)
+        self.preferences = preferences
+        self.ai_settings.art_enabled = preferences.can_run(ART)
+        self.catalog_data.set_art_enabled(self.ai_settings.art_enabled)
+        self.ai_settings._show_bundle()
+        self.tags._buttons()
+
+    def _can_maintain(self):
+        return not self._closing and not self._busy()
+
+    def _set_maintenance(self, active):
+        self._maintenance_active = active
+        self.tabs.setEnabled(not active)
+
+    def _maintenance_selection(self, role):
+        selected = self.library.selected_ids if role == "destination" else self.organization.grid.selected
+        return tuple(sorted(selected))
+
+    def _reanalyze_selection(self, selection):
+        if self.tags.reanalyze(selection):
+            self.tabs.setCurrentWidget(self.tags)
+            return True
+        return False
+
+    def _refresh_labels(self):
+        self.library.modified()
+        self.organization.refresh()
+        for pane in (self.library, self.organization):
+            if pane.viewer.entry is not None:
+                pane.viewer.editor.set_entry(pane.viewer.entry)
+
+    def _tagging_changed(self):
+        if self.tags.reanalysis:
+            self._refresh_labels()
+        else:
+            self.library.modified()
+
+    def _catalog_cleaned(self, mode):
+        if mode != "wd" or self.ai_settings.active_source == AI_SOURCE:
+            self.tags._model_changed()
+        self._refresh_labels()
+
     def _can_edit_locations(self):
-        return not (self._closing or self.scan_worker or self.tags.worker or self.file_actions.active
-                    or self.organization.writing)
+        return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
+                    or self.file_actions.active or self.organization.writing)
 
     def _can_organize(self):
         return self._can_edit_locations() and not self.locations.editing
@@ -371,7 +442,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _launch(self, resume_id: int | None, *, roots=None) -> None:
-        if self.scan_worker or self.locations.editing or self.file_actions.active or self.organization.writing:
+        if (self._maintenance_active or self.scan_worker or self.locations.editing
+                or self.file_actions.active or self.organization.writing):
             self._log("Espera a que termine la operación de archivos u organización.")
             return
         roots = self._ready_scan_roots() if roots is None else roots
@@ -520,7 +592,7 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         return bool(
-            self.scan_worker or self.stats_worker or self.tags.worker or
+            self._maintenance_active or self.scan_worker or self.stats_worker or self.tags.worker or
             self.ai_settings.importing or self.ai_settings.testing or self.library.busy() or
             self.file_actions.active or self.organization.busy() or
             self.locations.busy()
@@ -531,6 +603,9 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def closeEvent(self, event) -> None:
+        if self._maintenance_active:
+            event.ignore()
+            return
         if not self._closing:
             self._closing = True
             self.library.stop()

@@ -38,7 +38,7 @@ def normalize_roots(paths: Iterable[Path], excluded: Path) -> tuple[Path, ...]:
             raise ValueError(f"Selecciona una unidad local: {path}")
         normalized = Path(os.path.normpath(path))
         if within(normalized, excluded):
-            raise ValueError(f"La carpeta de datos de AnimeLibrary está excluida: {path}")
+            raise ValueError(f"La carpeta de datos de Myboru está excluida: {path}")
         unique.setdefault(path_key(normalized), normalized)
 
     # Parents sort immediately before their descendants when using a trailing separator.

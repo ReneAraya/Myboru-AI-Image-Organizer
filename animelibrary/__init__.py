@@ -1,1 +1,1 @@
-"""AnimeLibrary, catálogo local de imágenes."""
+"""Myboru – AI Image Organizer, catálogo local de imágenes."""

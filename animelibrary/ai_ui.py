@@ -37,10 +37,11 @@ class AiWorker(QThread):
     failed = Signal(str)
     model_state = Signal(str, str)
 
-    def __init__(self, paths, resume, parent, *, ratings_only=False):
+    def __init__(self, paths, resume, parent, *, ratings_only=False, selection=None):
         super().__init__(parent)
         self.paths, self.resume = paths, resume
         self.ratings_only = ratings_only
+        self.selection = selection
         self.control = ScanControl()
         self.completed = False
 
@@ -49,7 +50,7 @@ class AiWorker(QThread):
         last_status = None
         try:
             options = load_options(self.paths)
-            if self.ratings_only:
+            if self.ratings_only or self.selection is not None:
                 options = replace(options, model=PIXAI_SOURCE)
             source = options.model
             bundle = installed_bundle(self.paths, source)
@@ -65,9 +66,10 @@ class AiWorker(QThread):
 
             with exclusive_inference(), closing(connect(self.paths.database)) as conn:
                 self.model_state.emit(source, "Preparando el modelo…")
+                scope = {} if self.selection is None else {"selection": self.selection}
                 InferenceJob(
                     conn, options, bundle, self.control, report, self.message.emit, open_model,
-                    ratings_only=self.ratings_only,
+                    ratings_only=self.ratings_only, **scope,
                 ).run(self.resume)
             self.completed = last_status == "complete"
         except Exception as error:
@@ -80,9 +82,10 @@ class AiSettingsPane(QWidget):
     changed = Signal()
     idle = Signal()
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, art_enabled=True):
         super().__init__()
         self.paths = paths
+        self.art_enabled = art_enabled
         self.importing = False
         self.testing = False
         self.can_test = lambda: True
@@ -213,6 +216,8 @@ class AiSettingsPane(QWidget):
             active = " · seleccionado para etiquetar" if key == self.active_source else ""
             observed = self.observations.get(key)
             entries.append(f"{title} · {state}{active}" + (f" · {observed}" if observed else ""))
+        if not self.art_enabled:
+            entries.insert(0, "Análisis de arte desactivado en Perfil y apariencia.")
         self.model_status.setText("\n".join(entries))
         self.bundle = bundles[self.active_source]
         pixai = source == PIXAI_SOURCE
@@ -224,7 +229,7 @@ class AiSettingsPane(QWidget):
         )
         busy = self.importing or self.testing
         self.import_button.setEnabled(not busy and bundles[source] is None)
-        self.test_button.setEnabled(not busy and bundles[source] is not None)
+        self.test_button.setEnabled(self.art_enabled and not busy and bundles[source] is not None)
 
     def record_observation(self, source, message):
         if self.observations.get(source) != message:
@@ -273,6 +278,9 @@ class AiSettingsPane(QWidget):
         )
 
     def _test(self):
+        if not self.art_enabled:
+            self.notice.setText("Activa el análisis de arte en Perfil y apariencia.")
+            return
         if self.testing or self.importing or not self.can_test():
             self.notice.setText("Espera a que termine la operación activa.")
             return
@@ -353,6 +361,7 @@ class TagsPane(QWidget):
         self.latest = None
         self.loaded_source = settings.active_source
         self.ratings_only = False
+        self.reanalysis = False
         self._shown_progress = None
         self._elapsed_seconds = None
         self._elapsed_started = None
@@ -482,7 +491,7 @@ class TagsPane(QWidget):
     def _model_changed(self):
         if self.worker is None:
             self.loaded_source = self.settings.active_source
-            self.ratings_only = False
+            self.ratings_only = self.reanalysis = False
             self.latest = self._shown_progress = None
             self._elapsed_seconds = None
             self.log.clear()
@@ -515,21 +524,30 @@ class TagsPane(QWidget):
         ready = self.settings.bundle is not None
         active = self.worker is not None
         resumable = self.latest is not None and self.latest.status != "complete"
-        self.start.setEnabled(ready and not active and not self.closing)
-        self.complete_ratings.setEnabled(not active and not self.closing)
-        self.resume.setEnabled(not self.closing and (
+        art_enabled = self.settings.art_enabled
+        self.start.setEnabled(art_enabled and ready and not active and not self.closing)
+        self.complete_ratings.setEnabled(art_enabled and not active and not self.closing)
+        self.resume.setEnabled(art_enabled and not self.closing and (
             (active and self.paused and not self.cancelling) or (not active and ready and resumable)
         ))
         self.pause.setEnabled(active and not self.paused and not self.cancelling)
         self.cancel.setEnabled(active and not self.cancelling)
         if not active and self._elapsed_seconds is None:
-            if not ready:
+            if not art_enabled:
+                self.status.setText("Activa el análisis de arte en Perfil y apariencia para ejecutar modelos.")
+            elif not ready:
                 self.status.setText(f"Importa {MODEL_NAMES[self.settings.active_source]} en Configuración.")
             elif self.latest is None:
                 self.status.setText(f"{MODEL_NAMES[self.settings.active_source]} listo para etiquetar.")
 
-    def _launch(self, resume, *, ratings_only=False):
+    def reanalyze(self, selection):
+        return self._launch(False, selection=selection)
+
+    def _launch(self, resume, *, ratings_only=False, selection=None):
         if self.worker is not None or self.closing:
+            return
+        if not self.settings.art_enabled:
+            self.status.setText("Activa el análisis de arte en Perfil y apariencia para ejecutar modelos.")
             return
         if not self.can_start():
             self.status.setText("Espera a que termine la operación de archivos.")
@@ -538,6 +556,7 @@ class TagsPane(QWidget):
         if not resume:
             self.log.clear()
         self.ratings_only = ratings_only
+        self.reanalysis = selection is not None
         if not resume or self._shown_progress is not self.latest:
             self._elapsed_seconds = None
         self._elapsed_seconds = self._elapsed_seconds or 0.0
@@ -545,8 +564,14 @@ class TagsPane(QWidget):
         if not resume:
             self.bar.setValue(0)
         self._show_progress_text()
-        self.status.setText("Preparando clasificación de contenido…" if ratings_only else "Preparando etiquetado…")
-        worker = AiWorker(self.paths, resume, self, ratings_only=ratings_only)
+        if self.reanalysis:
+            message = "Preparando reanálisis con PixAI…"
+        elif ratings_only:
+            message = "Preparando clasificación de contenido…"
+        else:
+            message = "Preparando etiquetado…"
+        self.status.setText(message)
+        worker = AiWorker(self.paths, resume, self, ratings_only=ratings_only, selection=selection)
         self.worker = worker
         worker.progress.connect(self._show)
         worker.message.connect(self.log.appendPlainText)
@@ -556,6 +581,7 @@ class TagsPane(QWidget):
         self._buttons()
         self._start_elapsed_time()
         worker.start()
+        return True
 
     def _pause(self):
         if self.worker is not None:
@@ -607,7 +633,7 @@ class TagsPane(QWidget):
 
     def _show(self, progress):
         self._shown_progress = progress
-        if not self.ratings_only:
+        if not self.ratings_only and not self.reanalysis:
             self.latest = progress
         if self.worker is not None:
             if progress.status == "running":
@@ -616,7 +642,10 @@ class TagsPane(QWidget):
                 self._stop_elapsed_time()
         device = f" · {progress.device}" if progress.device else ""
         if not self.cancelling or progress.status in ("cancelled", "complete", "interrupted"):
-            activity = "Clasificación de contenido · " if self.ratings_only else ""
+            if self.reanalysis:
+                activity = "Reanálisis con PixAI · "
+            else:
+                activity = "Clasificación de contenido · " if self.ratings_only else ""
             self.status.setText(activity + STATES[progress.status] + device)
         self.bar.setMaximum(max(1, progress.total))
         value = self.bar.maximum() if progress.status == "complete" else progress.processed

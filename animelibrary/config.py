@@ -1,10 +1,12 @@
 import json
 import os
 import stat
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .files import is_link, require_plain_directory
+from .profiles import Preferences
 
 
 PROJECT_ROOT = Path(__file__).absolute().parent.parent
@@ -24,6 +26,8 @@ class AppPaths:
         self.notification_settings = self.data / "notificaciones.json"
         self.move_settings = self.data / "movimientos.json"
         self.source_picker_settings = self.data / "selector-origen.json"
+        self.profile_settings = self.data / "perfil.json"
+        self.backups = self.data / "backups"
 
     def prepare(self) -> None:
         require_plain_directory(self.project_root)
@@ -31,7 +35,7 @@ class AppPaths:
         require_plain_directory(self.data)
         for path in (
             self.database, self.settings, self.lock, self.ai_settings, self.view_settings,
-            self.move_settings, self.source_picker_settings, self.notification_settings,
+            self.move_settings, self.source_picker_settings, self.notification_settings, self.profile_settings,
             Path(f"{self.database}-journal"),
             Path(f"{self.database}-wal"), Path(f"{self.database}-shm"),
         ):
@@ -41,6 +45,21 @@ class AppPaths:
                 continue
             if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError(f"El archivo de datos debe ser privado y regular: {path}")
+
+    def load_preferences(self) -> Preferences | None:
+        try:
+            return Preferences.from_json(json.loads(self.profile_settings.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return None
+
+    def save_preferences(self, preferences: Preferences) -> None:
+        self._save_json(self.profile_settings, asdict(preferences))
+
+    def is_existing_installation(self) -> bool:
+        return any(path.exists() for path in (
+            self.database, self.settings, self.ai_settings, self.view_settings, self.notification_settings,
+            self.move_settings, self.source_picker_settings, self.models,
+        ))
 
     def load_roots(self) -> list[Path]:
         try:

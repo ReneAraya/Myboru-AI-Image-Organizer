@@ -22,6 +22,8 @@ from animelibrary import organization as org
 from animelibrary.ai_jobs import InferenceProgress
 from animelibrary.ai_model import AiOptions
 from animelibrary.ai_ui import AiSettingsPane
+from animelibrary.__main__ import startup_preferences
+from animelibrary.branding import APP_NAME
 from animelibrary.config import AppPaths, PROJECT_ROOT
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
@@ -29,6 +31,8 @@ from animelibrary.file_ops import FileOperations
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
 from animelibrary.library_widgets import SELECTED_ROLE
+from animelibrary.profiles import ART, REAL, Preferences
+from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
 from animelibrary.style import DARK
 from animelibrary.ui import MainWindow
@@ -72,6 +76,131 @@ class GuiTests(unittest.TestCase):
         event = QMouseEvent(QEvent.Type.MouseButtonRelease, center, center,
                             Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
         button.mouseReleaseEvent(event)
+
+    def test_myboru_welcome_and_upgrade_preserve_local_preferences(self):
+        fresh = AppPaths(self.paths.project_root / "instalación nueva")
+        fresh.project_root.mkdir()
+        fresh.prepare()
+
+        def choose(dialog):
+            self.assertEqual(dialog.windowTitle(), "Bienvenido a Myboru")
+            self.assertIn("¿Qué tipo de imágenes quieres organizar?",
+                          {label.text() for label in dialog.findChildren(QLabel)})
+            self.assertEqual(len(dialog.choices.buttons()), 3)
+            dialog.choices.button(1).setChecked(True)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(WelcomeDialog, "exec", new=choose):
+            self.assertEqual(startup_preferences(fresh), Preferences(profile="real"))
+        self.assertEqual(fresh.load_preferences(), Preferences(profile="real"))
+        self.assertFalse(fresh.database.exists())
+
+        self.paths.save_completion_sound(False)
+        self.paths.save_thumbnail_size(4)
+        self.paths.save_roots([self.source])
+        with patch.object(WelcomeDialog, "exec") as welcome:
+            self.assertEqual(startup_preferences(fresh), Preferences(profile="real"))
+            self.assertEqual(startup_preferences(self.paths), Preferences())
+            welcome.assert_not_called()
+        self.assertEqual(self.paths.load_roots(), [self.source])
+        self.assertEqual(self.paths.load_thumbnail_size(1), 4)
+        self.assertFalse(self.paths.load_completion_sound())
+
+    def test_myboru_profiles_themes_and_model_gating_do_not_change_catalog(self):
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+        with patch("animelibrary.ai_ui.model_bundle", return_value=object()):
+            window = MainWindow(self.paths, None)
+            self.addCleanup(self._close_test_window, window)
+            self.assertEqual(window.windowTitle(), APP_NAME)
+            self.assertEqual(window.settings_tabs.tabText(0), "Perfil y apariencia")
+            self.assertEqual(window.settings_tabs.tabText(2), "Datos de la biblioteca")
+            pane = window.profile_settings
+            self.assertEqual(self.app.styleSheet(), DARK)
+            self.assertTrue(window.tags.start.isEnabled())
+            self.assertFalse(pane.real.isEnabled())
+            self.assertFalse(window.preferences.can_run(REAL))
+            with closing(connect(self.paths.database)) as conn:
+                prior = list(conn.iterdump())
+
+            with patch("animelibrary.ai_ui.AiWorker") as model, patch("animelibrary.ai_ui.QFileDialog") as picker:
+                pane.profile.setCurrentIndex(pane.profile.findData("real"))
+                self.assertEqual(self.app.property("myboruTheme"), "real")
+                self.assertIn("#151515", self.app.styleSheet())
+                self.assertFalse(window.tags.start.isEnabled())
+                self.assertFalse(window.tags.complete_ratings.isEnabled())
+                self.assertFalse(window.ai_settings.test_button.isEnabled())
+                self.assertFalse(window.catalog_data.reanalysis_button.isEnabled())
+                window.tags._launch(False)
+                window.ai_settings._test()
+                model.assert_not_called()
+                picker.getOpenFileName.assert_not_called()
+
+                pane.profile.setCurrentIndex(pane.profile.findData("both"))
+                self.assertTrue(window.preferences.can_run(ART))
+                self.assertEqual(self.app.property("myboruTheme"), "both")
+                self.assertIn("#111920", self.app.styleSheet())
+                self.assertTrue(window.tags.start.isEnabled())
+                with patch.object(window.tags, "worker", object()):
+                    pane.art.setChecked(False)
+                    self.assertTrue(pane.art.isChecked())
+                pane.art.setChecked(False)
+                self.assertFalse(window.preferences.can_run(ART))
+                pane.theme.setCurrentIndex(pane.theme.findData("art"))
+                self.assertEqual(self.app.styleSheet(), DARK)
+                pane.art.setChecked(True)
+                self.assertTrue(window.tags.start.isEnabled())
+                model.assert_not_called()
+
+            self.assertEqual(AppPaths(self.paths.project_root).load_preferences(), Preferences("both", "art", True))
+            with closing(connect(self.paths.database)) as conn:
+                self.assertEqual(list(conn.iterdump()), prior)
+
+    def test_catalog_data_reanalysis_uses_only_the_confirmed_view_selection(self):
+        with Image.new("RGB", (16, 16), "red") as image:
+            image.save(self.source / "arte.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            image = tuple(conn.execute("SELECT id,sha256 FROM images").fetchone())
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        data = window.catalog_data
+        self.wait_for(window._can_maintain, "La ventana no terminó de cargar")
+        data.selection_source.setCurrentIndex(data.selection_source.findData("source"))
+        with patch.object(data, "selected_ids", return_value=(image[0], 999)) as selection, patch.object(
+            data, "reanalyze", return_value=True
+        ) as reanalyze:
+            messages = []
+
+            def reject(dialog):
+                messages.append(dialog.text())
+                return QMessageBox.StandardButton.No
+
+            with patch.object(QMessageBox, "exec", new=reject):
+                data.reanalysis_button.click()
+            self.assertIn("1 imagen disponible", messages[0])
+            self.assertIn("ya no están disponibles: 1", messages[0])
+            reanalyze.assert_not_called()
+            with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes):
+                data.reanalysis_button.click()
+            selection.assert_called_with("source")
+            reanalyze.assert_called_once_with((image,))
+
+    def test_catalog_reset_confirmation_precedes_catalog_replacement(self):
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        data = window.catalog_data
+        self.wait_for(window._can_maintain, "La ventana no terminó de cargar")
+        with patch("animelibrary.catalog_admin_ui.QInputDialog.getText", return_value=("reiniciar", True)) as ask, patch(
+            "animelibrary.catalog_admin_ui.admin.reset_catalog"
+        ) as reset:
+            data.reset_button.click()
+            self.assertIn("Imágenes indexadas · 0", ask.call_args.args[2])
+            self.assertIn("REINICIAR", ask.call_args.args[2])
+            self.assertIn("La confirmación no coincide", data.status.text())
+            reset.assert_not_called()
+        self.assertFalse(self.paths.backups.exists())
 
     def test_native_picker_adds_single_and_multiple_folders_and_restores_last_visit(self):
         nested = self.source / "Subcarpeta"
@@ -1715,6 +1844,7 @@ class StartupWindow(MainWindow):
             "Biblioteca", "Organización", "Ubicaciones", "Etiquetas", "Estadísticas", "Configuración"
         ]
         assert self.locations.isAncestorOf(self.start_button)
+        assert self.windowTitle() == "Myboru – AI Image Organizer"
         assert all(button.text() != "Revisar imágenes" for button in self.tags.findChildren(QPushButton))
         assert not hasattr(self.organization, "microphone")
         assert not hasattr(self, "voice_settings")

@@ -1,4 +1,4 @@
-# AnimeLibrary
+# Myboru – AI Image Organizer
 
 Biblioteca local con visor, búsqueda y etiquetas. El catálogo conserva las etiquetas, confirmaciones y sesiones de inferencia, además de los registros históricos de comparación.
 
@@ -7,7 +7,7 @@ Indexador local de imágenes para Windows 10 (1809 o posterior) y Windows 11 de 
 ## Abrir la aplicación
 
 1. Abre esta carpeta en el Explorador.
-2. Haz doble clic en **AnimeLibrary.bat**.
+2. Haz doble clic en **Myboru.bat**. El lanzador **AnimeLibrary.bat** también abre Myboru.
 3. En **Ubicaciones**, añade una o varias carpetas de origen y selecciona la carpeta raíz de destino. Para los orígenes, usa **Elegir carpetas…**. La aplicación avisa si dos raíces de origen se solapan.
 4. En **Ubicaciones → Indexación**, pulsa **Iniciar escaneo**. Desde esa sección puedes ver el avance, pausar, cancelar y reanudar. Para incorporar imágenes que ya están en el destino, marca **Incluir la carpeta de destino** o usa **Indexar carpetas existentes**.
 5. Abre **Biblioteca** para buscar imágenes del destino. Abre **Organización** para clasificar y mover imágenes de las carpetas de origen. Cada vista tiene su propio contador.
@@ -23,13 +23,19 @@ py -3.14 -m venv .venv
 
 ## Versión estable y archivos locales
 
-La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` parte de esa misma versión y queda reservada para el desarrollo futuro de Myboru.
+La etiqueta anotada `v3.2.3-anime-stable` identifica la versión estable de AnimeLibrary. Puedes abrirla con `git switch --detach v3.2.3-anime-stable` y volver a una rama con `git switch main`. La rama `feature/myboru-foundation` contiene los cambios de Myboru a partir de esa versión.
 
 El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite y la configuración reproducible de PixAI. El catálogo, las miniaturas, las preferencias, las colecciones, los pesos descargados y el entorno `.venv` quedan en el equipo local. Consulta las secciones de PixAI y WD SwinV2 para preparar los modelos en una instalación nueva.
 
+## Perfil y apariencia
+
+En una instalación nueva, elige **Arte**, **Vida real** o **Ambos** en la bienvenida. Al actualizar desde AnimeLibrary, Myboru conserva el catálogo y las preferencias y empieza en **Arte**. Puedes cambiar el perfil y escoger un tema oscuro en **Configuración → Perfil y apariencia**. **Según perfil** empareja Arte con la apariencia anterior, Vida real con grises neutros y Ambos con grafito, azul petróleo e índigo.
+
+**Análisis de arte** activa PixAI y WD SwinV2 en Arte y Ambos. Desactívalo para bloquear la ejecución de los dos modelos mientras conservas el acceso a la biblioteca y a los resultados guardados. Cambiar el perfil o el tema mantiene el catálogo compartido y no inicia inferencias. El análisis local de rostros, personas, animales, objetos y documentos se incorporará más adelante. La disponibilidad de cada familia de análisis se controla por separado.
+
 ## Unidades y rutas
 
-En **Ubicaciones**, **Elegir carpetas…** abre el diálogo nativo en Windows 10 y 11. Usa la barra de direcciones para navegar entre unidades y carpetas. Selecciona una carpeta, añade varias con **Ctrl** o elige un rango con **Mayús**, y pulsa **Añadir** una sola vez. AnimeLibrary vuelve a la última carpeta que visitaste en el diálogo, incluso si cancelaste. AnimeLibrary guarda las rutas válidas e indica cuáles se rechazaron y por qué. La indexación se inicia desde su propio control.
+En **Ubicaciones**, **Elegir carpetas…** abre el diálogo nativo en Windows 10 y 11. Usa la barra de direcciones para navegar entre unidades y carpetas. Selecciona una carpeta, añade varias con **Ctrl** o elige un rango con **Mayús**, y pulsa **Añadir** una sola vez. Myboru vuelve a la última carpeta que visitaste en el diálogo, incluso si cancelaste. Guarda las rutas válidas e indica cuáles se rechazaron y por qué. La indexación se inicia desde su propio control.
 
 Ubicaciones guarda las rutas de origen y destino en el catálogo. La migración conserva la selección anterior y muestra las rutas históricas cuyo uso requiere confirmación. Puedes identificarlas como origen o destino. Sus registros quedan fuera de las vistas principales hasta que se clasifique la ruta.
 
@@ -72,7 +78,7 @@ Para completar las clasificaciones faltantes, usa **Etiquetas → Completar clas
 
 PixAI v1.0 es el modelo inicial. Sus pesos se instalan por separado. En **Configuración** puedes cambiar de modelo, dispositivo o umbrales por categoría y pulsar **Guardar ajustes**. **Probar una imagen…** muestra el resultado de una prueba local en Configuración. Las etiquetas del catálogo se guardan mediante **Etiquetar biblioteca**.
 
-Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración**, selecciona PixAI y pulsa **Importar modelo local…**. AnimeLibrary comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
+Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos y sonido**, selecciona PixAI y pulsa **Importar modelo local…**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
 
 Si hace falta preparar el entorno de PixAI para Windows, instala primero PyTorch desde su índice CUDA. [Paquetes oficiales de PyTorch](https://pytorch.org/get-started/previous-versions/).
 
@@ -87,12 +93,12 @@ Si aparece un error de CUDA o de memoria, elige **Solo CPU** y ejecuta **Probar 
 
 La barra de **Etiquetas** muestra el total procesado y el tiempo activo en formato HH:MM:SS para PixAI, WD SwinV2 y **Completar clasificación de Biblioteca**. El tiempo se detiene al pausar y continúa al reanudar. Al terminar o cancelar, el tiempo final permanece junto al resultado.
 
-El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Reproducir sonido al finalizar procesos** puedes cambiar el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
+El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificación de Windows al terminar correctamente, incluso si el informe incluye errores de archivos individuales. Las pausas, cancelaciones e interrupciones no generan un aviso de finalización. En **Configuración → Modelos y sonido**, la opción **Reproducir sonido al finalizar procesos** cambia el ajuste compartido, que se guarda al cambiarlo y respeta el volumen de Windows.
 
 ## WD SwinV2 v3 como alternativa
 
 1. Descarga manualmente `model.onnx` (467 MB) y `selected_tags.csv` y guárdalos juntos. [Archivos oficiales de WD SwinV2 Tagger v3](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/main).
-2. En **Configuración**, pulsa **Importar modelo local…** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. El visor y la búsqueda funcionan desde el primer arranque.
+2. En **Configuración → Modelos y sonido**, pulsa **Importar modelo local…** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. El visor y la búsqueda funcionan desde el primer arranque.
 3. En **Etiquetas**, pulsa **Etiquetar biblioteca**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
 4. Usa **Pausar**, **Cancelar** o **Reanudar**. Con el mismo modelo y umbrales se reutiliza el etiquetado de archivos sin cambios. Puedes revisar las predicciones inciertas con **Pendientes de revisión** en Biblioteca.
 
@@ -127,7 +133,7 @@ El recurso `animelibrary/assets/AnimeLibrary.ico` contiene tamaños de 16 a 256 
 Las acciones de la esquina inferior derecha son **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**, en ese orden.
 
 1. Configura la carpeta raíz en **Ubicaciones**. En **Organización** aparece el destino guardado. Si elegiste una carpeta nueva por ruta, se crea al aplicar el primer movimiento autorizado.
-2. Pulsa **Analizar etiquetas**. Se usan las confirmaciones y las predicciones de PixAI guardadas. Para cambiar los criterios de confianza, abre **Herramientas → Umbrales de identificación…**. Una predicción de franquicia suficientemente fuerte y sin ambigüedad queda identificada. Las alternativas, los crossovers y las predicciones inciertas requieren revisión. Una etiqueta de personaje por sí sola no identifica la serie.
+2. Pulsa **Analizar etiquetas** para recalcular las propuestas a partir de las etiquetas guardadas. Se priorizan las confirmaciones manuales y después las predicciones válidas de PixAI. Una etiqueta explícita de anime de WD puede aportar un candidato cuando falta evidencia de PixAI. Para cambiar los criterios de confianza, abre **Herramientas → Umbrales de identificación…**. Una predicción de franquicia suficientemente fuerte y sin ambigüedad queda identificada. Las alternativas, los crossovers y las predicciones inciertas requieren revisión. Una etiqueta de personaje por sí sola no identifica la serie.
 3. Revisa las miniaturas y abre **Detalles** para ver el archivo, su estado y las advertencias. Pulsa un botón de candidato para confirmar el anime. Los porcentajes se ordenan de mayor a menor confianza. Usa Ctrl o Mayús para seleccionar varias imágenes y confirma el número de afectadas. Una asignación prepara el movimiento. El menú **Deshacer…** permite revertir la última clasificación o abrir el deshacer de movimientos.
 4. Para preparar las identificadas del filtro, usa **Herramientas → Aprobar identificadas del filtro…**. Pulsa **Aprobar propuestas** para abrir la vista previa del lote aprobado. Revisa las imágenes y los nombres finales antes de confirmar. Para mover manualmente la selección a otra carpeta, usa **Mover**. Para rutas fuera de las raíces escaneadas se pide autorización adicional. Cada ejecución procesa hasta 500 imágenes aprobadas. Los nombres ocupados reciben un sufijo y las carpetas de origen se conservan.
 5. En **Herramientas → Historial de movimientos…**, consulta el resultado por archivo o reanuda un lote cancelado o interrumpido. La recuperación verifica y registra el estado sin retirar archivos. **Deshacer…** ofrece revertir el último movimiento compatible.
@@ -136,9 +142,30 @@ En **Herramientas**, **Animes y carpetas…** permite editar el destino individu
 
 En **Organización**, el filtro **Sin identificar** muestra las imágenes de origen que aún carecen de una identificación. Abre una miniatura y usa las flechas para recorrer ese filtro. Selecciona una o varias imágenes y pulsa **Asignar anime…** para buscar o crear un anime. También puedes abrir **Clasificar por arrastre** y arrastrar la selección sobre un anime de la lista. La asignación confirmada queda guardada como etiqueta manual y prepara esas imágenes para la vista previa de Organización.
 
-**Etiqueta activa** busca animes y franquicias por su nombre canónico o alias. Combínala con un estado, como **Requiere confirmación**, para ver únicamente las imágenes pendientes que cumplen ambos filtros. Se incluyen las etiquetas visibles de PixAI y las confirmadas manualmente. La selección se conserva durante la sesión y **Limpiar** elimina el filtro de etiqueta.
+**Etiqueta activa** busca animes y franquicias por su nombre canónico o alias. Combínala con un estado, como **Requiere confirmación**, para ver únicamente las imágenes pendientes que cumplen ambos filtros. Se incluyen las etiquetas visibles de PixAI, las etiquetas de anime vigentes de WD y las confirmaciones manuales. La selección se conserva durante la sesión y **Limpiar** elimina el filtro de etiqueta.
 
 El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
+
+### Procedencia y prioridad de los modelos
+
+PixAI y WD guardan etiquetas por imagen, etiqueta y fuente, con la confianza y la procedencia de cada modelo. El buscador puede mostrar un término compartido una vez aunque existan dos fuentes. Para proponer un anime, Organización exige una inferencia válida para la huella actual y agrupa los alias del mismo anime. Usa una sola fuente automática por imagen y da prioridad a las confirmaciones manuales.
+
+Antes, una etiqueta visual `crossover` de WD podía enviar a revisión una propuesta inequívoca de PixAI. La advertencia ahora se toma del mismo modelo que aporta los candidatos, junto con las marcas manuales. La prueba con un catálogo temporal reproduce el cruce de fuentes. Las imágenes que solo tienen etiquetas generales de WD, como `people`, quedan **Sin identificar**. Los modelos de arte pueden equivocarse con fotografías. Usa el perfil Vida real para impedir que se ejecuten sobre esa colección.
+
+## Datos de la biblioteca
+
+Abre **Configuración → Datos de la biblioteca**. Las acciones de limpieza muestran los recuentos antes de confirmar y permiten crear un respaldo. Conservan archivos originales, rutas, huellas e historial de movimientos.
+
+- **Reanalizar con PixAI** usa la selección de Biblioteca u Organización que indiques. Sustituye las predicciones PixAI de las imágenes procesadas correctamente y conserva las confirmaciones manuales y las predicciones de WD. Si falla una imagen, su resultado anterior se conserva y el error aparece en **Etiquetas**.
+- **Limpiar etiquetas WD SwinV2** retira sus predicciones y el progreso de sus sesiones. **Reiniciar etiquetas automáticas** hace lo mismo con ambos modelos y conserva las decisiones manuales.
+- **Reiniciar todas las etiquetas** también retira las etiquetas, clasificaciones, revisiones y ocultaciones manuales de las imágenes. Mantiene el vocabulario de nombres y alias, la configuración de series y el historial de comparaciones.
+- **Crear respaldo SQLite** guarda una copia verificada en `data/backups`. **Reiniciar catálogo completo** comprueba las operaciones pendientes, exige escribir `REINICIAR`, crea un respaldo y prepara un catálogo vacío. Vuelve a abrir Myboru y configura las ubicaciones que quieras indexar.
+
+Para restaurar, cierra Myboru y ejecuta el siguiente comando desde la carpeta del proyecto, usando el nombre real del respaldo. Myboru verifica la copia y guarda también el catálogo que reemplaza.
+
+~~~powershell
+& .\.venv\Scripts\python.exe -B -m animelibrary --restore-catalog ".\data\backups\catalogo-FECHA.sqlite3"
+~~~
 
 ## Ejecutar las pruebas
 

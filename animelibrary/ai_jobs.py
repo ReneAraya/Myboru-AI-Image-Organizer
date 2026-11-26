@@ -9,11 +9,13 @@ from .database import IDENTITY_FIELDS
 from .indexer import ScanCancelled, ScanControl
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
+from .organization import rebuild_reviews
 from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
 from .tagging import TagSuggestion
 
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
+SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
 
 PENDING = """i.present = 1 AND i.sha256 IS NOT NULL
 AND i.location_detached=0
@@ -47,7 +49,7 @@ class InferenceJob:
     def __init__(
         self, conn: sqlite3.Connection, options: AiOptions, bundle: Bundle, control: ScanControl,
         report: Callable[[InferenceProgress], None], log: Callable[[str], None],
-        model_factory=WdModel, *, ratings_only=False,
+        model_factory=WdModel, *, ratings_only=False, selection=None,
     ):
         self.conn = conn
         self.options = options
@@ -61,8 +63,19 @@ class InferenceJob:
         self.batch = 1 if self.source == PIXAI_SOURCE else self.options.batch
         self.table = INFERENCE_TABLES[self.source]
         self.ratings_only = ratings_only
+        self.reanalysis = selection is not None
         self.session_source = RATING_SESSION if ratings_only else self.source
-        if ratings_only:
+        if self.reanalysis:
+            if self.source != PIXAI_SOURCE or ratings_only or not selection:
+                raise ValueError("El reanálisis requiere una selección y PixAI v1.0.")
+            self.session_source = SELECTION_SESSION
+            conn.execute("CREATE TEMP TABLE pixai_selection(id INTEGER PRIMARY KEY, digest BLOB NOT NULL)")
+            conn.executemany("INSERT INTO pixai_selection VALUES (?,?)", selection)
+            self.pending = f"""{ACTIVE_IMAGES} AND EXISTS (
+                SELECT 1 FROM pixai_selection s WHERE s.id=i.id AND s.digest=i.sha256
+            )"""
+            self.pending_args = ()
+        elif ratings_only:
             if self.source != PIXAI_SOURCE:
                 raise ValueError("La clasificación de contenido requiere PixAI v1.0.")
             self.pending = f"""{ACTIVE_IMAGES} AND i.location_detached=0
@@ -75,6 +88,8 @@ class InferenceJob:
         self.device = ""
 
     def _start(self, resume: bool) -> sqlite3.Row:
+        if resume and self.reanalysis:
+            raise ValueError("Vuelve a elegir la selección para iniciar un reanálisis.")
         with self.conn:
             if resume:
                 row = latest_session(self.conn, self.session_source)
@@ -89,6 +104,8 @@ class InferenceJob:
                     f"SELECT COUNT(*), COALESCE(MAX(i.id), 0) FROM images i WHERE {self.pending}",
                     self.pending_args,
                 ).fetchone()
+                if self.reanalysis and row[0] != self.conn.execute("SELECT count(*) FROM pixai_selection").fetchone()[0]:
+                    raise ValueError("Cambió la selección. Vuelve a elegir las imágenes disponibles.")
                 session_id = self.conn.execute(
                     """INSERT INTO tag_sessions(status, model_key, max_id, total, model_source)
                        VALUES ('running', ?, ?, ?, ?)""", (self.key, row[1], row[0], self.session_source),
@@ -135,6 +152,7 @@ class InferenceJob:
         self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:
             errors = 0
+            updated_reviews = []
             for result in results:
                 image_id, digest = result.row["id"], result.row["sha256"]
                 current = self.conn.execute(
@@ -158,7 +176,9 @@ class InferenceJob:
                         (image_id, self.source),
                     )
                     self._save_labels(image_id, result.labels)
-                if not self.ratings_only:
+                    if self.reanalysis:
+                        updated_reviews.append(image_id)
+                if not self.ratings_only and not (self.reanalysis and result.error):
                     self.conn.execute(
                         f"""INSERT OR REPLACE INTO {self.table}
                             VALUES (?,?,?,?,?,?)""", (
@@ -166,6 +186,8 @@ class InferenceJob:
                             int(result.uncertain), result.error,
                         ),
                     )
+            if updated_reviews:
+                rebuild_reviews(self.conn, updated_reviews)
             self.conn.execute(
                 """UPDATE tag_sessions SET total = max(total, processed + ?),
                    processed = processed + ?, errors = errors + ?, last_id = ?

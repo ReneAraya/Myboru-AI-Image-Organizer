@@ -1,4 +1,4 @@
-# AnimeLibrary
+# Myboru
 
 Reglas del proyecto
 
@@ -7,7 +7,7 @@ Reglas del proyecto
 - Validar únicamente con imágenes y carpetas temporales creadas para las pruebas, dentro del proyecto.
 - Mantener la interfaz PySide6 y separar indexación, archivos, persistencia, configuración y servicios de etiquetas.
 - Mantener el funcionamiento local y sin red durante el uso. Importar modelos únicamente desde archivos elegidos por el usuario.
-- Conservar el catálogo existente mediante migraciones SQLite transaccionales. Guardar etiquetas, modelos y miniaturas únicamente en los datos de AnimeLibrary.
+- Conservar el catálogo existente mediante migraciones SQLite transaccionales. Guardar etiquetas, modelos y miniaturas únicamente en los datos de Myboru.
 - En las etapas 2 y 2.2, validar con conjuntos sintéticos pequeños y con una muestra mínima para CUDA. Mantener los dos modelos locales independientes y conservar las confirmaciones manuales.
 - Verificar el código, la revisión y la integridad de los archivos oficiales antes de cargar PixAI. Ejecutar una sola sesión de inferencia a la vez y conservar las tablas históricas de comparación.
 - Registrar por archivo los movimientos, deshacer y Papelera. Evitar sobrescrituras y cambios automáticos. Probar la Papelera solo con una muestra temporal propia.

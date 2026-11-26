@@ -11,6 +11,7 @@ from .tag_store import CATALOG_START, ensure_tag
 from .tagging import normalized_tag
 
 
+SCHEMA_VERSION = 8
 RESUMABLE = ("running", "cancelled", "interrupted", "incomplete")
 IDENTITY_FIELDS = ("size", "modified_ns", "created_ns", "changed_ns", "device", "inode")
 
@@ -43,9 +44,9 @@ def connect(path: Path) -> sqlite3.Connection:
 def initialize(path: Path) -> None:
     with closing(connect(path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if not 0 <= version <= 8:
+        if not 0 <= version <= SCHEMA_VERSION:
             raise ValueError(f"La versión {version} del catálogo no es compatible.")
-        if version == 8:
+        if version == SCHEMA_VERSION:
             return
 
         scripts = ["schema_v8.sql"]
@@ -76,7 +77,7 @@ def initialize(path: Path) -> None:
                         "INSERT OR IGNORE INTO tag_names VALUES (?,?)",
                         ((normalized_tag(alias), tag_id) for alias in aliases),
                     )
-            conn.execute("PRAGMA user_version = 8")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 class Catalog:
