@@ -37,7 +37,7 @@ from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_i
 from animelibrary.siglip import ImageTypeDecision
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
-from animelibrary.library_widgets import SELECTED_ROLE
+from animelibrary.library_widgets import AnimeLabelButton, SELECTED_ROLE
 from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
@@ -783,6 +783,127 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, before)
+
+    def test_organization_anime_chip_assigns_single_and_multiple_selection(self):
+        for index in range(5):
+            with Image.new("RGB", (16, 17), (0, index * 40, 80)) as image:
+                image.save(self.source / f"{index}.png")
+        originals = {path: path.read_bytes() for path in self.source.iterdir()}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for image_id in ids.values():
+                edit_label(conn, image_id, "visual", "cabello rosa")
+            edit_label(conn, ids["0.png"], "anime", "naruto")
+            edit_label(conn, ids["1.png"], "visual", "naruto")
+            org.analyze(conn)
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        grid = organizer.grid
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 5, organizer.summary.text)
+
+        def select(name):
+            item = next(grid.item(row) for row in range(grid.count()) if grid.item(row).text() == name)
+            grid.setCurrentItem(item)
+            grid._select(item, Qt.KeyboardModifier.NoModifier)
+
+        def chip(text):
+            return next(organizer.label_bar.row.itemAt(i).widget()
+                        for i in range(organizer.label_bar.row.count() - 1)
+                        if organizer.label_bar.row.itemAt(i).widget().text() == text)
+
+        def count():
+            with closing(connect(self.paths.database)) as conn:
+                return conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0]
+
+        select("1.png")
+        self.assertNotIsInstance(chip("naruto"), AnimeLabelButton)
+        self.assertNotIsInstance(chip("cabello rosa"), AnimeLabelButton)
+        select("0.png")
+        with patch.object(QMessageBox, "question") as confirmation:
+            self.assertIsInstance(chip("naruto"), AnimeLabelButton)
+            self._right_release(chip("naruto"))
+            self.wait_for(lambda: not organizer.writing and count() == 1 and grid.isEnabled(), organizer.status.text)
+            self.assertEqual(set(grid.selected), {ids["0.png"]})
+            chip("cabello rosa").click()
+            self.wait_for(lambda: grid.isEnabled() and organizer.content_tag == "cabello_rosa", organizer.status.text)
+            grid.select_page()
+            grid.setCurrentItem(next(grid.item(row) for row in range(5) if grid.item(row).text() == "0.png"))
+            organizer._details()
+            self._right_release(chip("naruto"))
+            self.wait_for(lambda: not organizer.writing and count() == 5 and grid.isEnabled(), organizer.status.text)
+            self.assertEqual(set(grid.selected), set(ids.values()))
+            self.assertEqual(organizer.content_tag, "cabello_rosa")
+            confirmation.assert_not_called()
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(DISTINCT tag_id) FROM organization_assignments").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
+            self.assertEqual(len(org.page(conn, 0, None, content_tag="cabello rosa")[0]), 5)
+        self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
+
+    def test_retry_mode_counts_selected_unclassified_and_refreshes_both_views(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        originals = {}
+        for folder, name, color in ((self.source, "origen.png", "blue"), (destination, "destino.png", "green")):
+            path = folder / name
+            with Image.new("RGB", (16, 17), color) as image:
+                image.save(path)
+            originals[path] = path.read_bytes()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination])
+
+        class Classifier:
+            device = "CPU"
+            fallback = ""
+
+            def analyze(self, path, _, *, classify, tag_real):
+                return ImageTypeDecision(REAL_LIFE, "photo", {}, -5.0, 3.0), document_scores()
+
+            def close(self):
+                pass
+
+        with patch("animelibrary.analysis_ui.installed_siglip", return_value=self.paths.models), patch(
+            "animelibrary.analysis_ui.SiglipModel", return_value=Classifier()
+        ), patch("animelibrary.analysis_ui.open_model") as specialist, patch.object(
+            AiSettingsPane, "notify_completion"
+        ), patch("animelibrary.analysis_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            window = MainWindow(self.paths, None)
+            window.show()
+            self.addCleanup(self._close_test_window, window)
+            library, organizer, analysis = window.library, window.organization, window.analysis
+            library.profile_selector.setCurrentIndex(library.profile_selector.findData("real"))
+            library.type_display.setCurrentIndex(library.type_display.findData("pending"))
+            self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
+            library.grid.select_page()
+            window.tabs.setCurrentWidget(window.tags)
+            analysis.retry.setChecked(True)
+            analysis.retry_limit.setValue(1)
+            analysis.scope.setCurrentIndex(analysis.scope.findData("destination"))
+            analysis.start.click()
+            self.wait_for(lambda: analysis.worker is None and analysis.progress is not None, analysis.status.text)
+            self.assertIn("1 imagen sin clasificar", confirm.call_args.args[2])
+            self.assertEqual((analysis.progress.total, analysis.progress.typed), (1, 1))
+            with closing(connect(self.paths.database)) as conn:
+                by_name = dict(conn.execute("SELECT name,image_type FROM images"))
+            self.assertEqual(by_name, {"destino.png": REAL_LIFE, "origen.png": UNCLASSIFIED})
+            analysis.scope.setCurrentIndex(0)
+            analysis.start.click()
+            self.wait_for(lambda: analysis.worker is None and confirm.call_count == 2, analysis.status.text)
+            specialist.assert_not_called()
+            window.tabs.setCurrentWidget(organizer)
+            self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.summary.text)
+            self.assertIn("Vida real", organizer.grid.item(0).data(Qt.ItemDataRole.AccessibleDescriptionRole))
+            window.tabs.setCurrentWidget(library)
+            self.wait_for(lambda: not library._loading and library.grid.count() == 0, library.count.text)
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
     def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
         cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))

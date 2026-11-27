@@ -58,10 +58,23 @@ class SearchChips(QScrollArea):
 
 
 
+class AnimeLabelButton(QPushButton):
+    assignment_requested = Signal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            if self.rect().contains(event.position().toPoint()):
+                self.assignment_requested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class ImageLabelBar(QScrollArea):
     filter_requested = Signal(str)
+    assignment_requested = Signal(object, int)
 
-    def __init__(self, *, reserve_space=False):
+    def __init__(self, *, reserve_space=False, anime_assignment=False):
         super().__init__()
         self.setAccessibleName("Etiquetas de la imagen")
         self.setObjectName("imageLabelBar")
@@ -78,13 +91,18 @@ class ImageLabelBar(QScrollArea):
         self.row.setContentsMargins(3, 2, 3, 2)
         self.row.setSpacing(6)
         self.setWidget(self.content)
-        self._presentation = (None, (), 0)
+        self.anime_assignment = anime_assignment
+        self._presentation = (None, (), 0, (), "")
         self.hide()
 
     def set_entry(self, entry):
         labels = entry.display_labels if entry is not None else ()
         person_count = len(entry.confirmed_people) if entry is not None else 0
-        presentation = (entry.id if entry is not None else None, labels, person_count)
+        anime = entry.anime_labels if entry is not None and self.anime_assignment else ()
+        anime_ids = {normalized_tag(name): tag_id for name, tag_id in anime}
+        stamp = (entry.id, entry.digest) if entry is not None else None
+        detail = entry.type_detail if entry is not None else ""
+        presentation = (stamp, labels, person_count, anime, detail)
         if presentation == self._presentation:
             return
         self._presentation = presentation
@@ -107,10 +125,21 @@ class ImageLabelBar(QScrollArea):
                 widget = QLabel(label)
                 widget.setTextFormat(Qt.TextFormat.PlainText)
                 widget.setObjectName("imageTypeBadge" if position == 0 else "confirmedPersonLabel")
+                if position == 0:
+                    widget.setToolTip(detail)
             else:
-                widget = tag_button(label.replace("_", " "))
+                title = label.replace("_", " ")
+                if key in anime_ids:
+                    widget = AnimeLabelButton(title)
+                    widget.setObjectName("tagButton")
+                    widget.setToolTip(f"Clic izquierdo para filtrar por {title}. Clic derecho para asignar este anime a la selección.")
+                    widget.assignment_requested.connect(
+                        lambda item=entry, tag_id=anime_ids[key]: self.assignment_requested.emit(item, tag_id)
+                    )
+                else:
+                    widget = tag_button(title)
+                    widget.setToolTip(f"Filtrar por {title}")
                 widget.setAccessibleName(f"Filtrar por {label}")
-                widget.setToolTip(f"Filtrar por {label}")
                 widget.clicked.connect(lambda _, value=key: self._request(value))
             self.row.addWidget(widget)
         self.row.addStretch()

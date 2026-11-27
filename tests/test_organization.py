@@ -12,6 +12,7 @@ from animelibrary import locations as storage, organization as org
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
+from animelibrary.image_types import REAL_LIFE, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
 from animelibrary.win_actions import rename_unique
@@ -53,6 +54,41 @@ class OrganizationTests(unittest.TestCase):
 
     def proposals(self):
         return {p.entry.name: p for p in org.page(self.conn, 0, self.target)[0]}
+
+    def test_guarded_label_assignment_validates_types_confirmation_and_history(self):
+        files = [self.image(self.source, f"{n}.png", (n * 60, 0, 0)) for n in range(3)]
+        rows = self.index()
+        id0, id1, id2 = (rows[path]["id"] for path in files)
+        edit_label(self.conn, id0, "anime", "naruto")
+        edit_label(self.conn, id1, "anime", "bleach")
+        edit_label(self.conn, id1, "visual", "cabello rosa")
+        edit_label(self.conn, id2, "visual", "naruto")
+        set_image_type(self.conn, (id2,), REAL_LIFE)
+        proposals = self.proposals()
+        origin, other, photo = (proposals[f"{n}.png"].entry for n in range(3))
+        _, anime_id = origin.anime_labels[0]
+        series = org.series_for_image_label(self.conn, origin, anime_id)
+        with self.assertRaisesRegex(ValueError, "Vida real"):
+            org.label_assignment_conflicts(self.conn, (origin, photo), series)
+        self.assertEqual(photo.anime_labels, ())
+        with self.assertRaisesRegex(ValueError, "ya no está disponible"):
+            org.series_for_image_label(self.conn, photo, anime_id)
+        entries = (origin, other)
+        conflicts = org.label_assignment_conflicts(self.conn, entries, series)
+        self.assertEqual({image for image, _ in conflicts}, {id1})
+        org.save_group(self.conn, "Grupo de prueba", (series.id, conflicts[0][1]))
+        with self.assertRaisesRegex(ValueError, "confirmaciones cambiaron"):
+            org.assign(self.conn, entries, series, label_origin=(origin, anime_id))
+        originals = {path: path.read_bytes() for path in files}
+        org.assign(self.conn, entries, series, label_origin=(origin, anime_id), reviewed_conflicts=conflicts)
+        self.assertEqual({label.name for label in labels_for(self.conn, id1)}, {"bleach", "naruto", "cabello_rosa"})
+        assigned = self.proposals()["1.png"]
+        self.assertEqual((assigned.anime.id, assigned.anime.folder), (series.id, "Grupo de prueba"))
+        self.assertIn("naruto", {candidate.key for candidate in self.proposals()["1.png"].candidates})
+        self.assertEqual(org.undo_classification(self.conn), 2)
+        self.assertEqual({label.name for label in labels_for(self.conn, id1)}, {"bleach", "cabello_rosa"})
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
+        self.assertEqual({path: path.read_bytes() for path in files}, originals)
 
     def test_stored_predictions_aliases_crossovers_and_confirmed_assignments(self):
         created = [self.image(self.source, f"{n:02d}.png", (n, 0, 0)) for n in range(12)]

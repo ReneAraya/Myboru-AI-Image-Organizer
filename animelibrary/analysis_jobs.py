@@ -15,7 +15,7 @@ from .indexer import ScanCancelled
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
-from .siglip import METHOD, PREVIOUS_METHOD
+from .siglip import METHOD, PRIOR_METHODS, review_diagnostic
 from .siglip_assets import MODEL_ID, MODEL_REVISION
 from .tag_store import MODEL_NAMES
 from .type_jobs import save_type_result
@@ -24,12 +24,17 @@ from .type_jobs import save_type_result
 IN_SCOPE = f"""{ACTIVE_IMAGES} AND i.location_detached=0 AND i.location_id IN (
     SELECT id FROM locations WHERE role IN ('source','destination')
 )"""
+MAX_RETRY_BATCH = 500
+SELECTED = "(:selection IS NULL OR i.id IN (SELECT value FROM json_each(:selection)))"
+RETRY_SCOPE = f"""{IN_SCOPE} AND {SELECTED} AND i.image_type='unclassified'
+    AND i.image_type_source IS NOT 'manual'"""
 TYPE_NEEDED = """i.image_type_source IS NOT 'manual' AND (:force OR (
     i.image_type_source IS NULL AND NOT EXISTS (
         SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
             AND p.model=:model AND p.revision=:revision
             AND ((p.method=:method AND p.status!='error') OR (
-                p.method=:previous_method AND p.status='classified' AND p.image_type=i.image_type
+                p.method IN (SELECT value FROM json_each(:prior_methods))
+                AND p.status='classified' AND p.image_type=i.image_type
             ))
     )
 ))"""
@@ -37,6 +42,13 @@ GENERAL_NEEDED = """:force OR NOT EXISTS (
     SELECT 1 FROM analysis_label_runs g WHERE g.image_id=i.id AND g.digest=i.sha256
         AND g.source=:general_source AND g.model_key=:general_key
 )"""
+
+
+def count_unclassified(conn, selection, limit):
+    return conn.execute(
+        f"SELECT count(*) FROM (SELECT i.id FROM images i WHERE {RETRY_SCOPE} LIMIT :limit)",
+        {"selection": None if selection is None else json.dumps(selection), "limit": limit},
+    ).fetchone()[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,13 +70,15 @@ class AnalysisProgress:
 
 class AnalysisJob:
     def __init__(self, conn, control, report, log, *, options, bundle, make_siglip, make_specialist,
-                 art_enabled=True, selection=None, force=False):
+                 art_enabled=True, selection=None, force=False, retry_limit=None):
+        if retry_limit is not None and (force or not 1 <= retry_limit <= MAX_RETRY_BATCH):
+            raise ValueError("Elige un tamaño válido para el lote de imágenes sin clasificar.")
         if force and not selection:
             raise ValueError("El reanálisis requiere una selección de imágenes.")
         self.conn, self.control, self.report, self.log = conn, control, report, log
         self.options, self.bundle, self.art_enabled = options, bundle, art_enabled
         self.make_siglip, self.make_specialist = make_siglip, make_specialist
-        self.selection, self.force = selection, force
+        self.selection, self.force, self.retry_limit = selection, force, retry_limit
         self.table = INFERENCE_TABLES[options.model]
         self.key = bundle.key(options) if bundle is not None else None
 
@@ -73,12 +87,15 @@ class AnalysisJob:
             id INTEGER PRIMARY KEY, digest BLOB NOT NULL, need_type INTEGER NOT NULL,
             need_general INTEGER NOT NULL, handled INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0
         )""")
+        selection = None if self.selection is None else json.dumps(self.selection)
         with self.conn:
             self.conn.execute("DELETE FROM analysis_scope")
+            if self.retry_limit is not None:
+                return self._prepare_retry(selection)
             self.conn.execute(f"""INSERT INTO analysis_scope(id,digest,need_type,need_general)
                 SELECT i.id,i.sha256,({TYPE_NEEDED}),({GENERAL_NEEDED}) FROM images i
                 WHERE {IN_SCOPE}
-                AND (:selection IS NULL OR i.id IN (SELECT value FROM json_each(:selection)))
+                AND {SELECTED}
                 AND (
                     ({TYPE_NEEDED}) OR (i.image_type='real_life' AND ({GENERAL_NEEDED}))
                     OR (i.image_type='digital_art' AND :art_enabled AND (:force OR NOT EXISTS (
@@ -88,12 +105,23 @@ class AnalysisJob:
                     )))
                 )""", {
                     "force": self.force, "model": MODEL_ID, "method": METHOD, "revision": MODEL_REVISION,
-                    "previous_method": PREVIOUS_METHOD,
+                    "prior_methods": json.dumps(PRIOR_METHODS),
                     "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY, "art_enabled": self.art_enabled,
                     "specialist": self.options.model, "key": self.key,
-                    "selection": None if self.selection is None else json.dumps(self.selection),
+                    "selection": selection,
                 })
         return self.conn.execute("SELECT count(*) FROM analysis_scope").fetchone()[0]
+
+    def _prepare_retry(self, selection):
+        return self.conn.execute(f"""INSERT INTO analysis_scope(id,digest,need_type,need_general)
+            SELECT i.id,i.sha256,1,({GENERAL_NEEDED}) FROM images i
+            LEFT JOIN image_type_predictions p ON p.image_id=i.id AND p.digest=i.sha256
+            WHERE {RETRY_SCOPE}
+            ORDER BY (p.method IS :method), coalesce(p.analyzed_at,''), i.id
+            LIMIT :limit""", {
+                "force": False, "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY,
+                "method": METHOD, "selection": selection, "limit": self.retry_limit,
+            }).rowcount
 
     def _update(self, **fields):
         self.progress = replace(self.progress, **fields)
@@ -145,6 +173,8 @@ class AnalysisJob:
                 typed = save_type_result(self.conn, row, decision, None, model.device)
                 if not typed:
                     raise ValueError("Cambió la imagen o su clasificación manual.")
+                if self.retry_limit is not None and decision.image_type == UNCLASSIFIED:
+                    self.log(f'{row["name"]} · {review_diagnostic(decision)}')
             if scores is not None:
                 label_count = save_general_labels(self.conn, row, scores, model.device)
                 if label_count is None:
@@ -185,7 +215,7 @@ class AnalysisJob:
             self._update(reused=count)
 
     def _specialist(self):
-        if not self.art_enabled:
+        if not self.art_enabled or self.retry_limit is not None:
             return "complete"
         if self.bundle is None:
             count = self.conn.execute(f"""SELECT count(*) FROM analysis_scope s

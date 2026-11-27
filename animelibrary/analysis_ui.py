@@ -1,14 +1,15 @@
 from contextlib import closing
+from sqlite3 import Error as SqlError
 from time import monotonic
 
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .ai_model import ModelUnavailable, load_options
-from .analysis_jobs import AnalysisJob
+from .analysis_jobs import MAX_RETRY_BATCH, AnalysisJob, count_unclassified
 from .database import connect
 from .indexer import ScanControl
 from .model_registry import exclusive_inference, model_bundle, open_model
@@ -22,10 +23,11 @@ class AnalysisWorker(QThread):
     message = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, paths, selection, force, art_enabled, device, parent):
+    def __init__(self, paths, selection, force, art_enabled, device, parent, *, retry_limit=None):
         super().__init__(parent)
         self.paths, self.selection, self.force = paths, selection, force
         self.art_enabled, self.device = art_enabled, device
+        self.retry_limit = retry_limit
         self.control = ScanControl()
         self.completed = False
 
@@ -39,7 +41,7 @@ class AnalysisWorker(QThread):
         try:
             options = load_options(self.paths)
             bundle = None
-            if self.art_enabled:
+            if self.art_enabled and self.retry_limit is None:
                 try:
                     bundle = model_bundle(self.paths, options.model)
                 except (OSError, ValueError, ModelUnavailable) as exc:
@@ -49,6 +51,7 @@ class AnalysisWorker(QThread):
                     conn, self.control, self.progress.emit, self.message.emit,
                     options=options, bundle=bundle, make_siglip=self._make_siglip, make_specialist=open_model,
                     art_enabled=self.art_enabled, selection=self.selection, force=self.force,
+                    retry_limit=self.retry_limit,
                 )
                 result = job.run(job.prepare())
                 self.completed = result.status == "complete"
@@ -89,6 +92,21 @@ class AnalysisPane(QWidget):
         scope.addStretch()
         layout.addLayout(scope)
 
+        retry_row = QHBoxLayout()
+        self.retry = QCheckBox("Reanalizar imágenes sin clasificar")
+        self.retry.setToolTip("Incluye resultados previos de SigLIP 2 y conserva los tipos manuales.")
+        retry_row.addWidget(self.retry)
+        batch_label = QLabel("Máximo por lote")
+        self.retry_limit = QSpinBox()
+        self.retry_limit.setRange(1, MAX_RETRY_BATCH)
+        self.retry_limit.setValue(100)
+        self.retry_limit.setAccessibleName("Imágenes por lote de reanálisis")
+        batch_label.setBuddy(self.retry_limit)
+        retry_row.addWidget(batch_label)
+        retry_row.addWidget(self.retry_limit)
+        retry_row.addStretch()
+        layout.addLayout(retry_row)
+
         actions = QHBoxLayout()
         self.start = QPushButton("Analizar imágenes")
         self.start.setObjectName("primary")
@@ -118,12 +136,16 @@ class AnalysisPane(QWidget):
         self.resume.clicked.connect(lambda: self.worker.control.resume())
         self.cancel.clicked.connect(self._cancel)
         self.scope.currentIndexChanged.connect(self._buttons)
+        self.retry.toggled.connect(self._buttons)
         self.settings.changed.connect(self.refresh_models)
         self.refresh_models()
         self._buttons()
         self._show_bar()
 
     def refresh_models(self):
+        if self.retry.isChecked():
+            self.models.setText("SigLIP 2 Base · Tipo visual y etiquetas de Vida real")
+            return
         specialist = MODEL_NAMES[self.settings.active_source] if self.art_enabled() else "Desactivado en Configuración"
         self.models.setText(f"Tipo y Vida real · SigLIP 2 Base\nArte digital · {specialist}")
 
@@ -132,7 +154,11 @@ class AnalysisPane(QWidget):
         state = self.progress.status if self.progress is not None else "running"
         self.start.setEnabled(not active and not self.closing)
         self.scope.setEnabled(not active)
-        self.force.setEnabled(not active and self.scope.currentData() is not None)
+        self.retry.setEnabled(not active)
+        retry = self.retry.isChecked()
+        self.retry_limit.setEnabled(not active and retry)
+        self.force.setEnabled(not active and not retry and self.scope.currentData() is not None)
+        self.refresh_models()
         self.pause.setEnabled(active and state == "running")
         self.resume.setEnabled(active and state == "paused")
         self.cancel.setEnabled(active and state in ("running", "paused"))
@@ -148,7 +174,11 @@ class AnalysisPane(QWidget):
         if selection == ():
             self.status.setText("Selecciona al menos una imagen en la vista elegida.")
             return
-        if role is None and QMessageBox.question(
+        retry_limit = self.retry_limit.value() if self.retry.isChecked() else None
+        if retry_limit is not None:
+            if not self._confirm_retry(selection, retry_limit):
+                return
+        elif role is None and QMessageBox.question(
             self, "Analizar imágenes pendientes",
             "¿Analizar las imágenes pendientes de las ubicaciones activas de origen y destino?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
@@ -158,8 +188,9 @@ class AnalysisPane(QWidget):
         self.timer.start()
         self.log.clear()
         self.status.setText("Buscando imágenes pendientes…")
-        worker = AnalysisWorker(self.paths, selection, role is not None and self.force.isChecked(),
-                                self.art_enabled(), self.device(), self)
+        force = retry_limit is None and role is not None and self.force.isChecked()
+        worker = AnalysisWorker(self.paths, selection, force, self.art_enabled(), self.device(), self,
+                                retry_limit=retry_limit)
         self.worker = worker
         worker.progress.connect(self._progress)
         worker.message.connect(self.log.appendPlainText)
@@ -168,6 +199,23 @@ class AnalysisPane(QWidget):
         self._buttons()
         self._show_bar()
         worker.start()
+
+    def _confirm_retry(self, selection, limit):
+        try:
+            with closing(connect(self.paths.database)) as conn:
+                total = count_unclassified(conn, selection, limit)
+        except (OSError, SqlError) as exc:
+            self.status.setText(str(exc))
+            return False
+        if not total:
+            self.status.setText("0 imágenes sin clasificar elegibles en este alcance.")
+            return False
+        items = "imagen sin clasificar" if total == 1 else "imágenes sin clasificar"
+        return QMessageBox.question(
+            self, "Reanalizar imágenes sin clasificar",
+            f"SigLIP 2 reanalizará {total} {items}. ¿Iniciar este lote?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
 
     def _pause_clock(self):
         if self.started is not None:

@@ -301,11 +301,12 @@ class OrganizationPane(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._grid_page())
-        self.viewer = Viewer(paths.database, self.views)
+        self.viewer = Viewer(paths.database, self.views, anime_assignment=True)
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._navigate)
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
         self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
+        self.viewer.label_bar.assignment_requested.connect(self._queue_label_assignment)
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
         outer.addWidget(self.stack, 1)
@@ -425,8 +426,9 @@ class OrganizationPane(QWidget):
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
         grid_column.addWidget(self.grid, 1)
-        self.label_bar = ImageLabelBar(reserve_space=True)
+        self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.filter_requested.connect(self._set_content_tag)
+        self.label_bar.assignment_requested.connect(self._queue_label_assignment)
         grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
         self.prev_page = QPushButton("←")
@@ -875,7 +877,48 @@ class OrganizationPane(QWidget):
             return (self.current,)
         return tuple(self.grid.selected.values())
 
-    def _assign(self, _=False, *, series=None, entries=None, from_candidate=False):
+    def _queue_label_assignment(self, origin, tag_id):
+        entries = tuple(proposal.entry for proposal in self.grid.selected.values())
+        if not entries and self.current is not None:
+            entries = (self.current.entry,)
+        # Capture the selection now and defer the write past the button's release event.
+        QTimer.singleShot(0, self, lambda: self._assign_label((origin, tag_id), entries))
+
+    def _assign_label(self, origin, entries):
+        if self.closed:
+            return
+        if not self.anime_enabled:
+            self._error("Para asignar anime, usa la vista Arte digital de Organización.")
+            return
+        if self.writing or not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        if not entries:
+            self._error("Selecciona las imágenes que quieres asignar.")
+            return
+        try:
+            def inspect(conn):
+                series = org.series_for_image_label(conn, *origin)
+                return series, org.label_assignment_conflicts(conn, entries, series)
+
+            series, conflicts = self._db(inspect)
+        except (SqlError, OSError, ValueError) as error:
+            self._error(str(error))
+            return
+        if conflicts:
+            count = len({image_id for image_id, _ in conflicts})
+            answer = QMessageBox.question(
+                self, "Cambiar confirmaciones de anime",
+                f"{count} de {len(entries)} imágenes ya tienen otro anime confirmado. "
+                f"¿Asignar {series.name} a toda la selección? Se conservarán las etiquetas originales.",
+                YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            )
+            if answer != YES:
+                return
+        self._assign(series=series, entries=entries, label_origin=origin, reviewed_conflicts=conflicts)
+
+    def _assign(self, _=False, *, series=None, entries=None, from_candidate=False,
+                label_origin=None, reviewed_conflicts=()):
         if entries is None:
             entries = tuple(proposal.entry for proposal in self._proposals())
         if not entries:
@@ -887,7 +930,7 @@ class OrganizationPane(QWidget):
             series = self._choose(initial)
         if series is None:
             return
-        if (not from_candidate or len(entries) > 1) and QMessageBox.question(
+        if label_origin is None and (not from_candidate or len(entries) > 1) and QMessageBox.question(
             self, "Confirmar anime", f"¿Asignar {series.name} a {len(entries)} imágenes y preparar su movimiento?",
             YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != YES:
@@ -896,6 +939,8 @@ class OrganizationPane(QWidget):
         def ready(_):
             self.status.setText(f"{len(entries)} imágenes confirmadas como {series.name}.")
             self.labels_changed.emit()
+            if label_origin is not None and self.viewer.entry is not None:
+                self.viewer.editor.set_entry(self.viewer.entry)
             if (self.state_filter.currentData() in (org.REVIEW, org.UNKNOWN) and self.current
                     and any(e.id == self.current.entry.id for e in entries)):
                 self._navigate(True, after_assignment=True)
@@ -905,7 +950,8 @@ class OrganizationPane(QWidget):
             self._error(message)
             self.availability_changed.emit(True)
 
-        self._write(lambda conn: org.assign(conn, entries, series), ready, failed=failed)
+        guard = {} if label_origin is None else {"label_origin": label_origin, "reviewed_conflicts": reviewed_conflicts}
+        self._write(lambda conn: org.assign(conn, entries, series, **guard), ready, failed=failed)
 
     def _undo_classification(self):
         if QMessageBox.question(

@@ -61,7 +61,9 @@ SigLIP 2 compara dos descripciones por categoría y agrupa la evidencia por tipo
 
 ### Comparación de la regla vigente
 
-La versión `myboru-siglip2-prompts-v2` mide el margen entre tipos y mantiene la abstención para evidencia débil, desacuerdos y medios difíciles de distinguir. Los pendientes de v1 se pueden evaluar en un análisis solicitado por el usuario. Las clasificaciones previas aceptadas conservan su tipo hasta un reanálisis explícito. [Comparación de 17 muestras con puntuaciones y resultados](docs/validacion-siglip-3.3.1.4.md).
+La versión `myboru-siglip2-prompts-v3` añade descripciones para retratos formales, escenas deportivas y fotos editadas. Cuando el resultado original ya favorece una fotografía y solo falla por señal débil, SigLIP 2 puede verificarla con una segunda vista sin estirar las proporciones. Los dos encuadres usan los mismos umbrales. [Comparación v2 y v3 con puntajes y resultados](docs/validacion-siglip-3.3.1.5.md), [comparación histórica v1 y v2](docs/validacion-siglip-3.3.1.4.md).
+
+Para revisar resultados anteriores, activa **Reanalizar imágenes sin clasificar** en **Etiquetas → Analizar imágenes**. Elige las ubicaciones activas o la selección de Biblioteca u Organización y confirma el total del lote. El tamaño inicial es de 100 y admite hasta 500. Los lotes priorizan los tipos nunca evaluados o con una regla anterior. Después, priorizan las predicciones más antiguas. Las decisiones manuales quedan protegidas y SQLite conserva el historial. Consulta el motivo y el margen de las abstenciones en el registro de Etiquetas o al pasar sobre el indicador de tipo en el visor. Las imágenes reclasificadas como Arte digital quedan disponibles para el análisis especializado habitual.
 
 ### Regla piloto v1 e historial de validación
 
@@ -184,7 +186,7 @@ En **Organización**, el filtro **Sin identificar** muestra las imágenes de ori
 
 **Etiqueta activa** busca animes y franquicias por su nombre canónico o alias. Combínala con un estado, como **Requiere confirmación**, para ver únicamente las imágenes pendientes que cumplen ambos filtros. Se incluyen las etiquetas visibles de PixAI, las etiquetas de anime vigentes de WD y las confirmaciones manuales. La selección se conserva durante la sesión y **Limpiar** elimina el filtro de etiqueta.
 
-El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. Las etiquetas de la barra inferior aplican un filtro de contenido independiente y combinable con **Etiqueta activa**. Pulsa la × del filtro de contenido para retirarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
+El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. En la barra inferior, el clic izquierdo aplica un filtro de contenido combinable con **Etiqueta activa**. El clic derecho sobre una etiqueta del catálogo de anime asigna esa serie a las imágenes seleccionadas. Las confirmaciones de otro anime requieren autorización y una selección que incluya Vida real queda bloqueada. La asignación queda en el historial y puede deshacerse. El traslado usa su propia vista previa y confirmación. Pulsa la × del filtro de contenido para retirarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
 
 ### Procedencia y prioridad de los modelos
 

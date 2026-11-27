@@ -151,19 +151,22 @@ class TagEditor(QWidget):
             try:
                 with closing(connect(self.database)) as conn:
                     image_type = conn.execute(
-                        """SELECT i.image_type,p.category FROM images i LEFT JOIN image_type_predictions p
+                        """SELECT i.image_type,p.category,p.message FROM images i LEFT JOIN image_type_predictions p
                            ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
-                              AND p.status='classified' AND i.image_type_source IS NOT 'manual'
+                              AND p.status IN ('classified','review') AND i.image_type_source IS NOT 'manual'
                            WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
                     ).fetchone()
-                    kind, category = image_type if image_type is not None else (self.entry.image_type, None)
+                    kind, category, message = image_type if image_type is not None else (self.entry.image_type, None, None)
                     entries = labels_for(conn, self.entry.id)
                     self.pending = needs_review(conn, self.entry.id)
                     if self.content_rating:
                         rating = rating_for(conn, self.entry.id)
-                presentation = replace(self.entry, image_type=kind, labels=tuple(label.name for label in entries))
+                detail = message or CATEGORY_TITLES.get(category, "")
+                presentation = replace(self.entry, image_type=kind, type_detail=detail).with_labels(
+                    (label.name, label.id if label.kind == "anime" else None) for label in entries
+                )
                 kind_title, *people = image_label_names(kind, (), confirmed_people=self.entry.confirmed_people)
-                self._add_read_only_label(kind_title, "imageTypeBadge", CATEGORY_TITLES.get(category, ""))
+                self._add_read_only_label(kind_title, "imageTypeBadge", detail)
                 for name in people:
                     self._add_read_only_label(name, "confirmedPersonLabel")
                 for label in entries:

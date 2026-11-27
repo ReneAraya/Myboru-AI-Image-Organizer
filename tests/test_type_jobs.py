@@ -16,7 +16,7 @@ from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
-from animelibrary.siglip import ImageTypeDecision, METHOD, PROMPTS, image_type_decision
+from animelibrary.siglip import ImageTypeDecision, METHOD, PROMPTS, SiglipModel, image_type_decision
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label
 from animelibrary.type_jobs import TypeJob, count_candidates
 
@@ -41,6 +41,23 @@ class TypeDecisionTests(unittest.TestCase):
             with self.subTest(scores=changes):
                 self.assertEqual(image_type_decision({**scores, **changes}).image_type, expected)
 
+
+    def test_only_weak_photographs_can_be_corroborated_without_stretching(self):
+        base = dict.fromkeys(PROMPTS, (-12.0, -12.0))
+        weak = image_type_decision(base | {"photo": (-8.2, -8.3)})
+        ambiguous_render = image_type_decision(base | {"render_realistic": (-4.0, -4.0), "photo": (-5.8, -5.8)})
+        model = object.__new__(SiglipModel)
+        model.device = "CPU"
+        model.text = None
+        model._embedding = lambda image, _: image.size
+        with patch.object(model, "_logits", return_value=base | {"photo": (-6.3, -6.6)}) as logits:
+            with Image.new("RGB", (100, 60)) as frame:
+                photo = model._check_photo_aspect(frame, weak)
+                self.assertEqual(photo.image_type, REAL_LIFE)
+                self.assertEqual(photo.scores["photo"], (-8.2, -8.3))
+                self.assertEqual(photo.scores["aspect:photo"], (-6.3, -6.6))
+                self.assertIs(model._check_photo_aspect(frame, ambiguous_render), ambiguous_render)
+                logits.assert_called_once_with((100, 100), None, PROMPTS)
 
 class TypeJobsTests(unittest.TestCase):
     def setUp(self):

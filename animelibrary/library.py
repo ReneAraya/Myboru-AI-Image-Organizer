@@ -46,6 +46,13 @@ class ImageEntry:
     image_type: str = UNCLASSIFIED
     labels: tuple[str, ...] = field(default=(), compare=False)
     confirmed_people: tuple[str, ...] = field(default=(), compare=False)
+    anime_labels: tuple[tuple[str, int], ...] = field(default=(), compare=False)
+    type_detail: str = field(default="", compare=False)
+
+    def with_labels(self, labels):
+        labels = tuple(labels)
+        return replace(self, labels=tuple(name for name, _ in labels),
+                       anime_labels=tuple((name, tag_id) for name, tag_id in labels if tag_id is not None))
 
     @property
     def display_labels(self):
@@ -69,7 +76,7 @@ def _entry(row: sqlite3.Row) -> ImageEntry:
 def _entries_with_labels(conn, rows):
     entries = tuple(map(_entry, rows))
     labels = display_labels_for_images(conn, tuple(entry.id for entry in entries))
-    return tuple(replace(entry, labels=labels.get(entry.id, ())) for entry in entries)
+    return tuple(entry.with_labels(labels.get(entry.id, ())) for entry in entries)
 
 
 def search_key(token: str) -> tuple[bool, str | None, str]:

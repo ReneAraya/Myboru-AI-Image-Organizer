@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 
+from PIL import ImageOps
+
 from .ai_model import ModelUnavailable
 from .files import open_original, quick_record, require_plain_directory, signature
 from .general_labels import PROMPTS as GENERAL_PROMPTS
@@ -16,10 +18,16 @@ PROMPTS = {
     "photo": ("a photograph taken with a camera of the real world",
               "a real-life camera photograph, including people, animals, nature or places"),
     "photo_people": ("a portrait photograph of a person", "a photographic portrait of a real person"),
+    "photo_formal": ("a formal portrait photograph", "a posed portrait photo of a real person"),
     "photo_group": ("a photo of real people together", "a group photo taken with a camera"),
     "photo_places": ("an outdoor landscape photograph", "a photograph taken outdoors of real scenery"),
     "photo_street": ("a street photograph", "a photo of a real city street with buildings or vehicles"),
     "photo_outdoors": ("an outdoor photograph of people", "a camera photo of a real outdoor event"),
+    "photo_reportage": ("a documentary photograph of a real scene", "a real-life reportage photo"),
+    "photo_sport": ("a sports photograph of real people", "a camera photo of people at a sporting event"),
+    "photo_environment": ("an environmental portrait photograph",
+                          "a photograph of a real person with their surroundings visible"),
+    "photo_edited": ("an edited camera photograph", "a digitally edited photograph taken with a camera"),
     "photo_subject": ("a photo of an animal or object", "a camera photograph of a real animal or physical object"),
     "anime": ("an anime or manga style two-dimensional illustration",
               "a hand-drawn anime character or scene, Japanese animation artwork"),
@@ -39,8 +47,9 @@ PROMPTS = {
               "an abstract image without a clear photographic or illustrated medium"),
 }
 CATEGORY = {
-    "photo": "photo", "photo_people": "photo", "photo_group": "photo",
+    "photo": "photo", "photo_people": "photo", "photo_formal": "photo", "photo_group": "photo",
     "photo_places": "photo", "photo_street": "photo", "photo_outdoors": "photo", "photo_subject": "photo",
+    "photo_reportage": "photo", "photo_sport": "photo", "photo_environment": "photo", "photo_edited": "photo",
     "document": "document", "anime": "anime", "drawing": "drawing",
     "render": "render", "render_character": "render", "render_realistic": "render",
     "screen": "screen", "other": "other",
@@ -58,8 +67,8 @@ DRAWING_PROMPTS = {
     "illustration": ("a finished color illustration", "a polished illustration with painted color and shading"),
     "sketch": ("a sketch or monochrome line drawing", "a pencil sketch or ink drawing made mostly of lines"),
 }
-METHOD = "myboru-siglip2-prompts-v2"
-PREVIOUS_METHOD = "myboru-siglip2-prompts-v1"
+METHOD = "myboru-siglip2-prompts-v3"
+PRIOR_METHODS = ("myboru-siglip2-prompts-v1", "myboru-siglip2-prompts-v2")
 # Keep the v1 strength and margin requirements. Similar media need more separation.
 MIN_MEAN_LOGIT = -8.0
 MIN_MARGIN = 1.25
@@ -82,6 +91,25 @@ class ImageTypeDecision:
     score: float
     margin: float
     reason: str | None = None
+
+
+def review_diagnostic(decision):
+    rationale = REVIEW_REASONS.get(decision.reason, "La evidencia fue insuficiente.")
+    if "aspect:photo" in decision.scores:
+        rationale += " La vista con proporciones conservadas tampoco confirmó la fotografía."
+    groups = {}
+    for key, pair in decision.scores.items():
+        if key not in PROMPT_TYPE:
+            continue
+        kind = PROMPT_TYPE[key]
+        groups[kind] = max(groups.get(kind, float("-inf")), sum(pair) / 2)
+    if DIGITAL_ART not in groups or REAL_LIFE not in groups:
+        return rationale
+    difference = groups[REAL_LIFE] - groups[DIGITAL_ART]
+    return (f"{rationale} Candidata {CATEGORY_TITLES.get(decision.category, decision.category)} "
+            f"({decision.score:+.2f}) · Margen {decision.margin:.2f} · "
+            f"Vida real {groups[REAL_LIFE]:+.2f} · Arte digital {groups[DIGITAL_ART]:+.2f} · "
+            f"Diferencia {difference:+.2f} logits.")
 
 
 def image_type_decision(scores):
@@ -212,6 +240,8 @@ class SiglipModel:
         with self.torch.inference_mode():
             embedding = self._embedding(image, self.target)
             decision = image_type_decision(self._logits(embedding, self.text, PROMPTS)) if classify else None
+            if decision is not None:
+                decision = self._check_photo_aspect(image, decision)
             if decision is not None and decision.image_type == DIGITAL_ART and decision.category == "drawing":
                 decision = self._refine_drawing(embedding, decision)
             scores = None
@@ -220,6 +250,20 @@ class SiglipModel:
                     self.general_text = self._encode_text(GENERAL_PROMPTS, self.target)
                 scores = self._logits(embedding, self.general_text, GENERAL_PROMPTS)
             return decision, scores
+
+    def _check_photo_aspect(self, image, decision):
+        # The default resize may distort a non-square photograph. Check the same frame without stretching.
+        width, height = image.size
+        if width == height or decision.category != "photo" or decision.reason != "weak_evidence":
+            return decision
+        if decision.margin < MIN_MARGIN:
+            return decision
+        side = max(width, height)
+        with ImageOps.pad(image, (side, side), color=(127, 127, 127)) as preserved:
+            scores = self._logits(self._embedding(preserved, self.target), self.text, PROMPTS)
+        corroboration = image_type_decision(scores)
+        accepted = corroboration if corroboration.image_type == REAL_LIFE and corroboration.category == "photo" else decision
+        return replace(accepted, scores={**decision.scores, **{f"aspect:{key}": pair for key, pair in scores.items()}})
 
     def _refine_drawing(self, embedding, decision):
         if self.drawing_text is None:

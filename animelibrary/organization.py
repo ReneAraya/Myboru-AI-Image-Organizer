@@ -9,7 +9,7 @@ from pathlib import Path, PureWindowsPath
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
-from .image_types import ANIME_TYPES, type_filter
+from .image_types import ANIME_TYPES, REAL_LIFE, type_filter
 from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
 from .tagging import normalized_tag
 
@@ -420,7 +420,7 @@ def _proposal(conn, row, root, labels=()):
     origin = Path(row["path"])
     entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
                        row["format"], row["sha256"], row["id"], row["availability"], row["location_id"],
-                       row["image_type"], labels)
+                       row["image_type"]).with_labels(labels)
     anime = Series(row["tag_id"], anime_name(row["series"]), row["folder"]) if row["tag_id"] is not None else None
     targets = root / anime.folder / entry.name if root and anime and anime.folder else None
     issue = ""
@@ -503,11 +503,61 @@ def _ensure_review(conn, entry):
     ).rowcount
 
 
-def assign(conn, entries, series):
+def series_for_image_label(conn, entry, tag_id):
+    row = conn.execute(
+        f"""SELECT m.canonical_id FROM organization_anime_map m
+            JOIN visible_tags v ON v.tag_id=m.source_id
+            JOIN images i ON i.id=v.image_id AND i.sha256=?
+            WHERE m.source_id=? AND v.image_id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}""",
+        (entry.digest, tag_id, entry.id, *SOURCE_ARGS),
+    ).fetchone()
+    if row is None:
+        raise ValueError("La etiqueta de anime ya no está disponible en esa imagen.")
+    series = series_by_id(conn, row[0])
+    if series is None:
+        raise ValueError("El anime ya no está disponible.")
+    return series
+
+
+def label_assignment_conflicts(conn, entries, series):
+    picked = {entry.id: entry.digest for entry in entries}
+    ids = json.dumps(tuple(picked))
+    rows = conn.execute(
+        f"""SELECT id,sha256,image_type FROM images i
+            WHERE {ACTIVE_IMAGES} AND {SOURCE_SCOPE} AND id IN (SELECT value FROM json_each(?))""",
+        (*SOURCE_ARGS, ids),
+    ).fetchall()
+    if not rows or {row["id"]: row["sha256"] for row in rows} != picked:
+        raise ValueError("La selección cambió. Vuelve a seleccionar las imágenes.")
+    if any(row["image_type"] == REAL_LIFE for row in rows):
+        raise ValueError("La selección incluye imágenes de Vida real. Selecciona solo Arte digital o Sin clasificar.")
+    return tuple(tuple(row) for row in conn.execute(
+        """WITH selected AS (SELECT value AS id FROM json_each(?)),
+           previous AS (
+               SELECT a.image_id, m.canonical_id FROM selected s
+               JOIN images i ON i.id=s.id
+               JOIN organization_assignments a ON a.image_id=i.id AND a.digest=i.sha256
+               JOIN organization_anime_map m ON m.source_id=a.tag_id
+               UNION
+               SELECT v.image_id,m.canonical_id FROM selected s JOIN visible_tags v ON v.image_id=s.id
+               JOIN organization_anime_map m ON m.source_id=v.tag_id WHERE v.source='manual'
+           )
+           SELECT image_id,canonical_id FROM previous WHERE canonical_id!=? ORDER BY image_id,canonical_id""",
+        (ids, series.id),
+    ))
+
+
+def assign(conn, entries, series, *, label_origin=None, reviewed_conflicts=()):
     invalid, _ = verify_entries(conn, entries)
     if not entries or invalid:
         raise ValueError("La selección contiene imágenes que ya no están disponibles.")
     with conn:
+        if label_origin is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            if series_for_image_label(conn, *label_origin).id != series.id:
+                raise ValueError("Cambió el anime asociado a la etiqueta. Vuelve a elegirla.")
+            if label_assignment_conflicts(conn, entries, series) != reviewed_conflicts:
+                raise ValueError("Las confirmaciones cambiaron. Vuelve a revisar la selección.")
         tag = conn.execute("SELECT name FROM tags WHERE id=? AND kind='anime'", (series.id,)).fetchone()
         if tag is None:
             raise ValueError("El anime ya no está disponible.")
@@ -543,6 +593,8 @@ def assign(conn, entries, series):
                 """UPDATE organization_review SET state=0,tag_id=?,approved=1,excluded=0
                    WHERE image_id=? AND digest=?""", (series.id, entry.id, entry.digest),
             )
+        if label_origin is not None:
+            rebuild_reviews(conn, [entry.id for entry in entries])
 
 
 def undo_classification(conn):

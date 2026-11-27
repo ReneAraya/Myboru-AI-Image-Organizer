@@ -9,15 +9,16 @@ from PIL import Image
 from animelibrary import locations, organization
 from animelibrary.ai_jobs import latest_session
 from animelibrary.ai_model import AiOptions, Bundle
-from animelibrary.analysis_jobs import AnalysisJob
+from animelibrary.analysis_jobs import AnalysisJob, count_unclassified
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.general_labels import PROMPTS, SOURCE, accepted_labels
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, image_label_names, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import Query, page
-from animelibrary.siglip import ImageTypeDecision, METHOD, PREVIOUS_METHOD
-from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, labels_for
+from animelibrary.siglip import ImageTypeDecision, METHOD, PRIOR_METHODS
+from animelibrary.siglip_assets import MODEL_ID, MODEL_REVISION
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
 from animelibrary.tagging import TagSuggestion
 
 
@@ -50,7 +51,7 @@ class AnalysisTests(unittest.TestCase):
         self.ids = {row["name"]: row["id"] for row in self.conn.execute("SELECT id,name FROM images")}
         self.originals = {path: path.read_bytes() for folder in (self.source, self.destination) for path in folder.iterdir()}
 
-    def run_analysis(self, source=PIXAI_SOURCE, *, selection=None, force=False, cancel=False, missing=False):
+    def run_analysis(self, source=PIXAI_SOURCE, *, selection=None, force=False, cancel=False, missing=False, retry_limit=None):
         calls, progress, log = [], [], []
         conn = self.conn
 
@@ -102,7 +103,7 @@ class AnalysisTests(unittest.TestCase):
         job = AnalysisJob(
             conn, control, progress.append, log.append, options=AiOptions(model=source),
             bundle=None if missing else Bundle(self.paths.models, "local", source), make_siglip=Classifier,
-            make_specialist=Specialist, selection=selection, force=force,
+            make_specialist=Specialist, selection=selection, force=force, retry_limit=retry_limit,
         )
         return job.run(job.prepare()), calls, progress, log
 
@@ -148,17 +149,60 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual((empty.status, calls), ("empty", []))
         self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
 
+    def test_bounded_retry_includes_cached_reviews_and_excludes_manual_decisions(self):
+        self.index(("foto.png", "anime.png", "dudosa.png", "manual.png"))
+        set_image_type(self.conn, (self.ids["manual.png"],), UNCLASSIFIED)
+        with self.conn:
+            for index, name in enumerate(("anime.png", "dudosa.png", "foto.png"), 1):
+                self.conn.execute(
+                    """INSERT INTO image_type_predictions(image_id,digest,model,revision,method,
+                                                         image_type,device,status,analyzed_at)
+                       SELECT id,sha256,?,?,?,'unclassified','CPU','review',? FROM images WHERE id=?""",
+                    (MODEL_ID, MODEL_REVISION, PRIOR_METHODS[-1], f"2000-01-0{index}", self.ids[name]),
+                )
+            tag = ensure_tag(self.conn, "visual", "previa")
+            self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,.8)", (self.ids["anime.png"], tag, PIXAI_SOURCE))
+        selected = (self.ids["foto.png"], self.ids["manual.png"])
+        self.assertEqual(count_unclassified(self.conn, selected, 10), 1)
+        photo, calls, _, _ = self.run_analysis(selection=selected, retry_limit=1)
+        self.assertIn(("siglip", "foto.png", True, True), calls)
+        self.assertEqual((photo.total, photo.typed, photo.general, photo.specialized), (1, 1, 1, 0))
+
+        art, calls, _, _ = self.run_analysis(retry_limit=1)
+        self.assertEqual((art.total, art.typed, art.specialized), (1, 1, 0))
+        self.assertIn(("siglip", "anime.png", True, True), calls)
+        self.assertNotIn(("especialista abierto", PIXAI_SOURCE), calls)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM image_tags WHERE image_id=? AND source=?", (self.ids["anime.png"], PIXAI_SOURCE)
+        ).fetchone()[0], 1)
+
+        ambiguous, _, _, log = self.run_analysis(retry_limit=1)
+        self.assertEqual((ambiguous.total, ambiguous.review), (1, 1))
+        self.assertTrue(any("dudosa.png" in line for line in log))
+        prediction = self.conn.execute("SELECT method,status,message FROM image_type_predictions WHERE image_id=?",
+                                       (self.ids["dudosa.png"],)).fetchone()
+        self.assertEqual(tuple(prediction[:2]), (METHOD, "review"))
+        self.assertTrue(prediction["message"])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM image_type_history WHERE method=?", (PRIOR_METHODS[-1],)
+        ).fetchone()[0], 3)
+        self.assertEqual(self.conn.execute(
+            "SELECT image_type_source FROM images WHERE id=?", (self.ids["manual.png"],)
+        ).fetchone()[0], "manual")
+        self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
+
     def test_new_rule_revisits_old_abstentions_and_keeps_accepted_types(self):
         self.index(("foto.png", "dudosa.png"))
         self.run_analysis()
+        previous = PRIOR_METHODS[-1]
         with self.conn:
-            self.conn.execute("UPDATE image_type_predictions SET method=?", (PREVIOUS_METHOD,))
+            self.conn.execute("UPDATE image_type_predictions SET method=?", (previous,))
         result, calls, _, _ = self.run_analysis()
         self.assertEqual((result.total, result.typed, result.review), (1, 1, 1))
         self.assertIn(("siglip", "dudosa.png", True, True), calls)
         self.assertNotIn(("siglip", "foto.png", True, True), calls)
         saved_methods = dict(self.conn.execute("SELECT image_id, method FROM image_type_predictions"))
-        self.assertEqual(saved_methods, {self.ids["foto.png"]: PREVIOUS_METHOD, self.ids["dudosa.png"]: METHOD})
+        self.assertEqual(saved_methods, {self.ids["foto.png"]: previous, self.ids["dudosa.png"]: METHOD})
 
     def test_cancel_keeps_work_for_next_run_and_missing_art_is_reported(self):
         self.index(("anime.png", "foto.png"))

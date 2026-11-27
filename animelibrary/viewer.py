@@ -92,7 +92,7 @@ class Viewer(QWidget):
     remove_search_tag = Signal(str)
     context_at = Signal(object)
 
-    def __init__(self, database, pool, *, content_rating=False):
+    def __init__(self, database, pool, *, content_rating=False, anime_assignment=False):
         super().__init__()
         self.pool = pool
         self.entry = None
@@ -162,7 +162,7 @@ class Viewer(QWidget):
         split.setStretchFactor(1, 0)
         split.setCollapsible(1, False)
         layout.addWidget(split, 1)
-        self.label_bar = ImageLabelBar()
+        self.label_bar = ImageLabelBar(anime_assignment=anime_assignment)
         self.editor.presentation_changed.connect(self.label_bar.set_entry)
         layout.addWidget(self.label_bar)
 
