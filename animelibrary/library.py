@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .analysis_store import VISUAL_REVIEW_NEEDED
 from .content_rating import CONTENT_PREDICATES
+from .face_store import confirmed_names
 from .image_types import UNCLASSIFIED, image_label_names, type_filter
 from .locations import ACTIVE_IMAGES
 from .tagging import normalized_tag
@@ -76,8 +77,11 @@ def _entry(row: sqlite3.Row) -> ImageEntry:
 
 def _entries_with_labels(conn, rows):
     entries = tuple(map(_entry, rows))
-    labels = display_labels_for_images(conn, tuple(entry.id for entry in entries))
-    return tuple(entry.with_labels(labels.get(entry.id, ())) for entry in entries)
+    ids = tuple(entry.id for entry in entries)
+    labels = display_labels_for_images(conn, ids)
+    people = confirmed_names(conn, ids)
+    return tuple(replace(entry.with_labels(labels.get(entry.id, ())), confirmed_people=people.get(entry.id, ()))
+                 for entry in entries)
 
 
 def search_key(token: str) -> tuple[bool, str | None, str]:

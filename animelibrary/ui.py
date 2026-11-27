@@ -18,6 +18,7 @@ from .catalog_admin_ui import CatalogDataPane
 from .branding import APP_NAME, application_icon
 from .config import AppPaths
 from .database import RESUMABLE, connect
+from .face_ui import FacePane
 from .file_ui import FileActions
 from .files import path_key
 from .locations_ui import LocationsPane
@@ -123,6 +124,10 @@ class MainWindow(QMainWindow):
         self.analysis.changed.connect(self._image_types_changed)
         self.analysis.idle.connect(self._close_when_idle)
         self.tags.add_analysis(self.analysis)
+        self.faces = FacePane(paths, self._can_classify_types, self._maintenance_selection,
+                              self.ai_settings.notify_completion)
+        self.faces.idle.connect(self._close_when_idle)
+        self.tags.analysis_tabs.insertTab(1, self.faces, "Rostros")
         self.profile_settings = ProfilePane(
             paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
         )
@@ -168,7 +173,7 @@ class MainWindow(QMainWindow):
         self.file_actions.idle.connect(self._close_when_idle)
         self.tags.can_start = lambda: not (
             self._maintenance_active or self.type_classification.busy() or self.analysis.worker or self.file_actions.active
-            or self.ai_settings.testing or self.locations.editing or self.organization.writing
+            or self.faces.busy() or self.ai_settings.testing or self.locations.editing or self.organization.writing
         )
         self.ai_settings.can_test = lambda: not (
             self._closing or self._maintenance_active or self._analysis_busy() or self.file_actions.active
@@ -241,7 +246,7 @@ class MainWindow(QMainWindow):
         self.analysis.refresh_models()
 
     def _analysis_busy(self):
-        return bool(self.analysis.worker or self.tags.worker or self.type_classification.busy())
+        return bool(self.analysis.worker or self.tags.worker or self.type_classification.busy() or self.faces.busy())
 
     def _can_classify_types(self):
         return not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
@@ -683,6 +688,7 @@ class MainWindow(QMainWindow):
             self.locations.stop()
             self.tags.stop()
             self.analysis.stop()
+            self.faces.stop()
             self.type_classification.stop()
             self.file_actions.stop()
             self.organization.stop()

@@ -6,6 +6,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
+from .face_store import confirmed_names
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
@@ -482,11 +483,11 @@ def view_totals(conn, *, active_tag=None, content_tag=None, image_types=()):
     ).fetchone())
 
 
-def _proposal(conn, row, root, labels=()):
+def _proposal(conn, row, root, labels=(), people=()):
     origin = Path(row["path"])
     entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
                        row["format"], row["sha256"], row["id"], row["availability"], row["location_id"],
-                       row["image_type"]).with_labels(labels)
+                       row["image_type"], confirmed_people=people).with_labels(labels)
     anime = Series(row["tag_id"], anime_name(row["series"]), row["folder"]) if row["tag_id"] is not None else None
     targets = root / anime.folder / entry.name if root and anime and anime.folder else None
     issue = ""
@@ -531,8 +532,12 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, c
         query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
         rows = conn.execute(query + where + " ORDER BY i.id LIMIT ? OFFSET ?",
                             (*args, size, index * size)).fetchall()
-        labels = display_labels_for_images(conn, tuple(row["id"] for row in rows))
-    return tuple(_proposal(conn, row, root, labels.get(row["id"], ())) for row in rows), total, index
+        ids = tuple(row["id"] for row in rows)
+        labels = display_labels_for_images(conn, ids)
+        people = confirmed_names(conn, ids)
+    proposals = tuple(_proposal(conn, row, root, labels.get(row["id"], ()), people.get(row["id"], ()))
+                      for row in rows)
+    return proposals, total, index
 
 
 def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False):
@@ -541,7 +546,9 @@ def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content
     query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
     row = conn.execute(query + where + " AND i.id=?", (*args, image_id)).fetchone()
     if row is not None:
-        return _proposal(conn, row, root, display_labels_for_images(conn, (image_id,)).get(image_id, ()))
+        labels = display_labels_for_images(conn, (image_id,)).get(image_id, ())
+        people = confirmed_names(conn, (image_id,)).get(image_id, ())
+        return _proposal(conn, row, root, labels, people)
     return None
 
 
@@ -553,7 +560,10 @@ def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, cont
     row = conn.execute(query + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
                        (*args, image_id)).fetchone()
     if row is not None:
-        return _proposal(conn, row, root, display_labels_for_images(conn, (row["id"],)).get(row["id"], ()))
+        identifier = row["id"]
+        labels = display_labels_for_images(conn, (identifier,)).get(identifier, ())
+        people = confirmed_names(conn, (identifier,)).get(identifier, ())
+        return _proposal(conn, row, root, labels, people)
     return None
 
 
