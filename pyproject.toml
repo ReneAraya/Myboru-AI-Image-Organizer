@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "animelibrary"
-version = "0.3.3.1.8"
+version = "0.3.3.1.9"
 description = "Myboru – AI Image Organizer para Windows"
 requires-python = ">=3.14"
 dependencies = [

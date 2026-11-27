@@ -47,6 +47,18 @@ PROMPTS = {
               "an abstract image without a clear photographic or illustrated medium"),
     "mixed": ("a side-by-side collage containing a real photograph and a cartoon illustration",
               "a composite image with a photographic panel next to a hand-drawn or digital artwork panel"),
+    "photo_cosplay": ("a camera photograph of a real person cosplaying a fictional character",
+                      "a photograph of a human cosplayer posing in a character costume in the real world"),
+    "photo_costume_wig": ("a camera photograph of a real person wearing a character costume and a wig",
+                          "a photographic portrait of a human cosplayer wearing a costume wig"),
+    "photo_cosplay_makeup": ("a photographic portrait of a real cosplayer wearing makeup and a costume",
+                             "a camera photo of a real person with theatrical character makeup and a cosplay outfit"),
+    "photo_cosplay_convention": ("a documentary photograph of a real cosplayer at an anime convention",
+                                 "a camera photo of people dressed in character costumes at a cosplay event"),
+    "photo_fictional_costume": ("a camera photograph of a real person dressed as a fictional character",
+                                "a real-life photograph of a person in a costume inspired by an imaginary character"),
+    "photo_stylized_color": ("a camera photograph of the real world with stylized colors or heavy color grading",
+                             "a real camera photograph digitally edited to have dramatic stylized colors"),
 }
 CATEGORY = {
     "photo": "photo", "photo_people": "photo", "photo_formal": "photo", "photo_group": "photo",
@@ -55,6 +67,8 @@ CATEGORY = {
     "document": "document", "anime": "anime", "drawing": "drawing",
     "render": "render", "render_character": "render", "render_realistic": "render",
     "screen": "screen", "other": "other", "mixed": "other",
+    "photo_cosplay": "photo", "photo_costume_wig": "photo", "photo_cosplay_makeup": "photo",
+    "photo_cosplay_convention": "photo", "photo_fictional_costume": "photo", "photo_stylized_color": "photo",
 }
 CATEGORY_TYPE = {
     "photo": REAL_LIFE, "anime": DIGITAL_ART, "drawing": DIGITAL_ART,
@@ -69,8 +83,9 @@ DRAWING_PROMPTS = {
     "illustration": ("a finished color illustration", "a polished illustration with painted color and shading"),
     "sketch": ("a sketch or monochrome line drawing", "a pencil sketch or ink drawing made mostly of lines"),
 }
-METHOD = "myboru-siglip2-prompts-v4"
-PRIOR_METHODS = ("myboru-siglip2-prompts-v1", "myboru-siglip2-prompts-v2", "myboru-siglip2-prompts-v3")
+METHOD = "myboru-siglip2-prompts-v5"
+PRIOR_METHODS = ("myboru-siglip2-prompts-v1", "myboru-siglip2-prompts-v2",
+                 "myboru-siglip2-prompts-v3", "myboru-siglip2-prompts-v4")
 MIN_MEAN_LOGIT = -8.0
 MIN_MARGIN = 1.25
 LOOKALIKE_MARGIN = 2.5

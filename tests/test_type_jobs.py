@@ -63,6 +63,25 @@ class TypeDecisionTests(unittest.TestCase):
         ):
             self.assertEqual(image_type_decision(scores_needing_review).image_type, UNCLASSIFIED)
 
+    def test_cosplay_descriptions_follow_the_same_visual_evidence_rules(self):
+        base = dict.fromkeys(PROMPTS, (-16.0, -16.0))
+        cosplay = image_type_decision(base | {
+            "photo_cosplay_convention": (-1.8, -.6), "anime": (-9.7, -11.1),
+        })
+        self.assertEqual((cosplay.image_type, cosplay.category), (REAL_LIFE, "photo"))
+        cases = (
+            ({"photo_costume_wig": (-4.5, -11.5), "anime": (-10.5, -3.0)},
+             UNCLASSIFIED, "type_disagreement"),
+            ({"photo_cosplay_makeup": (-8.5, -8.7), "anime": (-7.2, -6.8)}, DIGITAL_ART, None),
+            ({"photo_fictional_costume": (-6.1, -6.3), "render_realistic": (-4.2, -4.4)},
+             UNCLASSIFIED, "render_photo"),
+            ({"anime": (-10.46, -9.57)}, UNCLASSIFIED, "weak_evidence"),
+        )
+        for changed, kind, reason in cases:
+            with self.subTest(scores=changed):
+                result = image_type_decision(base | changed)
+                self.assertEqual((result.image_type, result.reason), (kind, reason))
+
     def test_only_weak_photographs_can_be_corroborated_without_stretching(self):
         base = dict.fromkeys(PROMPTS, (-12.0, -12.0))
         weak = image_type_decision(base | {"photo": (-8.2, -8.3), "screen": (-9.2, -16.0)})
