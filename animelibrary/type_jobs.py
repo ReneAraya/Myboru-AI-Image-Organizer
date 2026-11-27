@@ -33,6 +33,44 @@ def count_candidates(conn, selection=None):
     return conn.execute(f"SELECT count(*) FROM images i WHERE {where}", values).fetchone()[0]
 
 
+def save_type_result(conn, row, decision, error, device):
+    status = "error" if error else "review" if decision.image_type == UNCLASSIFIED else "classified"
+    kind = decision.image_type if decision is not None else UNCLASSIFIED
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        current = conn.execute(
+            f"SELECT 1 FROM images i WHERE {AVAILABLE} AND i.id=? AND i.sha256=?",
+            (row["id"], row["sha256"]),
+        ).fetchone()
+        if current is None:
+            return False
+        # Keep an earlier valid result if explicit reanalysis fails for this file.
+        prior = error and conn.execute(
+            "SELECT 1 FROM image_type_predictions WHERE image_id=? AND digest=? AND status!='error'",
+            (row["id"], row["sha256"]),
+        ).fetchone()
+        if not prior:
+            conn.execute(
+                """INSERT INTO image_type_predictions(
+                       image_id,digest,model,revision,method,image_type,category,scores,score,margin,device,status,message
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(image_id) DO UPDATE SET
+                       digest=excluded.digest, model=excluded.model, revision=excluded.revision,
+                       method=excluded.method, image_type=excluded.image_type, category=excluded.category,
+                       scores=excluded.scores, score=excluded.score, margin=excluded.margin,
+                       device=excluded.device, status=excluded.status, message=excluded.message,
+                       analyzed_at=CURRENT_TIMESTAMP""",
+                (row["id"], row["sha256"], MODEL_ID, MODEL_REVISION, METHOD, kind,
+                 decision.category if decision else None,
+                 json.dumps(decision.scores, allow_nan=False) if decision else None,
+                 decision.score if decision else None, decision.margin if decision else None,
+                 device, status, error),
+            )
+        if not error:
+            conn.execute("UPDATE images SET image_type=?, image_type_source=NULL WHERE id=?", (kind, row["id"]))
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class TypeProgress:
     total: int
@@ -49,43 +87,6 @@ class TypeJob:
     def __init__(self, conn, selection, control, make_model, report, log):
         self.conn, self.selection, self.control = conn, selection, control
         self.make_model, self.report, self.log = make_model, report, log
-
-    def _save(self, row, decision, error, device):
-        status = "error" if error else "review" if decision.image_type == UNCLASSIFIED else "classified"
-        kind = decision.image_type if decision is not None else UNCLASSIFIED
-        self.conn.execute("BEGIN IMMEDIATE")
-        with self.conn:
-            current = self.conn.execute(
-                f"SELECT 1 FROM images i WHERE {AVAILABLE} AND i.id=? AND i.sha256=?",
-                (row["id"], row["sha256"]),
-            ).fetchone()
-            if current is None:
-                return False
-            # Keep an earlier valid result if explicit reanalysis fails for this file.
-            prior = error and self.conn.execute(
-                "SELECT 1 FROM image_type_predictions WHERE image_id=? AND digest=? AND status!='error'",
-                (row["id"], row["sha256"]),
-            ).fetchone()
-            if not prior:
-                self.conn.execute(
-                    """INSERT INTO image_type_predictions(
-                           image_id,digest,model,revision,method,image_type,category,scores,score,margin,device,status,message
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(image_id) DO UPDATE SET
-                           digest=excluded.digest, model=excluded.model, revision=excluded.revision,
-                           method=excluded.method, image_type=excluded.image_type, category=excluded.category,
-                           scores=excluded.scores, score=excluded.score, margin=excluded.margin,
-                           device=excluded.device, status=excluded.status, message=excluded.message,
-                           analyzed_at=CURRENT_TIMESTAMP""",
-                    (row["id"], row["sha256"], MODEL_ID, MODEL_REVISION, METHOD, kind,
-                     decision.category if decision else None,
-                     json.dumps(decision.scores, allow_nan=False) if decision else None,
-                     decision.score if decision else None, decision.margin if decision else None,
-                     device, status, error),
-                )
-            if not error:
-                self.conn.execute("UPDATE images SET image_type=?, image_type_source=NULL WHERE id=?", (kind, row["id"]))
-        return True
 
     def run(self):
         where, values = _scope(self.selection)
@@ -127,7 +128,7 @@ class TypeJob:
                     if model.fallback and model.fallback != fallback:
                         fallback = model.fallback
                         self.log(fallback)
-                    if not self._save(row, decision, error, model.device):
+                    if not save_type_result(self.conn, row, decision, error, model.device):
                         error = "Cambió la imagen o su clasificación manual."
                     kind = decision.image_type if not error else None
                     if error:

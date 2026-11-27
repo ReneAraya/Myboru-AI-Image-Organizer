@@ -1,12 +1,13 @@
 """Local zero-shot image-type scoring; logits are not calibrated probabilities."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 
 from .ai_model import ModelUnavailable
 from .files import open_original, quick_record, require_plain_directory, signature
+from .general_labels import PROMPTS as GENERAL_PROMPTS
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .raster import reduced_image
 
@@ -32,8 +33,12 @@ CATEGORY_TYPE = {
     "render": DIGITAL_ART, "document": REAL_LIFE,
 }
 CATEGORY_TITLES = {
-    "photo": "Fotografía", "anime": "Anime o dibujo 2D", "drawing": "Ilustración digital",
-    "render": "Render 3D", "document": "Documento físico",
+    "photo": "Fotografía", "anime": "Anime 2D", "drawing": "Ilustración o dibujo",
+    "render": "Render 3D", "document": "Documento físico", "illustration": "Ilustración", "sketch": "Dibujo",
+}
+DRAWING_PROMPTS = {
+    "illustration": ("a finished color illustration", "a polished illustration with painted color and shading"),
+    "sketch": ("a sketch or monochrome line drawing", "a pencil sketch or ink drawing made mostly of lines"),
 }
 METHOD = "myboru-siglip2-prompts-v1"
 # Pilot cutoff: weakest accepted mean -7.67; clear margins >=1.47; mixed collage margin 1.15.
@@ -109,7 +114,7 @@ class SiglipModel:
             self.model = TransformersSiglipModel(config)
         self.model.load_state_dict(load_file(assets["model.safetensors"], device="cpu"), strict=True, assign=True)
         self.model.eval()
-        self.text = None
+        self.text = self.general_text = self.drawing_text = None
         try:
             if device == "auto" and torch.cuda.is_available():
                 try:
@@ -125,7 +130,10 @@ class SiglipModel:
     def _prepare(self, target):
         self.model.to(target)
         self.device = "CUDA" if target == "cuda" else "CPU"
-        texts = [text for pair in PROMPTS.values() for text in pair]
+        self.text = self._encode_text(PROMPTS, target)
+
+    def _encode_text(self, prompts, target):
+        texts = [text for pair in prompts.values() for text in pair]
         inputs = self.processor(
             text=texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt",
         ).to(target)
@@ -133,44 +141,80 @@ class SiglipModel:
             features = self.model.get_text_features(
                 input_ids=inputs.input_ids, attention_mask=inputs.get("attention_mask"),
             )
-            self.text = self.torch.nn.functional.normalize(features, dim=-1)
+            return self.torch.nn.functional.normalize(features, dim=-1)
 
     def _fallback(self, error):
         self.fallback = f"CUDA no pudo continuar. Se usará CPU. {error}"
-        self.text = None
+        self.text = self.general_text = self.drawing_text = None
         self.model.to("cpu")
         self.torch.cuda.empty_cache()
         self._prepare("cpu")
 
-    def _score(self, image):
-        target = "cuda" if self.device == "CUDA" else "cpu"
+    def _embedding(self, image, target):
         inputs = self.processor(images=image, return_tensors="pt").to(target)
-        with self.torch.inference_mode():
-            embedding = self.torch.nn.functional.normalize(self.model.get_image_features(**inputs), dim=-1)
-            logits = (embedding @ self.text.T) * self.model.logit_scale.exp() + self.model.logit_bias
-            values = logits[0].float().cpu().tolist()
-        return {category: tuple(values[2 * index:2 * index + 2]) for index, category in enumerate(PROMPTS)}
+        return self.torch.nn.functional.normalize(self.model.get_image_features(**inputs), dim=-1)
 
-    def score(self, path, expected):
+    def _logits(self, embedding, text, prompts):
+        logits = (embedding @ text.T) * self.model.logit_scale.exp() + self.model.logit_bias
+        values = logits[0].float().cpu().tolist()
+        return {label: tuple(values[2 * index:2 * index + 2]) for index, label in enumerate(prompts)}
+
+    @property
+    def target(self):
+        return "cuda" if self.device == "CUDA" else "cpu"
+
+    def _score(self, image):
+        with self.torch.inference_mode():
+            return self._logits(self._embedding(image, self.target), self.text, PROMPTS)
+
+    def _analyze(self, image, classify, tag_real):
+        with self.torch.inference_mode():
+            embedding = self._embedding(image, self.target)
+            decision = image_type_decision(self._logits(embedding, self.text, PROMPTS)) if classify else None
+            if decision is not None and decision.image_type == DIGITAL_ART and decision.category == "drawing":
+                decision = self._refine_drawing(embedding, decision)
+            scores = None
+            if tag_real and (decision is None or decision.image_type == REAL_LIFE):
+                if self.general_text is None:
+                    self.general_text = self._encode_text(GENERAL_PROMPTS, self.target)
+                scores = self._logits(embedding, self.general_text, GENERAL_PROMPTS)
+            return decision, scores
+
+    def _refine_drawing(self, embedding, decision):
+        if self.drawing_text is None:
+            self.drawing_text = self._encode_text(DRAWING_PROMPTS, self.target)
+        scores = self._logits(embedding, self.drawing_text, DRAWING_PROMPTS)
+        top, second = sorted(scores, key=lambda category: sum(scores[category]), reverse=True)
+        if all(best - other >= MIN_MARGIN for best, other in zip(scores[top], scores[second])):
+            decision = replace(decision, category=top)
+        return replace(decision, scores={**decision.scores, **scores})
+
+    def _read_and_score(self, path, expected, score):
         with open_original(path) as (stream, record):
             if signature(record) != expected:
                 raise ValueError("La imagen cambió desde el escaneo.")
             with reduced_image(stream, record.size, (512, 512)) as raster, raster.convert("RGB") as image:
                 try:
-                    scores = self._score(image)
+                    scores = score(image)
                 except (RuntimeError, OSError) as error:
                     if self.device != "CUDA":
                         raise
                     self._fallback(error)
-                    scores = self._score(image)
+                    scores = score(image)
             if signature(quick_record(path)) != expected:
                 raise ValueError("La imagen cambió durante el análisis.")
             return scores
 
+    def score(self, path, expected):
+        return self._read_and_score(path, expected, self._score)
+
     def predict(self, path, expected):
         return image_type_decision(self.score(path, expected))
 
+    def analyze(self, path, expected, *, classify, tag_real):
+        return self._read_and_score(path, expected, lambda image: self._analyze(image, classify, tag_real))
+
     def close(self):
-        self.model = self.text = None
+        self.model = self.text = self.general_text = self.drawing_text = None
         if self.torch.cuda.is_initialized():
             self.torch.cuda.empty_cache()

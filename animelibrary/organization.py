@@ -10,7 +10,7 @@ from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
 from .image_types import ANIME_TYPES, type_filter
-from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, ensure_tag
+from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
 from .tagging import normalized_tag
 
 
@@ -411,11 +411,11 @@ def _filters(state, location="source", *, active_tag=None, navigation=False, ima
     return where, args
 
 
-def _proposal(conn, row, root):
+def _proposal(conn, row, root, labels=()):
     origin = Path(row["path"])
     entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
                        row["format"], row["sha256"], row["id"], row["availability"], row["location_id"],
-                       row["image_type"])
+                       row["image_type"], labels)
     anime = Series(row["tag_id"], anime_name(row["series"]), row["folder"]) if row["tag_id"] is not None else None
     targets = root / anime.folder / entry.name if root and anime and anime.folder else None
     issue = ""
@@ -458,13 +458,16 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, s
         index = min(max(index, 0), max(0, (total - 1) // size))
         rows = conn.execute(BASE + where + " ORDER BY i.id LIMIT ? OFFSET ?",
                             (*args, size, index * size)).fetchall()
-    return tuple(_proposal(conn, row, root) for row in rows), total, index
+        labels = display_labels_for_images(conn, tuple(row["id"] for row in rows))
+    return tuple(_proposal(conn, row, root, labels.get(row["id"], ())) for row in rows), total, index
 
 
 def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, image_types=()):
     where, args = _filters(state, active_tag=active_tag, navigation=True, image_types=image_types)
     row = conn.execute(BASE + where + " AND i.id=?", (*args, image_id)).fetchone()
-    return _proposal(conn, row, root) if row else None
+    if row is not None:
+        return _proposal(conn, row, root, display_labels_for_images(conn, (image_id,)).get(image_id, ()))
+    return None
 
 
 def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, image_types=()):
@@ -472,7 +475,9 @@ def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, imag
     comparison, direction = (">", "ASC") if forward else ("<", "DESC")
     row = conn.execute(BASE + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
                        (*args, image_id)).fetchone()
-    return _proposal(conn, row, root) if row else None
+    if row is not None:
+        return _proposal(conn, row, root, display_labels_for_images(conn, (row["id"],)).get(row["id"], ()))
+    return None
 
 
 def characters(conn, image_id):

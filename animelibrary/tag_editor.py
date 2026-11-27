@@ -10,7 +10,10 @@ from PySide6.QtWidgets import (
 
 from .content_rating import LEVELS, rating_for, set_rating
 from .database import connect
+from .general_labels import SOURCE as GENERAL_SOURCE
+from .image_types import TYPE_TAG_KEYS, image_label_names
 from .library_widgets import tag_button
+from .siglip import CATEGORY_TITLES
 from .tagging import normalized_tag
 from .tag_store import (
     KIND_NAMES, MODEL_NAMES, confirm_label, edit_label, labels_for, needs_review, remove_label, set_review,
@@ -126,6 +129,16 @@ class TagEditor(QWidget):
         self.entry = entry
         self._refresh()
 
+    def _add_read_only_label(self, text, object_name, detail=""):
+        badge = QLabel(text)
+        badge.setObjectName(object_name)
+        badge.setTextFormat(Qt.TextFormat.PlainText)
+        badge.setToolTip(detail)
+        item = QListWidgetItem(text)
+        item.setSizeHint(badge.sizeHint())
+        self.labels.addItem(item)
+        self.labels.setItemWidget(item, badge)
+
     def _refresh(self):
         self.labels.clear()
         self.buttons.clear()
@@ -134,11 +147,24 @@ class TagEditor(QWidget):
         if self.entry is not None:
             try:
                 with closing(connect(self.database)) as conn:
+                    image_type = conn.execute(
+                        """SELECT i.image_type,p.category FROM images i LEFT JOIN image_type_predictions p
+                           ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
+                              AND p.status='classified' AND i.image_type_source IS NOT 'manual'
+                           WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
+                    ).fetchone()
+                    kind, category = image_type if image_type is not None else (self.entry.image_type, None)
                     entries = labels_for(conn, self.entry.id)
                     self.pending = needs_review(conn, self.entry.id)
                     if self.content_rating:
                         rating = rating_for(conn, self.entry.id)
+                kind_title, *people = image_label_names(kind, (), confirmed_people=self.entry.confirmed_people)
+                self._add_read_only_label(kind_title, "imageTypeBadge", CATEGORY_TITLES.get(category, ""))
+                for name in people:
+                    self._add_read_only_label(name, "confirmedPersonLabel")
                 for label in entries:
+                    if normalized_tag(label.name) in TYPE_TAG_KEYS:
+                        continue
                     row = QWidget()
                     line = QHBoxLayout(row)
                     line.setContentsMargins(1, 1, 1, 1)
@@ -146,7 +172,8 @@ class TagEditor(QWidget):
                     button = tag_button(label.name if len(label.name) <= 28 else label.name[:26] + "…")
                     button.setCheckable(True)
                     button.setAccessibleName(f"Buscar {label.name}")
-                    sources = [MODEL_NAMES.get(source, source) for source, _, _, _ in label.origins]
+                    sources = ["SigLIP 2 · Etiqueta general" if source == GENERAL_SOURCE else MODEL_NAMES.get(source, source)
+                               for source, _, _, _ in label.origins]
                     if label.manual:
                         sources.insert(0, "Confirmada")
                     button.setToolTip("\n".join([label.name, KIND_NAMES[label.kind], *sources]))

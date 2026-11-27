@@ -4,24 +4,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
+from .analysis_store import activate_specialist, archive_specialist, record_labels
 from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
 from .database import IDENTITY_FIELDS
+from .image_types import TYPE_TAG_KEYS
 from .indexer import ScanCancelled, ScanControl
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
 from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
-from .tagging import TagSuggestion
+from .tagging import TagSuggestion, normalized_tag
 from .type_jobs import count_candidates
 
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
 SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
 
-PENDING = """i.present = 1 AND i.sha256 IS NOT NULL AND i.image_type='digital_art'
+ART_ELIGIBLE = """i.present = 1 AND i.sha256 IS NOT NULL AND i.image_type='digital_art'
 AND i.location_detached=0
 AND (i.location_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM location_configuration WHERE imported=1))
-AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=i.location_id AND (l.status!='available' OR l.role='retired'))
+AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=i.location_id AND (l.status!='available' OR l.role='retired'))"""
+
+PENDING = ART_ELIGIBLE + """
 AND NOT EXISTS (
     SELECT 1 FROM {table} f WHERE f.image_id = i.id AND f.digest = i.sha256
     AND f.model_key = ? AND f.state = 'done'
@@ -51,7 +55,7 @@ class InferenceJob:
     def __init__(
         self, conn: sqlite3.Connection, options: AiOptions, bundle: Bundle, control: ScanControl,
         report: Callable[[InferenceProgress], None], log: Callable[[str], None],
-        model_factory=WdModel, *, ratings_only=False, selection=None,
+        model_factory=WdModel, *, ratings_only=False, selection=None, analysis_scope=False, force=False,
     ):
         self.conn = conn
         self.options = options
@@ -66,7 +70,10 @@ class InferenceJob:
         self.table = INFERENCE_TABLES[self.source]
         self.ratings_only = ratings_only
         self.reanalysis = selection is not None
+        self.analysis_scope = analysis_scope
         self.session_source = RATING_SESSION if ratings_only else self.source
+        if self.analysis_scope:
+            self.session_source = f"{self.source}:unified"
         if self.reanalysis:
             if self.source != PIXAI_SOURCE or ratings_only or not selection:
                 raise ValueError("El reanálisis requiere una selección y PixAI v1.0.")
@@ -87,6 +94,12 @@ class InferenceJob:
         else:
             self.pending = PENDING.format(table=self.table)
             self.pending_args = (self.key,)
+            if analysis_scope:
+                if force:
+                    self.pending, self.pending_args = ART_ELIGIBLE, ()
+                self.pending += f""" AND {ACTIVE_IMAGES} AND EXISTS (
+                    SELECT 1 FROM analysis_scope s WHERE s.id=i.id AND s.digest=i.sha256 AND s.failed=0
+                )"""
         self.device = ""
         self.pending_types = 0
 
@@ -144,6 +157,8 @@ class InferenceJob:
 
     def _save_labels(self, image_id, labels):
         for label in labels:
+            if label.kind == "visual" and normalized_tag(label.name) in TYPE_TAG_KEYS:
+                continue
             lookup = ensure_tag if is_rating_prediction(label) else resolve_tag
             tag_id = lookup(self.conn, label.kind, label.name)
             self.conn.execute(
@@ -171,6 +186,9 @@ class InferenceJob:
                 ).fetchone()
                 if not current:
                     continue
+                if self.analysis_scope:
+                    self.conn.execute("UPDATE analysis_scope SET handled=1,failed=? WHERE id=?",
+                                      (bool(result.error), image_id))
                 if result.error:
                     errors += 1
                     self.conn.execute(
@@ -181,13 +199,23 @@ class InferenceJob:
                     if rating_for(self.conn, image_id) is None:
                         self._save_labels(image_id, filter(is_rating_prediction, result.labels))
                 else:
+                    if self.analysis_scope or self.reanalysis:
+                        prior = self.conn.execute(
+                            f"SELECT model_key FROM {self.table} WHERE image_id=? AND digest=? AND state='done'",
+                            (image_id, digest),
+                        ).fetchone()
+                        if prior is not None:
+                            archive_specialist(self.conn, result.row, self.source, prior[0])
+                        record_labels(self.conn, result.row, self.source, self.key, self.device,
+                                      [(label.kind, label.name, label.confidence) for label in result.labels])
+                        activate_specialist(self.conn, image_id, digest, self.source)
                     self.conn.execute(
                         "DELETE FROM image_tags WHERE image_id = ? AND source = ?",
                         (image_id, self.source),
                     )
                     self._save_labels(image_id, result.labels)
                     updated_reviews.append(image_id)
-                if not self.ratings_only and not (self.reanalysis and result.error):
+                if not self.ratings_only and not ((self.reanalysis or self.analysis_scope) and result.error):
                     self.conn.execute(
                         f"""INSERT OR REPLACE INTO {self.table}
                             VALUES (?,?,?,?,?,?)""", (
@@ -209,7 +237,7 @@ class InferenceJob:
         results.clear()
 
     def run(self, resume: bool = False):
-        if not self.reanalysis and not self.ratings_only:
+        if not self.reanalysis and not self.ratings_only and not self.analysis_scope:
             self.pending_types = count_candidates(self.conn)
         session = self._start(resume)
         if session is None:

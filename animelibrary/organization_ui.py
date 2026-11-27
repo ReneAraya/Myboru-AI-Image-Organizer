@@ -15,7 +15,7 @@ from . import organization as org
 from .background import TaskPool, submit
 from .database import connect
 from .groups_ui import GroupsDialog
-from .image_types import ANIME_TYPES, REAL_LIFE, TYPE_LABELS, UNCLASSIFIED
+from .image_types import ANIME_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import REAL_UNAVAILABLE
 from .library_widgets import TileGrid, grid_footer
 from .file_ui import ORGANIZATION_BATCH
@@ -733,7 +733,7 @@ class OrganizationPane(QWidget):
         self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe)
 
     def _describe(self, proposal):
-        lines = [str(proposal.entry.path), f"Tipo · {TYPE_LABELS[proposal.entry.image_type]}"]
+        lines = [str(proposal.entry.path), " · ".join(proposal.entry.display_labels)]
         if not self.anime_enabled:
             return "\n".join(lines)
         lines.append(org.STATE_LABELS[proposal.state])

@@ -1,12 +1,12 @@
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .content_rating import CONTENT_PREDICATES
-from .image_types import UNCLASSIFIED, type_filter
+from .image_types import UNCLASSIFIED, image_label_names, type_filter
 from .locations import ACTIVE_IMAGES
 from .tagging import normalized_tag
-from .tag_store import KIND_TERMS, REVIEW_NEEDED
+from .tag_store import KIND_TERMS, REVIEW_NEEDED, display_labels_for_images
 
 
 PAGE_SIZE = 72
@@ -44,6 +44,12 @@ class ImageEntry:
     availability: str = "available"
     location_id: int | None = None
     image_type: str = UNCLASSIFIED
+    labels: tuple[str, ...] = field(default=(), compare=False)
+    confirmed_people: tuple[str, ...] = field(default=(), compare=False)
+
+    @property
+    def display_labels(self):
+        return image_label_names(self.image_type, self.labels, confirmed_people=self.confirmed_people)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +64,12 @@ def _entry(row: sqlite3.Row) -> ImageEntry:
         row["id"], Path(row["path"]), row["name"], row["width"], row["height"],
         row["format"], row["sha256"], row["sort_key"], row["availability"], row["location_id"], row["image_type"],
     )
+
+
+def _entries_with_labels(conn, rows):
+    entries = tuple(map(_entry, rows))
+    labels = display_labels_for_images(conn, tuple(entry.id for entry in entries))
+    return tuple(replace(entry, labels=labels.get(entry.id, ())) for entry in entries)
 
 
 def search_key(token: str) -> tuple[bool, str | None, str]:
@@ -155,7 +167,7 @@ def page(conn: sqlite3.Connection, query: Query, index: int, size: int = PAGE_SI
                 LIMIT ? OFFSET ?""",
             [*values, size, index * size],
         )
-        entries = tuple(map(_entry, rows))
+        entries = _entries_with_labels(conn, rows)
     finally:
         conn.rollback()
     return Page(entries, total, index)
@@ -167,7 +179,7 @@ def image_in_query(conn: sqlite3.Connection, query: Query, image_id: int):
     row = conn.execute(
         f"{_select(order)} WHERE {filters} AND i.id = ?", [*values, image_id]
     ).fetchone()
-    return _entry(row) if row is not None else None
+    return _entries_with_labels(conn, (row,))[0] if row is not None else None
 
 
 def neighbor(conn: sqlite3.Connection, query: Query, anchor: ImageEntry, forward: bool):
@@ -181,7 +193,7 @@ def neighbor(conn: sqlite3.Connection, query: Query, anchor: ImageEntry, forward
             ORDER BY {order} {direction}, i.id {direction} LIMIT 1""",
         [*values, anchor.sort_key, anchor.id],
     ).fetchone()
-    return _entry(row) if row is not None else None
+    return _entries_with_labels(conn, (row,))[0] if row is not None else None
 
 
 def suggestions(conn: sqlite3.Connection, word: str, limit: int = 20) -> tuple[str, ...]:

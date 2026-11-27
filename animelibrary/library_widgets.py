@@ -1,4 +1,4 @@
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
@@ -164,8 +164,16 @@ class TileDelegate(QStyledItemDelegate):
         painter.setBrush(color("#2a2340" if selected else "#20283b" if hovered else "#171e2d"))
         painter.drawRoundedRect(tile, 6, 6)
 
+        entry = index.data(ENTRY_ROLE)
+        kind, *labels = entry.display_labels
+        font = painter.font()
+        font.setPixelSize(11)
+        painter.setFont(font)
+        line_height = painter.fontMetrics().height() + 2
+        footer_height = line_height * (1 + bool(labels))
+
         gap = 4 if selected else 2
-        picture = tile.adjusted(gap, gap, -gap, -gap)
+        picture = tile.adjusted(gap, gap, -gap, -gap - footer_height)
         painter.fillRect(picture, color("#101420"))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon) and not icon.isNull():
@@ -174,6 +182,19 @@ class TileDelegate(QStyledItemDelegate):
             painter.setPen(color("#9c9dab"))
             message = "Sin vista previa" if index.data(THUMBNAIL_ERROR_ROLE) else "Cargando…"
             painter.drawText(picture, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
+
+        footer = QRect(tile.left() + gap, tile.bottom() - gap - footer_height + 1,
+                       tile.width() - gap * 2, line_height)
+        painter.setPen(color("#e9dcff"))
+        painter.setBrush(color("#2a2340"))
+        painter.drawRoundedRect(footer, 3, 3)
+        painter.drawText(footer, Qt.AlignmentFlag.AlignCenter, kind)
+        if labels:
+            footer.translate(0, line_height)
+            painter.setPen(color("#9c9dab"))
+            text = " · ".join(label.replace("_", " ") for label in labels)
+            painter.drawText(footer, Qt.AlignmentFlag.AlignCenter,
+                             painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, footer.width() - 4))
 
         if selected:
             painter.setPen(color("#e9dcff"))
@@ -277,6 +298,7 @@ class TileGrid(QListWidget):
             entry = entry_of(payload)
             item = QListWidgetItem(entry.name)
             item.setData(Qt.ItemDataRole.AccessibleTextRole, entry.name)
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, " · ".join(entry.display_labels))
             item.setData(Qt.ItemDataRole.UserRole, payload)
             item.setData(ENTRY_ROLE, entry)
             item.setToolTip(tooltip(payload))

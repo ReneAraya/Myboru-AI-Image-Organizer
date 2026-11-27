@@ -1,5 +1,7 @@
 import json
 
+from .tagging import normalized_tag
+
 
 DIGITAL_ART = "digital_art"
 REAL_LIFE = "real_life"
@@ -11,6 +13,12 @@ PROFILE_TYPES = {
     "both": (DIGITAL_ART, REAL_LIFE),
 }
 ANIME_TYPES = (DIGITAL_ART, UNCLASSIFIED)
+TYPE_TAG_KEYS = frozenset(TYPE_LABELS) | {normalized_tag(title) for title in TYPE_LABELS.values()}
+
+
+def image_label_names(image_type, label_names, *, confirmed_people=()):
+    content = tuple(name for name in label_names if normalized_tag(name) not in TYPE_TAG_KEYS)
+    return (TYPE_LABELS[image_type], *confirmed_people, *content)
 
 
 def type_filter(image_types):

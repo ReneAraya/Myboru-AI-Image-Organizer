@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from . import locations as storage
 from .ai_ui import AiSettingsPane, TagsPane
+from .analysis_ui import AnalysisPane
 from .browser import LibraryPane
 from .catalog_admin_ui import CatalogDataPane
 from .branding import APP_NAME, application_icon
@@ -114,15 +115,22 @@ class MainWindow(QMainWindow):
         )
         self.type_classification.changed.connect(self._image_types_changed)
         self.type_classification.idle.connect(self._close_when_idle)
-        self.tags.add_type_classification(self.type_classification)
+        self.analysis = AnalysisPane(
+            paths, self.ai_settings, self._can_classify_types, self._maintenance_selection,
+            lambda: self.preferences.art_enabled, lambda: self.type_classification.device.currentData(),
+        )
+        self.analysis.changed.connect(self._image_types_changed)
+        self.analysis.idle.connect(self._close_when_idle)
+        self.tags.add_analysis(self.analysis)
         self.profile_settings = ProfilePane(
             paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
         )
         self.profile_settings.changed.connect(self._preferences_changed)
+        self.library.profile_requested.connect(self._set_library_profile)
         self.file_actions = FileActions(
             self, paths, lambda: tuple(row.path for row in self.locations.sources),
-            lambda: not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
-                         or self.type_classification.busy() or self.ai_settings.testing or self.locations.editing or self.organization.writing),
+            lambda: not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
+                         or self.ai_settings.testing or self.locations.editing or self.organization.writing),
         )
         self.library.attach_file_actions(self.file_actions)
         self.organization = OrganizationPane(
@@ -148,12 +156,11 @@ class MainWindow(QMainWindow):
         self.file_actions.recycled.connect(lambda ids: self._files_changed(ids, recycled=True))
         self.file_actions.idle.connect(self._close_when_idle)
         self.tags.can_start = lambda: not (
-            self._maintenance_active or self.type_classification.busy() or self.file_actions.active
+            self._maintenance_active or self.type_classification.busy() or self.analysis.worker or self.file_actions.active
             or self.ai_settings.testing or self.locations.editing or self.organization.writing
         )
         self.ai_settings.can_test = lambda: not (
-            self._closing or self._maintenance_active or self.type_classification.busy()
-            or self.file_actions.active or self.tags.worker
+            self._closing or self._maintenance_active or self._analysis_busy() or self.file_actions.active
         )
         self.tags.changed.connect(self._refresh_labels)
         self.tags.idle.connect(self._close_when_idle)
@@ -165,7 +172,11 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
         self.settings_tabs = QTabWidget()
         self.settings_tabs.addTab(self.profile_settings, "Perfil")
-        self.settings_tabs.addTab(self.ai_settings, "Modelos locales")
+        self.local_models = QTabWidget()
+        self.local_models.addTab(self.ai_settings, "Modelos de arte")
+        self.local_models.addTab(self.type_classification, "SigLIP 2")
+        self.local_models.addTab(self.tags.technical_tab, "Etiquetado especializado")
+        self.settings_tabs.addTab(self.local_models, "Modelos locales")
         self.catalog_data = CatalogDataPane(
             paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
         )
@@ -194,6 +205,13 @@ class MainWindow(QMainWindow):
     def _can_change_analysis(self):
         return not (self.tags.worker or self.ai_settings.testing)
 
+    def _set_library_profile(self, profile):
+        selector = self.profile_settings.profile
+        selector.setCurrentIndex(selector.findData(profile))
+        self.library.set_profile(self.preferences.profile)
+        if profile != self.preferences.profile:
+            self.statusBar().showMessage(self.profile_settings.notice.text(), 6000)
+
     def _preferences_changed(self, preferences):
         if preferences.effective_theme != self.preferences.effective_theme:
             apply_theme(QApplication.instance(), preferences.effective_theme)
@@ -207,16 +225,21 @@ class MainWindow(QMainWindow):
         self.ai_settings.art_enabled = self.preferences.can_run(ART)
         self.catalog_data.set_art_enabled(self.ai_settings.art_enabled, art_visible=profile != "real")
         self.ai_settings.set_profile(profile)
-        self.tags.set_profile(profile)
+        self.tags.sync_model_controls()
+        self.analysis.refresh_models()
+
+    def _analysis_busy(self):
+        return bool(self.analysis.worker or self.tags.worker or self.type_classification.busy())
 
     def _can_classify_types(self):
-        return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
+        return not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
                     or self.file_actions.active or self.ai_settings.importing or self.ai_settings.testing
                     or self.locations.editing or self.organization.writing)
 
     def _image_types_changed(self):
         self.library.image_types_updated()
         self.organization.refresh()
+        self._refresh_open_editors()
 
     def _can_maintain(self):
         return not self._closing and not self._busy()
@@ -231,13 +254,18 @@ class MainWindow(QMainWindow):
 
     def _reanalyze_selection(self, selection):
         if self.tags.reanalyze(selection):
-            self.tabs.setCurrentWidget(self.tags)
+            self.tabs.setCurrentWidget(self.settings_tabs)
+            self.settings_tabs.setCurrentWidget(self.local_models)
+            self.local_models.setCurrentWidget(self.tags.technical_tab)
             return True
         return False
 
     def _refresh_labels(self):
         self.library.modified()
         self.organization.refresh()
+        self._refresh_open_editors()
+
+    def _refresh_open_editors(self):
         for pane in (self.library, self.organization):
             if pane.viewer.entry is not None:
                 pane.viewer.editor.set_entry(pane.viewer.entry)
@@ -248,8 +276,8 @@ class MainWindow(QMainWindow):
         self._refresh_labels()
 
     def _can_edit_locations(self):
-        return not (self._closing or self._maintenance_active or self.scan_worker or self.tags.worker
-                    or self.type_classification.busy() or self.file_actions.active or self.organization.writing)
+        return not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
+                    or self.file_actions.active or self.organization.writing)
 
     def _can_organize(self):
         return self.organization.anime_enabled and self._can_edit_locations() and not self.locations.editing
@@ -463,7 +491,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _launch(self, resume_id: int | None, *, roots=None) -> None:
-        if (self._maintenance_active or self.type_classification.busy() or self.scan_worker or self.locations.editing
+        if (self._maintenance_active or self._analysis_busy() or self.scan_worker or self.locations.editing
                 or self.file_actions.active or self.organization.writing):
             self._log("Espera a que termine la operación de archivos u organización.")
             return
@@ -613,8 +641,8 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         return bool(
-            self._maintenance_active or self.scan_worker or self.stats_worker or self.tags.worker or
-            self.type_classification.busy() or self.ai_settings.importing or self.ai_settings.testing or self.library.busy() or
+            self._maintenance_active or self.scan_worker or self.stats_worker or self._analysis_busy() or
+            self.ai_settings.importing or self.ai_settings.testing or self.library.busy() or
             self.file_actions.active or self.organization.busy() or
             self.locations.busy()
         )
@@ -632,6 +660,7 @@ class MainWindow(QMainWindow):
             self.library.stop()
             self.locations.stop()
             self.tags.stop()
+            self.analysis.stop()
             self.type_classification.stop()
             self.file_actions.stop()
             self.organization.stop()

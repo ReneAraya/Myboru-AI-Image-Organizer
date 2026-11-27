@@ -19,7 +19,6 @@ from .files import open_original, signature
 from .indexer import ScanControl
 from .model_registry import exclusive_inference, import_model, installed_bundle, model_bundle, open_model
 from .pixai_assets import PIXAI_FOLDER, WEIGHTS
-from .profiles import REAL_UNAVAILABLE
 from .tag_store import AI_SOURCE, MODEL_NAMES, PIXAI_SOURCE, add_aliases, catalog_entries
 
 
@@ -105,7 +104,7 @@ class AiSettingsPane(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         root.addWidget(self.art_model_panel)
         self.real_model_note = QLabel("La instalación y comprobación de SigLIP 2 están en "
-                                     "Etiquetas → Clasificar tipo de imagen.")
+                                     "Configuración → Modelos locales → SigLIP 2.")
         self.real_model_note.setWordWrap(True)
         self.real_model_note.hide()
         root.addWidget(self.real_model_note)
@@ -391,31 +390,19 @@ class TagsPane(QWidget):
         self.closing = False
         layout = QVBoxLayout(self)
         self.analysis_tabs = QTabWidget()
-        self.analysis_tabs.addTab(self._job_tab(), "Etiquetado y revisión")
+        self.technical_tab = self._job_tab()
         self.analysis_tabs.addTab(self._catalog_tab(), "Nombres y alias")
-        self.real_tab = QLabel(REAL_UNAVAILABLE)
-        self.real_tab.setMargin(12)
-        self.real_tab.setWordWrap(True)
-        self.real_tab.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.analysis_tabs.addTab(self.real_tab, "Vida real")
-        self.analysis_tabs.setTabVisible(2, False)
         layout.addWidget(self.analysis_tabs)
         self.settings.changed.connect(self._model_changed)
         self._load_latest()
         self._buttons()
         self._catalog_refresh()
 
-    def add_type_classification(self, pane):
-        self.analysis_tabs.addTab(pane, "Clasificar tipo de imagen")
-        self.classify_types.clicked.connect(lambda: self.analysis_tabs.setCurrentWidget(pane))
+    def add_analysis(self, pane):
+        self.analysis_tabs.insertTab(0, pane, "Análisis")
+        self.analysis_tabs.setCurrentWidget(pane)
 
-    def set_profile(self, profile):
-        real = profile == "real"
-        was_real = self.analysis_tabs.currentWidget() is self.real_tab
-        self.analysis_tabs.setTabVisible(2, real)
-        self.analysis_tabs.setTabVisible(0, not real)
-        if real or was_real:
-            self.analysis_tabs.setCurrentIndex(2 if real else 0)
+    def sync_model_controls(self):
         self._buttons()
 
     def _job_tab(self):
@@ -446,8 +433,6 @@ class TagsPane(QWidget):
         self.status.setObjectName("statusText")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.classify_types = QPushButton("Ir a clasificación con SigLIP 2")
-        layout.addWidget(self.classify_types, alignment=Qt.AlignmentFlag.AlignLeft)
         self.bar = QProgressBar()
         self.bar.setObjectName("taggingProgress")
         self.bar.setAccessibleName("Progreso y tiempo de etiquetado")

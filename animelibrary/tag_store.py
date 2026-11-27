@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from dataclasses import dataclass
 
@@ -113,6 +114,21 @@ def labels_for(conn: sqlite3.Connection, image_id: int) -> list[Label]:
                   for row in ai_rows),
         ))
     return sorted(labels, key=lambda label: (not label.manual, label.kind, label.name))
+
+
+def display_labels_for_images(conn, image_ids):
+    if not image_ids:
+        return {}
+    rows = conn.execute(
+        """SELECT v.image_id,t.name FROM visible_tags v JOIN tag_catalog t ON t.id=v.tag_id
+           WHERE v.image_id IN (SELECT value FROM json_each(?))
+           GROUP BY v.image_id,t.id ORDER BY v.image_id,max(v.source='manual') DESC,t.kind,t.name""",
+        (json.dumps(image_ids),),
+    )
+    names = {}
+    for row in rows:
+        names.setdefault(row["image_id"], []).append(row["name"])
+    return {image_id: tuple(labels) for image_id, labels in names.items()}
 
 
 def _assign_manual(conn: sqlite3.Connection, image_id: int, tag_id: int) -> None:

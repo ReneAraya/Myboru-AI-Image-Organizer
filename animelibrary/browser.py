@@ -29,6 +29,7 @@ from .win_actions import reveal_in_explorer
 class LibraryPane(QWidget):
     availability_changed = Signal(bool)
     image_types_changed = Signal()
+    profile_requested = Signal(str)
 
     def __init__(self, paths, *, open_locations, sizes=None, profile="art"):
         super().__init__()
@@ -91,9 +92,18 @@ class LibraryPane(QWidget):
         notice.addWidget(locations)
         layout.addWidget(self.destination_notice)
         search_bar = QHBoxLayout()
-        self.profile_indicator = QLabel(PROFILES[self.profile][0])
-        self.profile_indicator.setObjectName("libraryProfile")
-        self.profile_indicator.setToolTip("Indica el perfil activo. El filtro de tipo cambia solo la vista de Biblioteca.")
+        profile_label = QLabel("Perfil")
+        self.profile_selector = QComboBox()
+        self.profile_selector.setAccessibleName("Perfil")
+        self.profile_selector.setToolTip("Cambia el perfil activo y su tema.")
+        for key, (title, _) in PROFILES.items():
+            self.profile_selector.addItem(title, key)
+        self.profile_selector.setCurrentIndex(self.profile_selector.findData(self.profile))
+        self.profile_selector.currentIndexChanged.connect(
+            lambda: self.profile_requested.emit(self.profile_selector.currentData()))
+        profile_label.setBuddy(self.profile_selector)
+        search_bar.addWidget(profile_label)
+        search_bar.addWidget(self.profile_selector)
         self.history_back = QPushButton("←")
         self.history_next = QPushButton("→")
         self.history_back.setToolTip("Búsqueda anterior")
@@ -148,10 +158,7 @@ class LibraryPane(QWidget):
         filters.setFixedWidth(178)
         side = QVBoxLayout(filters)
         side.setContentsMargins(11, 10, 11, 10)
-        filter_heading = QHBoxLayout()
-        filter_heading.addWidget(QLabel("Filtros"), 1)
-        filter_heading.addWidget(self.profile_indicator)
-        side.addLayout(filter_heading)
+        side.addWidget(QLabel("Filtros"))
         self.sort = QComboBox()
         self.sort.setToolTip("Cambia el orden de las miniaturas y del recorrido del visor.")
         for title, mode in (
@@ -379,10 +386,11 @@ class LibraryPane(QWidget):
         self._set_query(query, page_index)
 
     def set_profile(self, profile):
+        with QSignalBlocker(self.profile_selector):
+            self.profile_selector.setCurrentIndex(self.profile_selector.findData(profile))
         if profile == self.profile:
             return
         self.profile = profile
-        self.profile_indicator.setText(PROFILES[profile][0])
         with QSignalBlocker(self.type_display):
             self.type_display.setCurrentIndex(self.type_display.findData("profile"))
         self._type_scope_changed()
@@ -597,7 +605,8 @@ class LibraryPane(QWidget):
         self.first_page.setEnabled(result.index > 0)
         self.following.setEnabled(result.index + 1 < pages)
         self.grid.set_entries(
-            result.rows, lambda entry: entry, lambda entry: f"{entry.path}\nTipo · {TYPE_LABELS[entry.image_type]}",
+            result.rows, lambda entry: entry,
+            lambda entry: f"{entry.path}\n" + " · ".join(entry.display_labels),
         )
     def _page_error(self, token, error):
         if not self._closed and token == self._generation:

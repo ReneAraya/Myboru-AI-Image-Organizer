@@ -1,0 +1,239 @@
+from contextlib import closing
+from time import monotonic
+
+from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QVBoxLayout, QWidget,
+)
+
+from .ai_model import ModelUnavailable, load_options
+from .analysis_jobs import AnalysisJob
+from .database import connect
+from .indexer import ScanControl
+from .model_registry import exclusive_inference, model_bundle, open_model
+from .siglip import SiglipModel
+from .siglip_assets import installed_siglip
+from .tag_store import MODEL_NAMES
+
+
+class AnalysisWorker(QThread):
+    progress = Signal(object)
+    message = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, paths, selection, force, art_enabled, device, parent):
+        super().__init__(parent)
+        self.paths, self.selection, self.force = paths, selection, force
+        self.art_enabled, self.device = art_enabled, device
+        self.control = ScanControl()
+        self.completed = False
+
+    def _make_siglip(self):
+        folder = installed_siglip(self.paths)
+        if folder is None:
+            raise ModelUnavailable("Instala SigLIP 2 en Configuración → Modelos locales.")
+        return SiglipModel(folder, self.device)
+
+    def run(self):
+        try:
+            options = load_options(self.paths)
+            bundle = None
+            if self.art_enabled:
+                try:
+                    bundle = model_bundle(self.paths, options.model)
+                except (OSError, ValueError, ModelUnavailable) as exc:
+                    self.message.emit(str(exc))
+            with exclusive_inference(), closing(connect(self.paths.database)) as conn:
+                job = AnalysisJob(
+                    conn, self.control, self.progress.emit, self.message.emit,
+                    options=options, bundle=bundle, make_siglip=self._make_siglip, make_specialist=open_model,
+                    art_enabled=self.art_enabled, selection=self.selection, force=self.force,
+                )
+                result = job.run(job.prepare())
+                self.completed = result.status == "complete"
+        except Exception as exc:
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+class AnalysisPane(QWidget):
+    changed = Signal()
+    idle = Signal()
+
+    def __init__(self, paths, settings, can_start, selected_ids, art_enabled, device):
+        super().__init__()
+        self.paths, self.settings, self.can_start, self.selected_ids = paths, settings, can_start, selected_ids
+        self.art_enabled, self.device = art_enabled, device
+        self.worker = self.progress = None
+        self.started = None
+        self.seconds = 0.0
+        self.closing = False
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self._show_bar)
+
+        layout = QVBoxLayout(self)
+        self.models = QLabel()
+        self.models.setWordWrap(True)
+        layout.addWidget(self.models)
+        scope = QHBoxLayout()
+        scope.addWidget(QLabel("Alcance"))
+        self.scope = QComboBox()
+        self.scope.setAccessibleName("Alcance del análisis")
+        self.scope.addItem("Pendientes de todas las ubicaciones", None)
+        self.scope.addItem("Selección de Biblioteca", "destination")
+        self.scope.addItem("Selección de Organización", "source")
+        scope.addWidget(self.scope)
+        self.force = QCheckBox("Volver a analizar la selección")
+        self.force.setToolTip("Recalcula las predicciones y conserva las decisiones manuales.")
+        scope.addWidget(self.force)
+        scope.addStretch()
+        layout.addLayout(scope)
+
+        actions = QHBoxLayout()
+        self.start = QPushButton("Analizar imágenes")
+        self.start.setObjectName("primary")
+        self.pause = QPushButton("Pausar")
+        self.resume = QPushButton("Reanudar")
+        self.cancel = QPushButton("Cancelar")
+        for button in (self.start, self.pause, self.resume, self.cancel):
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        self.status = QLabel()
+        self.status.setObjectName("statusText")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.bar = QProgressBar()
+        self.bar.setAccessibleName("Progreso y tiempo del análisis de imágenes")
+        layout.addWidget(self.bar)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(300)
+        self.log.setPlaceholderText("Avisos y errores de imágenes.")
+        layout.addWidget(self.log, 1)
+
+        self.start.clicked.connect(self._launch)
+        self.pause.clicked.connect(lambda: self.worker.control.pause())
+        self.resume.clicked.connect(lambda: self.worker.control.resume())
+        self.cancel.clicked.connect(self._cancel)
+        self.scope.currentIndexChanged.connect(self._buttons)
+        self.settings.changed.connect(self.refresh_models)
+        self.refresh_models()
+        self._buttons()
+        self._show_bar()
+
+    def refresh_models(self):
+        specialist = MODEL_NAMES[self.settings.active_source] if self.art_enabled() else "Desactivado en Configuración"
+        self.models.setText(f"Tipo y Vida real · SigLIP 2 Base\nArte digital · {specialist}")
+
+    def _buttons(self):
+        active = self.worker is not None
+        state = self.progress.status if self.progress is not None else "running"
+        self.start.setEnabled(not active and not self.closing)
+        self.scope.setEnabled(not active)
+        self.force.setEnabled(not active and self.scope.currentData() is not None)
+        self.pause.setEnabled(active and state == "running")
+        self.resume.setEnabled(active and state == "paused")
+        self.cancel.setEnabled(active and state in ("running", "paused"))
+
+    def _launch(self):
+        if self.worker is not None or self.closing:
+            return
+        if not self.can_start():
+            self.status.setText("Espera a que termine la operación activa.")
+            return
+        role = self.scope.currentData()
+        selection = None if role is None else self.selected_ids(role)
+        if selection == ():
+            self.status.setText("Selecciona al menos una imagen en la vista elegida.")
+            return
+        if role is None and QMessageBox.question(
+            self, "Analizar imágenes pendientes",
+            "¿Analizar las imágenes pendientes de las ubicaciones activas de origen y destino?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.progress, self.seconds, self.started = None, 0.0, monotonic()
+        self.timer.start()
+        self.log.clear()
+        self.status.setText("Buscando imágenes pendientes…")
+        worker = AnalysisWorker(self.paths, selection, role is not None and self.force.isChecked(),
+                                self.art_enabled(), self.device(), self)
+        self.worker = worker
+        worker.progress.connect(self._progress)
+        worker.message.connect(self.log.appendPlainText)
+        worker.failed.connect(self._failed)
+        worker.finished.connect(self._finished)
+        self._buttons()
+        self._show_bar()
+        worker.start()
+
+    def _pause_clock(self):
+        if self.started is not None:
+            self.seconds += monotonic() - self.started
+            self.started = None
+        self.timer.stop()
+
+    def _show_bar(self):
+        total = self.progress.phase_total if self.progress is not None else 0
+        processed = self.progress.processed if self.progress is not None else 0
+        elapsed = self.seconds if self.started is None else self.seconds + monotonic() - self.started
+        hours, rest = divmod(int(elapsed), 3600)
+        minutes, seconds = divmod(rest, 60)
+        self.bar.setRange(0, max(1, total))
+        self.bar.setValue(processed)
+        self.bar.setFormat(f"{processed} / {total} · {hours:02}:{minutes:02}:{seconds:02}")
+
+    def _progress(self, progress):
+        self.progress = progress
+        if progress.status == "running" and self.started is None:
+            self.started = monotonic()
+            self.timer.start()
+        elif progress.status != "running":
+            self._pause_clock()
+        if progress.phase == "done":
+            if progress.status == "empty":
+                message = "0 imágenes pendientes en este alcance."
+            else:
+                title = {"complete": "Análisis finalizado", "cancelled": "Análisis cancelado",
+                         "partial": "Análisis parcial"}[progress.status]
+                message = (f"{title} · {progress.typed} tipos evaluados · "
+                           f"{progress.general_labels} etiquetas generales en {progress.general} imágenes · "
+                           f"{progress.specialized} analizadas con el especialista · {progress.reused} reutilizadas · "
+                           f"{progress.review} para revisión · {progress.errors} errores")
+                if progress.pending_art:
+                    message += f" · {progress.pending_art} pendientes del modelo de arte"
+        else:
+            phase = "SigLIP 2 · Tipo y etiquetas generales" if progress.phase == "siglip" else (
+                "Etiquetado especializado")
+            prefix = "En pausa · " if progress.status == "paused" else ""
+            message = f"{prefix}{phase} · {progress.phase_total} en esta fase · {progress.total} en total"
+        self.status.setText(message)
+        self._show_bar()
+        self._buttons()
+
+    def _failed(self, error):
+        self.status.setText(error)
+        self.log.appendPlainText(error)
+
+    def _cancel(self):
+        if self.worker is not None:
+            self.worker.control.cancel()
+            self.cancel.setEnabled(False)
+
+    def _finished(self):
+        worker, self.worker = self.worker, None
+        self._pause_clock()
+        self._show_bar()
+        self._buttons()
+        worker.deleteLater()
+        if not self.closing:
+            self.changed.emit()
+            if worker.completed:
+                self.settings.notify_completion()
+        self.idle.emit()
+
+    def stop(self):
+        self.closing = True
+        self._cancel()

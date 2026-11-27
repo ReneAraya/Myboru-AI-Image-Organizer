@@ -101,11 +101,13 @@ class ImageTypeTests(unittest.TestCase):
         self.assert_legacy_data(originals, protected)
 
     def test_v10_recovers_confirmed_moves_and_keeps_other_history_visible(self):
-        initialize(self.paths.database)
+        schemas = Path(database.__file__).parent
         with closing(connect(self.paths.database)) as conn:
+            scripts = ("schema.sql", *(f"schema_v{version}.sql" for version in range(2, 11)))
+            conn.executescript("\n".join((schemas / script).read_text(encoding="utf-8") for script in scripts))
+            conn.execute("PRAGMA user_version=10")
             storage.configure(conn, "destination", self.source, self.paths.data)
             with conn:
-                conn.execute("PRAGMA user_version=10")
                 conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
                 historical = [record(conn, self.source, f"anime-{number:03}.png", number)
                               for number in range(1, 241)]

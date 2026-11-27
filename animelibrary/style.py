@@ -6,7 +6,7 @@ QWidget { color: #e7edf7; font-family: "Segoe UI"; font-size: 10pt; }
 QMainWindow, QDialog, QWidget#workspace { background: #101420; }
 QLabel[muted="true"] { color: #a5b1c8; }
 QLabel#statusText { color: #c3b4fa; font-weight: 600; }
-QLabel#libraryProfile { color: #c3b4fa; font-weight: 600; padding: 3px 6px; }
+QLabel#imageTypeBadge { color: #e9dcff; background: #2a2340; font-weight: 600; padding: 3px 6px; border-radius: 4px; }
 QLabel#sectionTitle { color: #e7edf7; font-weight: 600; font-size: 12pt; }
 QFrame#panel, QFrame#metric {
     background: #181e2d; border: 1px solid #293243; border-radius: 10px;
