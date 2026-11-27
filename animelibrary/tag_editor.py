@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 from .content_rating import LEVELS, rating_for, set_rating
 from .database import connect
 from .general_labels import SOURCE as GENERAL_SOURCE
-from .image_types import TYPE_TAG_KEYS, image_label_names
+from .image_types import REAL_LIFE, TYPE_TAG_KEYS, image_label_names
+from .organization import REVIEW, visual_identification_state
 from .library_widgets import tag_button
 from .siglip import CATEGORY_TITLES
 from .tagging import normalized_tag
@@ -158,7 +159,8 @@ class TagEditor(QWidget):
                     ).fetchone()
                     kind, category, message = image_type if image_type is not None else (self.entry.image_type, None, None)
                     entries = labels_for(conn, self.entry.id)
-                    self.pending = needs_review(conn, self.entry.id)
+                    self.pending = (visual_identification_state(conn, self.entry.id) == REVIEW
+                                    if kind == REAL_LIFE else needs_review(conn, self.entry.id))
                     if self.content_rating:
                         rating = rating_for(conn, self.entry.id)
                 detail = message or CATEGORY_TITLES.get(category, "")

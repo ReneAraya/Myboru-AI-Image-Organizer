@@ -12,7 +12,7 @@ from .background import TaskPool, submit
 from .database import connect
 from .file_ops import FileOperations, FileResult, move_destination
 from .indexer import ScanControl
-from .organization import approved_targets, group_reorganization_targets
+from .organization import approved_targets, assign, group_reorganization_targets, series_for_image_label
 from .win_actions import require_recycle_bin
 
 
@@ -94,13 +94,24 @@ class DestinationDialog(QDialog):
 
 
 class PreviewDialog(QDialog):
-    def __init__(self, plan, parent):
+    def __init__(self, plan, parent, *, proposal=None):
         super().__init__(parent)
-        self.setWindowTitle("Organizar por anime" if plan.organization_root else TITLES[plan.kind])
+        title = "Organizar por anime" if plan.organization_root else TITLES[plan.kind]
+        self.setWindowTitle("Aprobar propuestas" if proposal is not None else title)
         self.resize(850, 455)
         layout = QVBoxLayout(self)
-        summary = QLabel(f"Se pueden mover {plan.eligible} de {len(plan.steps)} imágenes.")
-        layout.addWidget(summary)
+        if proposal is None:
+            summary = f"Se pueden mover {plan.eligible} de {len(plan.steps)} imágenes."
+        else:
+            summary = f"{len(proposal.entries)} propuestas para {proposal.series.name}. El movimiento se confirma por separado."
+            if proposal.excluded_photos:
+                summary += f"\n{proposal.excluded_photos} imágenes de Vida real excluidas."
+            if plan.eligible != len(plan.steps):
+                summary += "\nRevisa los destinos con problemas antes de aprobar la selección."
+        label = QLabel(summary)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        layout.addWidget(label)
         if plan.organization_root:
             root = QLabel(str(plan.organization_root))
             root.setTextFormat(Qt.TextFormat.PlainText)
@@ -115,15 +126,26 @@ class PreviewDialog(QDialog):
         layout.addWidget(_table(rows, self))
         self.authorize = QCheckBox("Autorizo mover las imágenes a las carpetas fuera de las raíces seleccionadas.")
         self.authorize.setToolTip("Autoriza las rutas fuera de los orígenes que aparecen en la revisión.")
-        if plan.outside:
+        if proposal is not None and proposal.conflicts:
+            conflicts = len({image_id for image_id, _ in proposal.conflicts})
+            self.authorize.setText(f"Autorizo cambiar las confirmaciones de anime de {conflicts} imágenes. Se conservan sus etiquetas.")
+            self.authorize.setToolTip("Confirma el cambio de las asignaciones de anime existentes.")
+        needs_authorization = plan.outside if proposal is None else bool(proposal.conflicts)
+        if needs_authorization:
             layout.addWidget(self.authorize)
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         button = box.button(QDialogButtonBox.StandardButton.Ok)
-        button.setText("Confirmar movimiento")
-        button.setToolTip("Ejecuta los cambios de ruta que se muestran en la revisión.")
-        button.setEnabled(bool(plan.eligible) and not plan.outside)
+        if proposal is None:
+            button.setText("Confirmar movimiento")
+            button.setToolTip("Ejecuta los cambios de ruta que se muestran en la revisión.")
+            eligible = bool(plan.eligible)
+        else:
+            button.setText("Aprobar propuestas")
+            button.setToolTip("Guarda las asignaciones y sus destinos propuestos.")
+            eligible = bool(plan.eligible) and plan.eligible == len(plan.steps)
+        button.setEnabled(eligible and not needs_authorization)
         button.setAutoDefault(False)
-        self.authorize.toggled.connect(lambda checked: button.setEnabled(bool(plan.eligible) and checked))
+        self.authorize.toggled.connect(lambda checked: button.setEnabled(eligible and checked))
         cancel = box.button(QDialogButtonBox.StandardButton.Cancel)
         cancel.setText("Cancelar")
         cancel.setDefault(True)
@@ -346,10 +368,42 @@ class FileActions(QObject):
             self.window.statusBar().showMessage(f"No se pudo guardar el destino manual. {error}", 10000)
         self._execute(plan, authorized=True)
 
-    def organize(self, root):
-        self._prepare(lambda service: service.plan_organization(
-            approved_targets(service.conn, root, ORGANIZATION_BATCH), root
-        ))
+    def organize(self, root, *, proposal=None, approved=None):
+        if proposal is None:
+            self._prepare(lambda service: service.plan_organization(
+                approved_targets(service.conn, root, ORGANIZATION_BATCH), root
+            ))
+            return
+
+        def plan(service):
+            if series_for_image_label(service.conn, *proposal.origin) != proposal.series:
+                raise ValueError("El anime o su carpeta cambiaron. Vuelve a revisar las propuestas.")
+            targets = ({"image_id": entry.id, "digest": entry.digest, "folder": proposal.series.folder}
+                       for entry in proposal.entries)
+            return service.plan_organization(targets, root)
+
+        self._prepare(plan, ready=lambda preview: self._approve_proposal(preview, proposal, approved))
+
+    def _approve_proposal(self, plan, proposal, approved):
+        if self.closing:
+            self._finish()
+            return
+        preview = PreviewDialog(plan, self.window, proposal=proposal)
+        if (preview.exec() != QDialog.DialogCode.Accepted or self.closing
+                or plan.eligible != len(plan.steps) or (proposal.conflicts and not preview.authorize.isChecked())):
+            self._finish()
+            return
+
+        def save(service):
+            assign(service.conn, proposal.entries, proposal.series, label_origin=proposal.origin,
+                   reviewed_conflicts=proposal.conflicts, expected_folder=proposal.series.folder)
+
+        def saved(_):
+            self._finish()
+            if not self.closing and approved is not None:
+                approved(proposal)
+
+        submit(self.pool, lambda: self._work((), save), saved, self._error)
 
     def reorganize_group(self, root, group_id):
         def plan(service):

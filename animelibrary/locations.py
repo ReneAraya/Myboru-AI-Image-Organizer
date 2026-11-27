@@ -493,8 +493,8 @@ def apply_relink(conn, plan, excluded):
         _reassign(conn, old, new)
 
 
-def verify_entries(conn, entries):
-    """Check only the files about to be displayed or opened."""
+def verify_entries(conn, entries, *, update_catalog=True):
+    """Check a bounded set of entries and optionally record availability changes."""
     offline = {}
     folders = {}
     invalid = set()
@@ -527,6 +527,8 @@ def verify_entries(conn, entries):
             # A sharing or permissions error can be temporary. The decoder or file action reports it.
             continue
 
+    if not update_catalog:
+        return invalid, False
     settled = {}
     updates = []
     for entry in missing:

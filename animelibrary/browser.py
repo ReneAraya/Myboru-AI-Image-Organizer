@@ -182,7 +182,7 @@ class LibraryPane(QWidget):
         self.type_display = QComboBox()
         self.type_display.addItem("Solo este perfil", "profile")
         self.type_display.addItem("Ver todos los tipos", "all")
-        self.type_display.addItem("Tipo sin clasificar", "pending")
+        self.type_display.addItem("Ver imágenes sin clasificar", "pending")
         self.type_display.setToolTip("Cambia qué imágenes se muestran en Biblioteca.")
         self.type_display.currentIndexChanged.connect(self._type_scope_changed)
         side.addWidget(self.type_display)

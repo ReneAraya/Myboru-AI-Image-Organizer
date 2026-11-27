@@ -2,9 +2,9 @@ from contextlib import closing
 from pathlib import Path
 from sqlite3 import Error as SqlError
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
@@ -15,8 +15,7 @@ from . import organization as org
 from .background import TaskPool, submit
 from .database import connect
 from .groups_ui import GroupsDialog
-from .image_types import ANIME_TYPES, REAL_LIFE, UNCLASSIFIED
-from .profiles import REAL_UNAVAILABLE
+from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .library_widgets import ImageLabelBar, TileGrid, grid_footer
 from .file_ui import ORGANIZATION_BATCH
 from .viewer import Viewer
@@ -222,7 +221,7 @@ class OrganizationPane(QWidget):
         self.context_menu = context_menu
         self.open_locations = open_locations
         self.profile = profile
-        self.both_view = "art"
+        self.both_view = "both"
         self.pool, self.views = TaskPool(self), TaskPool(self)
         self.pool.setMaxThreadCount(1)
         self.views.setMaxThreadCount(1)
@@ -277,6 +276,7 @@ class OrganizationPane(QWidget):
         filters.addWidget(self.show_drop)
         outer.addLayout(filters)
         self.system_selector = QComboBox()
+        self.system_selector.addItem("Ambos tipos", "both")
         self.system_selector.addItem("Arte digital", "art")
         self.system_selector.addItem("Vida real", "real")
         self.system_selector.setAccessibleName("Vista de Organización")
@@ -284,6 +284,10 @@ class OrganizationPane(QWidget):
         self.system_selector.currentIndexChanged.connect(self._switch_system)
         system_row = QHBoxLayout()
         system_row.addWidget(self.system_selector)
+        self.pending_types = QCheckBox("Ver imágenes sin clasificar")
+        self.pending_types.setToolTip("Consulta los tipos pendientes en las ubicaciones de origen.")
+        self.pending_types.toggled.connect(self._update_profile_scope)
+        system_row.addWidget(self.pending_types)
         self.content_filter_button = QPushButton()
         self.content_filter_button.setObjectName("searchChip")
         self.content_filter_button.setToolTip("Quita el filtro de contenido de Organización.")
@@ -315,6 +319,9 @@ class OrganizationPane(QWidget):
         self.candidate_area.setFrameShape(QScrollArea.Shape.NoFrame)
         self.candidate_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.candidate_area.setFixedHeight(46)
+        candidate_policy = self.candidate_area.sizePolicy()
+        candidate_policy.setRetainSizeWhenHidden(True)
+        self.candidate_area.setSizePolicy(candidate_policy)
         self.candidate_area.setAccessibleName("Candidatos para la selección")
         self.candidate_area.hide()
         outer.addWidget(self.candidate_area)
@@ -333,45 +340,51 @@ class OrganizationPane(QWidget):
         self._profile_controls()
 
     @property
+    def system(self):
+        return self.both_view if self.profile == "both" else self.profile
+
+    @property
     def anime_enabled(self):
-        return self.profile == "art" or (self.profile == "both" and self.both_view == "art")
+        return self.system != "real"
 
     @property
     def image_types(self):
-        return ANIME_TYPES if self.anime_enabled else (REAL_LIFE, UNCLASSIFIED)
+        return (UNCLASSIFIED,) if self.pending_types.isChecked() else PROFILE_TYPES[self.system]
 
     def _profile_controls(self):
         self.system_selector.setVisible(self.profile == "both")
-        for control in (self.state_filter, self.tag_label, self.active_tag_button, self.clear_active_tag,
+        for control in (self.tag_label, self.active_tag_button, self.clear_active_tag,
                         self.analyze_button, self.show_drop, self.assign_anime, self.approve):
             control.setVisible(self.anime_enabled)
         self.drop_panel.setVisible(self.anime_enabled and self.show_drop.isChecked())
         for action in self._anime_actions:
             action.setVisible(self.anime_enabled)
-        self.profile_note.setVisible(self.profile != "art")
-        self.profile_note.setText("Organización por anime · Arte digital e imágenes con tipo pendiente."
-                                  if self.anime_enabled else REAL_UNAVAILABLE)
+        self.profile_note.setVisible(self.pending_types.isChecked())
+        self.profile_note.setText("Consulta de imágenes sin clasificar fuera del filtro del perfil.")
         self.detail.setPlaceholderText("Selecciona una imagen para consultar sus datos.")
 
     def set_profile(self, profile):
         if self.profile == profile:
             return
-        was_anime = self.anime_enabled
         self.profile = profile
-        self._update_profile_scope(was_anime)
+        if profile == "both":
+            self.both_view = "both"
+            with QSignalBlocker(self.system_selector):
+                self.system_selector.setCurrentIndex(self.system_selector.findData("both"))
+        with QSignalBlocker(self.pending_types):
+            self.pending_types.setChecked(False)
+        self._update_profile_scope()
 
     def _switch_system(self):
-        was_anime = self.anime_enabled
         self.both_view = self.system_selector.currentData()
-        self._update_profile_scope(was_anime)
+        self._update_profile_scope()
 
-    def _update_profile_scope(self, was_anime):
+    def _update_profile_scope(self):
         self._profile_controls()
-        if self.anime_enabled != was_anime:
-            self._back()
-            self.status.clear()
-            self.summary.clear()
-            self.refresh(0)
+        self._back()
+        self.status.clear()
+        self.summary.clear()
+        self.refresh(0)
 
     def _db(self, work):
         with closing(connect(self.paths.database)) as conn:
@@ -530,7 +543,8 @@ class OrganizationPane(QWidget):
         self.invalidate()
 
     def _state_changed(self):
-        self.show_drop.setChecked(self.state_filter.currentData() == org.UNKNOWN)
+        if self.system == "art" and not self.pending_types.isChecked():
+            self.show_drop.setChecked(self.state_filter.currentData() == org.UNKNOWN)
         self._refresh_filters()
 
     def _choose_active_tag(self):
@@ -562,12 +576,11 @@ class OrganizationPane(QWidget):
         self._refresh_filters(first_page=True)
 
     def _refresh_filters(self, *, first_page=False):
-        self.grid.clear_picks()
         if self.recycling_view:
             self._navigate(True, after_recycle=True)
         else:
             self.navigation += 1
-            self.refresh(0 if first_page else None, reuse_counts=True)
+            self.refresh(0 if first_page else None)
 
     def _toggle_drop(self, visible):
         self.drop_panel.setVisible(visible and self.anime_enabled)
@@ -656,7 +669,8 @@ class OrganizationPane(QWidget):
 
     def _filters(self):
         return {
-            "state": self.state_filter.currentData() if self.anime_enabled else None,
+            "state": self.state_filter.currentData(),
+            "view_states": True,
             "active_tag": self.active_tag.id if self.anime_enabled and self.active_tag else None,
             "content_tag": self.content_tag,
             "image_types": self.image_types,
@@ -702,9 +716,11 @@ class OrganizationPane(QWidget):
                 conn, lambda: org.page(conn, index, root, size=capacity, **filters), lambda proposal: proposal.entry,
             )
             changed |= updated
-            types = filters["image_types"]
-            totals = org.totals(conn, types) if counts is None or changed else counts
-            invalid = set(picked) - storage.visible_selection(conn, picked, "source", image_types=types)
+            totals = counts
+            if totals is None or changed:
+                totals = org.view_totals(conn, active_tag=filters["active_tag"], content_tag=filters["content_tag"],
+                                         image_types=filters["image_types"])
+            invalid = set(picked) - org.selection_in_filter(conn, picked, **filters)
             return (rows, total, position), totals, current, changed, invalid
 
         def ready(result):
@@ -739,17 +755,19 @@ class OrganizationPane(QWidget):
     def _results(self, page, counts, capacity):
         rows, total, self.index = page
         self._displayed_size = capacity
-        _, identified, to_identify, approved = counts
+        visible, identified, review, unknown, approved = counts
         self.counts = counts
-        if self.anime_enabled:
-            pending = identified + to_identify
-            label = "pendiente de mover" if pending == 1 else "pendientes de mover"
-            summary = f"{pending:,} {label} · {identified:,} identificadas · {approved:,} aprobadas"
-            if self.active_tag is not None or self.content_tag is not None or self.state_filter.currentData() is not None:
-                summary += f" · {total:,} con los filtros activos"
+        art = self.system == "art" and not self.pending_types.isChecked()
+        if art:
+            label = "pendiente de mover" if visible == 1 else "pendientes de mover"
+            summary = f"{visible:,} {label}"
         else:
-            label = "imagen de origen" if total == 1 else "imágenes de origen"
-            summary = f"{total:,} {label}"
+            summary = f"{total:,} resultados"
+        summary += f" · {identified:,} identificadas · {review:,} requieren confirmación · {unknown:,} sin identificar"
+        if self.anime_enabled:
+            summary += f" · {approved:,} aprobadas para mover"
+        if art and (self.active_tag is not None or self.content_tag is not None or self.state_filter.currentData() is not None):
+            summary += f" · {total:,} con los filtros activos"
         self.summary.setText(summary.replace(",", "."))
         pages = max(1, (total + capacity - 1) // capacity)
         self.page_label.setText(f"Página {self.index + 1} / {pages}")
@@ -760,9 +778,9 @@ class OrganizationPane(QWidget):
 
     def _describe(self, proposal):
         lines = [str(proposal.entry.path), " · ".join(proposal.entry.display_labels)]
-        if not self.anime_enabled:
-            return "\n".join(lines)
         lines.append(org.STATE_LABELS[proposal.state])
+        if not self.anime_enabled or proposal.entry.image_type == REAL_LIFE:
+            return "\n".join(lines)
         if proposal.anime:
             lines.append(f"Anime propuesto · {proposal.anime.name}")
         if proposal.candidates:
@@ -899,26 +917,20 @@ class OrganizationPane(QWidget):
         try:
             def inspect(conn):
                 series = org.series_for_image_label(conn, *origin)
-                return series, org.label_assignment_conflicts(conn, entries, series)
+                compatible, excluded = org.split_anime_selection(conn, entries)
+                conflicts = org.label_assignment_conflicts(conn, compatible, series) if compatible else ()
+                return org.LabelAssignment(origin, compatible, series, conflicts, excluded)
 
-            series, conflicts = self._db(inspect)
+            proposal = self._db(inspect)
         except (SqlError, OSError, ValueError) as error:
             self._error(str(error))
             return
-        if conflicts:
-            count = len({image_id for image_id, _ in conflicts})
-            answer = QMessageBox.question(
-                self, "Cambiar confirmaciones de anime",
-                f"{count} de {len(entries)} imágenes ya tienen otro anime confirmado. "
-                f"¿Asignar {series.name} a toda la selección? Se conservarán las etiquetas originales.",
-                YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-            )
-            if answer != YES:
-                return
-        self._assign(series=series, entries=entries, label_origin=origin, reviewed_conflicts=conflicts)
+        if not proposal.entries:
+            self._error(f"{proposal.excluded_photos} imágenes de Vida real excluidas. Selecciona imágenes compatibles.")
+            return
+        self._apply(proposal=proposal)
 
-    def _assign(self, _=False, *, series=None, entries=None, from_candidate=False,
-                label_origin=None, reviewed_conflicts=()):
+    def _assign(self, _=False, *, series=None, entries=None, from_candidate=False):
         if entries is None:
             entries = tuple(proposal.entry for proposal in self._proposals())
         if not entries:
@@ -930,7 +942,7 @@ class OrganizationPane(QWidget):
             series = self._choose(initial)
         if series is None:
             return
-        if label_origin is None and (not from_candidate or len(entries) > 1) and QMessageBox.question(
+        if (not from_candidate or len(entries) > 1) and QMessageBox.question(
             self, "Confirmar anime", f"¿Asignar {series.name} a {len(entries)} imágenes y preparar su movimiento?",
             YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != YES:
@@ -939,8 +951,6 @@ class OrganizationPane(QWidget):
         def ready(_):
             self.status.setText(f"{len(entries)} imágenes confirmadas como {series.name}.")
             self.labels_changed.emit()
-            if label_origin is not None and self.viewer.entry is not None:
-                self.viewer.editor.set_entry(self.viewer.entry)
             if (self.state_filter.currentData() in (org.REVIEW, org.UNKNOWN) and self.current
                     and any(e.id == self.current.entry.id for e in entries)):
                 self._navigate(True, after_assignment=True)
@@ -950,8 +960,7 @@ class OrganizationPane(QWidget):
             self._error(message)
             self.availability_changed.emit(True)
 
-        guard = {} if label_origin is None else {"label_origin": label_origin, "reviewed_conflicts": reviewed_conflicts}
-        self._write(lambda conn: org.assign(conn, entries, series, **guard), ready, failed=failed)
+        self._write(lambda conn: org.assign(conn, entries, series), ready, failed=failed)
 
     def _undo_classification(self):
         if QMessageBox.question(
@@ -1006,14 +1015,27 @@ class OrganizationPane(QWidget):
         if proposals := self._proposals():
             self.actions.move(tuple(proposal.entry.id for proposal in proposals))
 
-    def _apply(self):
+    def _assignment_approved(self, proposal):
+        message = f"{len(proposal.entries)} propuestas aprobadas para {proposal.series.name}."
+        if proposal.excluded_photos:
+            message += f" · {proposal.excluded_photos} imágenes de Vida real excluidas"
+        self.status.setText(message)
+        self.labels_changed.emit()
+        if self.viewer.entry is not None:
+            self.viewer.editor.set_entry(self.viewer.entry)
+        self.refresh()
+
+    def _apply(self, *, proposal=None):
         if not self.can_edit():
             self._error("Espera a que termine la operación activa.")
             return
         root = self._selected_root()
         if root is not None:
-            self.status.setText(f"La vista previa admite hasta {ORGANIZATION_BATCH} imágenes aprobadas por lote.")
-            self.actions.organize(root)
+            if proposal is not None:
+                self.actions.organize(root, proposal=proposal, approved=self._assignment_approved)
+            else:
+                self.status.setText(f"La vista previa admite hasta {ORGANIZATION_BATCH} imágenes aprobadas por lote.")
+                self.actions.organize(root)
 
     def _open(self, proposal):
         self.recycling_view = False

@@ -18,7 +18,8 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QTableView,
 )
 
 from animelibrary import locations as storage
@@ -33,6 +34,7 @@ from animelibrary.config import AppPaths, PROJECT_ROOT
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
+from animelibrary.file_ui import PreviewDialog
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.siglip import ImageTypeDecision
 from animelibrary.indexer import Indexer, ScanControl
@@ -608,6 +610,7 @@ class GuiTests(unittest.TestCase):
             specialist.assert_not_called()
 
             window.tabs.setCurrentWidget(organization)
+            organization.pending_types.setChecked(True)
             self.wait_for(lambda: organization.grid.isEnabled() and organization.grid.count() == 2,
                           organization.summary.text)
             organization.grid.select_page()
@@ -622,6 +625,7 @@ class GuiTests(unittest.TestCase):
             specialist.assert_called_once()
 
             window.tabs.setCurrentWidget(organization)
+            organization.pending_types.setChecked(False)
             self.wait_for(lambda: organization.grid.count() == 1, organization.summary.text)
             photo = organization.grid.item(0)
             self.assertEqual(photo.text(), "foto.png")
@@ -676,6 +680,9 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.query.text, "shared")
         self.assertEqual(library.profile_selector.currentData(), "art")
 
+        capacity = patch.object(grid, "visible_capacity", return_value=1)
+        capacity.start()
+        self.addCleanup(capacity.stop)
         library._resize_page(1)
         self.wait_for(lambda: not library._loading and grid.count() == 1, library.count.text)
         item = grid.item(0)
@@ -784,19 +791,70 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, before)
 
-    def test_organization_anime_chip_assigns_single_and_multiple_selection(self):
+    def test_organization_ctrl_shift_and_drag_keep_selection(self):
         for index in range(5):
+            with Image.new("RGB", (16, 17), (0, index * 40, 80)) as image:
+                image.save(self.source / f"{index}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        grid = organizer.grid
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 5, organizer.summary.text)
+
+        def gesture(row, modifiers, *, jiggle=False):
+            point = QPointF(grid.visualItemRect(grid.item(row)).center())
+            left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+            grid.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, point, point, left, left, modifiers))
+            if jiggle:
+                moved = point + QPointF(QApplication.startDragDistance() + 1, 0)
+                grid.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, moved, moved, none, left, modifiers))
+            grid.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, point, point, left, none, modifiers))
+
+        ctrl, shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+        plain = Qt.KeyboardModifier.NoModifier
+        with patch("animelibrary.library_widgets.QDrag") as drag:
+            gesture(0, plain)
+            for row in range(1, 5):
+                gesture(row, ctrl, jiggle=True)
+            self.assertEqual(len(grid.selected), 5)
+            gesture(2, ctrl)
+            self.assertEqual(len(grid.selected), 4)
+            gesture(0, plain)
+            organizer.refresh()
+            self.wait_for(grid.isEnabled, organizer.summary.text)
+            gesture(4, shift, jiggle=True)
+            self.assertEqual(len(grid.selected), 5)
+            gesture(0, plain)
+            gesture(2, ctrl)
+            gesture(4, ctrl | shift, jiggle=True)
+            self.assertEqual(len(grid.selected), 4)
+            drag.assert_not_called()
+        grid.gesture.emit(None, plain)
+        self.assertEqual(organizer.selection_count.text(), "0 seleccionadas")
+
+    def test_organization_anime_chip_approves_single_and_multiple(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        for index in range(6):
             with Image.new("RGB", (16, 17), (0, index * 40, 80)) as image:
                 image.save(self.source / f"{index}.png")
         originals = {path: path.read_bytes() for path in self.source.iterdir()}
         with closing(connect(self.paths.database)) as conn:
             storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
             self._index_art(conn, [self.source])
             ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
             for image_id in ids.values():
                 edit_label(conn, image_id, "visual", "cabello rosa")
             edit_label(conn, ids["0.png"], "anime", "naruto")
             edit_label(conn, ids["1.png"], "visual", "naruto")
+            edit_label(conn, ids["4.png"], "anime", "bleach")
+            set_image_type(conn, (ids["5.png"],), REAL_LIFE)
             org.analyze(conn)
 
         window = MainWindow(self.paths, None)
@@ -805,7 +863,9 @@ class GuiTests(unittest.TestCase):
         organizer = window.organization
         window.tabs.setCurrentWidget(organizer)
         grid = organizer.grid
-        self.wait_for(lambda: grid.isEnabled() and grid.count() == 5, organizer.summary.text)
+        profile = window.profile_settings.profile
+        profile.setCurrentIndex(profile.findData("both"))
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 6, organizer.summary.text)
 
         def select(name):
             item = next(grid.item(row) for row in range(grid.count()) if grid.item(row).text() == name)
@@ -825,25 +885,58 @@ class GuiTests(unittest.TestCase):
         self.assertNotIsInstance(chip("naruto"), AnimeLabelButton)
         self.assertNotIsInstance(chip("cabello rosa"), AnimeLabelButton)
         select("0.png")
-        with patch.object(QMessageBox, "question") as confirmation:
-            self.assertIsInstance(chip("naruto"), AnimeLabelButton)
+        previews = []
+
+        def review(dialog):
+            table = dialog.findChild(QTableView).model()
+            text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+            previews.append((dialog.windowTitle(), table.rowCount(), text, set(grid.selected)))
+            ok = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+            if len(previews) in (1, 3, 5):
+                return QDialog.DialogCode.Rejected
+            if len(previews) == 4:
+                self.assertFalse(ok.isEnabled())
+                dialog.authorize.setChecked(True)
+            self.assertTrue(ok.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        def finish(n, assignments):
+            self.wait_for(lambda: len(previews) == n and not window.file_actions.active
+                          and count() == assignments and grid.isEnabled(), organizer.status.text)
+
+        with patch.object(PreviewDialog, "exec", new=review), patch.object(
+            window.file_actions, "_execute"
+        ) as move:
             self._right_release(chip("naruto"))
-            self.wait_for(lambda: not organizer.writing and count() == 1 and grid.isEnabled(), organizer.status.text)
+            finish(1, 0)
             self.assertEqual(set(grid.selected), {ids["0.png"]})
+            self._right_release(chip("naruto"))
+            finish(2, 1)
             chip("cabello rosa").click()
             self.wait_for(lambda: grid.isEnabled() and organizer.content_tag == "cabello_rosa", organizer.status.text)
+            self.assertEqual(set(grid.selected), {ids["0.png"]})
             grid.select_page()
-            grid.setCurrentItem(next(grid.item(row) for row in range(5) if grid.item(row).text() == "0.png"))
+            grid.setCurrentItem(next(grid.item(row) for row in range(6) if grid.item(row).text() == "0.png"))
             organizer._details()
             self._right_release(chip("naruto"))
-            self.wait_for(lambda: not organizer.writing and count() == 5 and grid.isEnabled(), organizer.status.text)
+            finish(3, 1)
             self.assertEqual(set(grid.selected), set(ids.values()))
+            self._right_release(chip("naruto"))
+            finish(4, 5)
+            self.assertEqual(previews[3][:2], ("Aprobar propuestas", 5))
+            self.assertIn("Vida real excluidas", previews[3][2])
+            self.assertEqual(previews[3][3], set(ids.values()))
             self.assertEqual(organizer.content_tag, "cabello_rosa")
-            confirmation.assert_not_called()
+            organizer.approve.click()
+            finish(5, 5)
+            self.assertEqual(previews[4][0], "Organizar por anime")
+            move.assert_not_called()
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(conn.execute("SELECT count(DISTINCT tag_id) FROM organization_assignments").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
-            self.assertEqual(len(org.page(conn, 0, None, content_tag="cabello rosa")[0]), 5)
+            assigned = {r[0] for r in conn.execute("SELECT image_id FROM organization_assignments")}
+            self.assertNotIn(ids["5.png"], assigned)
+            self.assertIn("bleach", {label.name for label in labels_for(conn, ids["4.png"])})
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
 
     def test_retry_mode_counts_selected_unclassified_and_refreshes_both_views(self):
@@ -874,7 +967,9 @@ class GuiTests(unittest.TestCase):
             "animelibrary.analysis_ui.SiglipModel", return_value=Classifier()
         ), patch("animelibrary.analysis_ui.open_model") as specialist, patch.object(
             AiSettingsPane, "notify_completion"
-        ), patch("animelibrary.analysis_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+        ), patch("animelibrary.analysis_ui.QMessageBox.question", side_effect=(
+            QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes,
+        )) as confirm:
             window = MainWindow(self.paths, None)
             window.show()
             self.addCleanup(self._close_test_window, window)
@@ -894,9 +989,17 @@ class GuiTests(unittest.TestCase):
             with closing(connect(self.paths.database)) as conn:
                 by_name = dict(conn.execute("SELECT name,image_type FROM images"))
             self.assertEqual(by_name, {"destino.png": REAL_LIFE, "origen.png": UNCLASSIFIED})
-            analysis.scope.setCurrentIndex(0)
-            analysis.start.click()
+            analysis.retry_all.click()
             self.wait_for(lambda: analysis.worker is None and confirm.call_count == 2, analysis.status.text)
+            self.assertIn("SigLIP 2", confirm.call_args.args[2])
+            self.assertIn("Primer lote · 1 de 1", confirm.call_args.args[2])
+            self.assertEqual(analysis.progress.status, "cancelled")
+            with closing(connect(self.paths.database)) as conn:
+                self.assertEqual(conn.execute("SELECT image_type FROM images WHERE name='origen.png'").fetchone()[0],
+                                 UNCLASSIFIED)
+            analysis.retry_all.click()
+            self.wait_for(lambda: analysis.worker is None and confirm.call_count == 3, analysis.status.text)
+            self.assertEqual((analysis.progress.processed, analysis.progress.real, analysis.progress.batch), (1, 1, 1))
             specialist.assert_not_called()
             window.tabs.setCurrentWidget(organizer)
             self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.summary.text)
@@ -935,26 +1038,36 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: grid.isEnabled() and {grid.item(i).text() for i in range(grid.count())} == names,
                           organizer.summary.text)
 
-        expect({"arte.png", "pendiente.png"})
+        expect({"arte.png"})
         self.assertTrue(organizer.assign_anime.isVisible())
         self.assertTrue(organizer.approve.isEnabled())
         profile.setCurrentIndex(profile.findData("real"))
-        expect({"foto.png", "pendiente.png"})
+        expect({"foto.png"})
         self.assertTrue(organizer.assign_anime.isHidden())
         self.assertTrue(organizer.approve.isHidden())
         self.assertTrue(organizer.analyze_button.isHidden())
         self.assertTrue(organizer.manual_move.isVisible())
         self.assertFalse(window._can_organize())
-        self.assertNotIn("identificadas", organizer.summary.text())
+        self.assertTrue(organizer.state_filter.isVisible())
+        self.assertEqual(organizer.state_filter.count(), 4)
+        self.assertIn("1 sin identificar", organizer.summary.text())
+        preferences = self.paths.load_preferences()
+        theme = self.app.property("myboruTheme")
+        organizer.pending_types.setChecked(True)
+        expect({"pendiente.png"})
+        self.assertEqual(self.paths.load_preferences(), preferences)
+        self.assertEqual(self.app.property("myboruTheme"), theme)
+        organizer.pending_types.setChecked(False)
+        expect({"foto.png"})
         profile.setCurrentIndex(profile.findData("both"))
-        expect({"arte.png", "pendiente.png"})
+        expect({"arte.png", "foto.png"})
         self.assertTrue(organizer.assign_anime.isVisible())
         self.assertTrue(organizer.system_selector.isVisible())
         organizer.system_selector.setCurrentIndex(organizer.system_selector.findData("real"))
-        expect({"foto.png", "pendiente.png"})
+        expect({"foto.png"})
         self.assertTrue(organizer.assign_anime.isHidden())
         organizer.system_selector.setCurrentIndex(organizer.system_selector.findData("art"))
-        expect({"arte.png", "pendiente.png"})
+        expect({"arte.png"})
         self.assertFalse(target.exists())
 
     def test_catalog_data_reanalysis_uses_only_the_confirmed_view_selection(self):

@@ -9,7 +9,10 @@ from pathlib import Path, PureWindowsPath
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
+from .analysis_store import GENERAL_KEY
+from .general_labels import SOURCE as GENERAL_SOURCE
 from .image_types import ANIME_TYPES, REAL_LIFE, type_filter
+from .siglip_assets import MODEL_ID, MODEL_REVISION
 from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
 from .tagging import normalized_tag
 
@@ -101,18 +104,23 @@ def _default_folder(tag_id, name):
         return f"Anime {tag_id}"
 
 
-def _ensure_folder(conn, tag_id, name):
+def _available_folder(conn, tag_id, name):
     stem = _default_folder(tag_id, name)
     candidate = stem
     index = 0
-    while not conn.execute("SELECT 1 FROM anime_folders WHERE tag_id=?", (tag_id,)).fetchone():
-        key = path_key(Path(candidate))
-        if not conn.execute("SELECT 1 FROM anime_groups WHERE folder_key=?", (key,)).fetchone() and conn.execute(
-            "INSERT OR IGNORE INTO anime_folders VALUES (?,?,?)", (tag_id, candidate, key),
-        ).rowcount:
-            break
+    while conn.execute(
+        "SELECT 1 FROM anime_folders WHERE folder_key=?1 UNION ALL "
+        "SELECT 1 FROM anime_groups WHERE folder_key=?1 LIMIT 1", (path_key(Path(candidate)),),
+    ).fetchone():
         index += 1
         candidate = f"{stem} ({tag_id}-{index})"
+    return candidate
+
+
+def _ensure_folder(conn, tag_id, name):
+    if not conn.execute("SELECT 1 FROM anime_folders WHERE tag_id=?", (tag_id,)).fetchone():
+        folder = _available_folder(conn, tag_id, name)
+        conn.execute("INSERT INTO anime_folders VALUES (?,?,?)", (tag_id, folder, path_key(Path(folder))))
 
 
 ANIME_TAG_SOURCES = f"""(v.source IN ('manual', '{PIXAI_SOURCE}') OR (
@@ -197,7 +205,7 @@ def series_by_id(conn, tag_id):
            WHERE t.id=? AND t.kind='anime'""", (tag_id,),
     ).fetchone()
     if row:
-        return Series(row["id"], anime_name(row["name"]), row["folder"] or _default_folder(row["id"], row["name"]))
+        return Series(row["id"], anime_name(row["name"]), row["folder"] or _available_folder(conn, row["id"], row["name"]))
     return None
 
 
@@ -376,22 +384,43 @@ def totals(conn, image_types=()):
     ).fetchone())
 
 
+ANIME_STATE = "coalesce(r.state,2)"
+VIEW_STATE = f"""CASE
+    WHEN i.image_type='digital_art' THEN {ANIME_STATE}
+    WHEN EXISTS (SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=0)
+        THEN 1
+    WHEN i.image_type_source IS NOT 'manual' AND EXISTS (
+        SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
+            AND p.model='{MODEL_ID}' AND p.revision='{MODEL_REVISION}' AND p.status='review'
+        ) THEN 1
+    WHEN i.image_type='real_life' THEN coalesce((
+        SELECT CASE WHEN json_array_length(g.labels)>0 OR EXISTS (
+            SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=1
+        ) THEN 0 ELSE 1 END FROM analysis_label_runs g
+        WHERE g.image_id=i.id AND g.digest=i.sha256 AND g.source='{GENERAL_SOURCE}' AND g.model_key='{GENERAL_KEY}'
+            AND g.scores IS NOT NULL ORDER BY g.id DESC LIMIT 1
+        ),2)
+    ELSE 2 END"""
+REVIEW_JOIN = """LEFT JOIN organization_review r ON r.image_id=i.id AND r.digest=i.sha256
+    AND i.image_type!='real_life'"""
+
 BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.location_id,i.image_type,
-          coalesce(r.state,2) AS state,r.tag_id,coalesce(r.candidates,'[]') AS candidates,
+          {{state_sql}} AS state,r.tag_id,coalesce(r.candidates,'[]') AS candidates,
           r.crossover,r.approved,r.excluded,t.name AS series,f.folder,
           coalesce(l.status,'available') AS availability
-          FROM images i LEFT JOIN organization_review r ON i.id=r.image_id AND i.sha256=r.digest
+          FROM images i {REVIEW_JOIN}
           LEFT JOIN tags t ON t.id=r.tag_id LEFT JOIN effective_anime_folders f ON f.tag_id=t.id
           LEFT JOIN locations l ON l.id=i.location_id WHERE {ACTIVE_IMAGES}"""
 
 
-def _filters(state, location="source", *, active_tag=None, content_tag=None, navigation=False, image_types=()):
+def _filters(state, location="source", *, active_tag=None, content_tag=None, navigation=False,
+             image_types=(), view_states=False):
     scope, args = location_filter(location)
     kind, types = type_filter(image_types)
     where = f" AND {scope} AND {kind}"
     args = (*args, *types)
     if state is not None:
-        where += " AND coalesce(r.state,2)=?"
+        where += f" AND {VIEW_STATE if view_states else ANIME_STATE}=?"
         args = (*args, state)
     if active_tag is not None:
         # Bulk queries start from the tag index. A single viewer step can probe by image.
@@ -414,6 +443,31 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
         where += f" AND EXISTS ({labels} AND v.image_id=i.id)" if navigation else f" AND i.id IN ({labels})"
         args = (*args, normalized_tag(content_tag))
     return where, args
+
+
+def selection_in_filter(conn, ids, *, state=None, **filters):
+    if not ids:
+        return set()
+    where, args = _filters(state, navigation=True, **filters)
+    return {row[0] for row in conn.execute(
+        f"""SELECT i.id FROM json_each(?) picked JOIN images i ON i.id=picked.value
+            {REVIEW_JOIN} WHERE {ACTIVE_IMAGES}""" + where, (json.dumps(ids), *args),
+    )}
+
+
+def visual_identification_state(conn, image_id):
+    row = conn.execute(f"SELECT {VIEW_STATE} FROM images i {REVIEW_JOIN} WHERE i.id=?", (image_id,)).fetchone()
+    return row[0] if row else UNKNOWN
+
+
+def view_totals(conn, *, active_tag=None, content_tag=None, image_types=()):
+    where, args = _filters(None, active_tag=active_tag, content_tag=content_tag, image_types=image_types)
+    return tuple(conn.execute(
+        f"""SELECT count(*),count(*) FILTER (WHERE state=0),count(*) FILTER (WHERE state=1),
+            count(*) FILTER (WHERE state=2),count(*) FILTER (WHERE approved=1 AND excluded=0)
+            FROM (SELECT {VIEW_STATE} AS state,r.approved,r.excluded FROM images i {REVIEW_JOIN}
+                  WHERE {ACTIVE_IMAGES} {where})""", args,
+    ).fetchone())
 
 
 def _proposal(conn, row, root, labels=()):
@@ -451,34 +505,40 @@ def _proposal(conn, row, root, labels=()):
                     bool(row["approved"]), bool(row["excluded"]), issue, targets)
 
 
-def page(conn, index, root, *, state=None, location="source", active_tag=None, content_tag=None, size=None, image_types=()):
+def page(conn, index, root, *, state=None, location="source", active_tag=None, content_tag=None,
+         size=None, image_types=(), view_states=False):
     size = PAGE_SIZE if size is None else size
-    where, args = _filters(state, location, active_tag=active_tag, content_tag=content_tag, image_types=image_types)
+    where, args = _filters(state, location, active_tag=active_tag, content_tag=content_tag,
+                           image_types=image_types, view_states=view_states)
     with conn:
         conn.execute("BEGIN")
         total = conn.execute(
-            f"""SELECT count(*) FROM images i LEFT JOIN organization_review r
-                ON i.id=r.image_id AND i.sha256=r.digest WHERE {ACTIVE_IMAGES}""" + where, args
+            f"SELECT count(*) FROM images i {REVIEW_JOIN} WHERE {ACTIVE_IMAGES}" + where, args
         ).fetchone()[0]
         index = min(max(index, 0), max(0, (total - 1) // size))
-        rows = conn.execute(BASE + where + " ORDER BY i.id LIMIT ? OFFSET ?",
+        query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
+        rows = conn.execute(query + where + " ORDER BY i.id LIMIT ? OFFSET ?",
                             (*args, size, index * size)).fetchall()
         labels = display_labels_for_images(conn, tuple(row["id"] for row in rows))
     return tuple(_proposal(conn, row, root, labels.get(row["id"], ())) for row in rows), total, index
 
 
-def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=()):
-    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True, image_types=image_types)
-    row = conn.execute(BASE + where + " AND i.id=?", (*args, image_id)).fetchone()
+def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True,
+                           image_types=image_types, view_states=view_states)
+    query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
+    row = conn.execute(query + where + " AND i.id=?", (*args, image_id)).fetchone()
     if row is not None:
         return _proposal(conn, row, root, display_labels_for_images(conn, (image_id,)).get(image_id, ()))
     return None
 
 
-def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, content_tag=None, image_types=()):
-    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True, image_types=image_types)
+def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True,
+                           image_types=image_types, view_states=view_states)
+    query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
     comparison, direction = (">", "ASC") if forward else ("<", "DESC")
-    row = conn.execute(BASE + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
+    row = conn.execute(query + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
                        (*args, image_id)).fetchone()
     if row is not None:
         return _proposal(conn, row, root, display_labels_for_images(conn, (row["id"],)).get(row["id"], ()))
@@ -519,7 +579,7 @@ def series_for_image_label(conn, entry, tag_id):
     return series
 
 
-def label_assignment_conflicts(conn, entries, series):
+def split_anime_selection(conn, entries):
     picked = {entry.id: entry.digest for entry in entries}
     ids = json.dumps(tuple(picked))
     rows = conn.execute(
@@ -529,8 +589,24 @@ def label_assignment_conflicts(conn, entries, series):
     ).fetchall()
     if not rows or {row["id"]: row["sha256"] for row in rows} != picked:
         raise ValueError("La selección cambió. Vuelve a seleccionar las imágenes.")
-    if any(row["image_type"] == REAL_LIFE for row in rows):
+    photos = {row["id"] for row in rows if row["image_type"] == REAL_LIFE}
+    return tuple(entry for entry in entries if entry.id not in photos), len(photos)
+
+
+@dataclass(frozen=True, slots=True)
+class LabelAssignment:
+    origin: tuple
+    entries: tuple[ImageEntry, ...]
+    series: Series
+    conflicts: tuple[tuple[int, int], ...]
+    excluded_photos: int
+
+
+def label_assignment_conflicts(conn, entries, series):
+    compatible, photos = split_anime_selection(conn, entries)
+    if photos:
         raise ValueError("La selección incluye imágenes de Vida real. Selecciona solo Arte digital o Sin clasificar.")
+    ids = json.dumps(tuple(entry.id for entry in compatible))
     return tuple(tuple(row) for row in conn.execute(
         """WITH selected AS (SELECT value AS id FROM json_each(?)),
            previous AS (
@@ -547,15 +623,16 @@ def label_assignment_conflicts(conn, entries, series):
     ))
 
 
-def assign(conn, entries, series, *, label_origin=None, reviewed_conflicts=()):
+def assign(conn, entries, series, *, label_origin=None, reviewed_conflicts=(), expected_folder=None):
     invalid, _ = verify_entries(conn, entries)
     if not entries or invalid:
         raise ValueError("La selección contiene imágenes que ya no están disponibles.")
     with conn:
         if label_origin is not None:
             conn.execute("BEGIN IMMEDIATE")
-            if series_for_image_label(conn, *label_origin).id != series.id:
-                raise ValueError("Cambió el anime asociado a la etiqueta. Vuelve a elegirla.")
+            latest = series_for_image_label(conn, *label_origin)
+            if latest.id != series.id or (expected_folder is not None and latest.folder != expected_folder):
+                raise ValueError("Cambió el anime o su carpeta. Vuelve a revisar las propuestas.")
             if label_assignment_conflicts(conn, entries, series) != reviewed_conflicts:
                 raise ValueError("Las confirmaciones cambiaron. Vuelve a revisar la selección.")
         tag = conn.execute("SELECT name FROM tags WHERE id=? AND kind='anime'", (series.id,)).fetchone()
@@ -565,11 +642,13 @@ def assign(conn, entries, series, *, label_origin=None, reviewed_conflicts=()):
         action = conn.execute("INSERT INTO classification_actions DEFAULT VALUES").lastrowid
         for entry in entries:
             row = conn.execute(
-                f"SELECT sha256 FROM images i WHERE id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}",
+                f"SELECT sha256,image_type FROM images i WHERE id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}",
                 (entry.id, *SOURCE_ARGS),
             ).fetchone()
             if not row or row["sha256"] != entry.digest:
                 raise ValueError("Una imagen cambió desde la vista previa. Vuelve a analizarla.")
+            if row["image_type"] == REAL_LIFE:
+                raise ValueError("La selección incluye imágenes de Vida real. Selecciona solo imágenes compatibles.")
             _ensure_review(conn, entry)
             previous = conn.execute("SELECT tag_id FROM organization_assignments WHERE image_id=? AND digest=?",
                                     (entry.id, entry.digest)).fetchone()
@@ -643,8 +722,11 @@ NO_PENDING_JOB = """ AND NOT EXISTS (
 )"""
 
 
-def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, content_tag=None, image_types=ANIME_TYPES):
-    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, image_types=image_types)
+def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, content_tag=None,
+                  image_types=ANIME_TYPES, view_states=False):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, image_types=image_types,
+                           view_states=view_states)
+    where += " AND i.image_type!='real_life'"
     candidates = f"""SELECT r.image_id FROM organization_review r
         JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
         JOIN effective_anime_folders f ON f.tag_id=r.tag_id

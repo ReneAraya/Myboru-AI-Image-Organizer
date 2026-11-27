@@ -51,7 +51,8 @@ class AnalysisTests(unittest.TestCase):
         self.ids = {row["name"]: row["id"] for row in self.conn.execute("SELECT id,name FROM images")}
         self.originals = {path: path.read_bytes() for folder in (self.source, self.destination) for path in folder.iterdir()}
 
-    def run_analysis(self, source=PIXAI_SOURCE, *, selection=None, force=False, cancel=False, missing=False, retry_limit=None):
+    def run_analysis(self, source=PIXAI_SOURCE, *, selection=None, force=False, cancel=False,
+                     missing=False, retry_limit=None, global_retry=False):
         calls, progress, log = [], [], []
         conn = self.conn
 
@@ -104,6 +105,7 @@ class AnalysisTests(unittest.TestCase):
             conn, control, progress.append, log.append, options=AiOptions(model=source),
             bundle=None if missing else Bundle(self.paths.models, "local", source), make_siglip=Classifier,
             make_specialist=Specialist, selection=selection, force=force, retry_limit=retry_limit,
+            global_retry=global_retry,
         )
         return job.run(job.prepare()), calls, progress, log
 
@@ -148,6 +150,34 @@ class AnalysisTests(unittest.TestCase):
         empty, calls, _, _ = self.run_analysis(PIXAI_SOURCE, selection=(anime, self.ids["dudosa.png"]))
         self.assertEqual((empty.status, calls), ("empty", []))
         self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
+
+    def test_global_retry_freezes_available_scope_and_keeps_one_model_for_all_batches(self):
+        self.index(("anime.png", "dudosa.png", "manual.png", "ausente.png"), ("foto.png", "dudosa2.png"))
+        offline = self.paths.project_root / "desconectada"
+        offline.mkdir()
+        with Image.new("RGB", (15, 16), "yellow") as image:
+            image.save(offline / "fuera.png")
+        locations.configure(self.conn, "source", offline, self.paths.data)
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run([offline])
+        with self.conn:
+            self.conn.execute("UPDATE locations SET status='disconnected' WHERE path=?", (str(offline),))
+        absent = self.source / "ausente.png"
+        absent.unlink()  # Only a generated test fixture, to simulate a missing file.
+        set_image_type(self.conn, (self.ids["manual.png"],), UNCLASSIFIED)
+        result, calls, updates, _ = self.run_analysis(retry_limit=2, global_retry=True)
+        self.assertEqual((result.total, result.processed, result.art, result.real, result.review, result.errors),
+                         (4, 4, 1, 1, 2, 0))
+        self.assertEqual((result.batch, result.batch_total, result.batch_processed), (2, 2, 2))
+        self.assertEqual({update.batch for update in updates if update.batch}, {1, 2})
+        self.assertEqual(calls.count("siglip abierto"), 1)
+        analyzed = [call[1] for call in calls if isinstance(call, tuple) and call[0] == "siglip"]
+        self.assertCountEqual(analyzed, ("anime.png", "dudosa.png", "foto.png", "dudosa2.png"))
+        self.assertEqual(self.conn.execute(
+            "SELECT present FROM images WHERE name='ausente.png'"
+        ).fetchone()[0], 1)
+        for path, contents in self.originals.items():
+            if path != absent:
+                self.assertEqual(path.read_bytes(), contents)
 
     def test_bounded_retry_includes_cached_reviews_and_excludes_manual_decisions(self):
         self.index(("foto.png", "anime.png", "dudosa.png", "manual.png"))

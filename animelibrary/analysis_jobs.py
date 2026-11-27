@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 
 from .ai_jobs import InferenceJob
 from .ai_model import ModelUnavailable
@@ -12,7 +13,7 @@ from .database import IDENTITY_FIELDS
 from .general_labels import SOURCE as GENERAL_SOURCE
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanCancelled
-from .locations import ACTIVE_IMAGES
+from .locations import ACTIVE_IMAGES, verify_entries
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
 from .siglip import METHOD, PRIOR_METHODS, review_diagnostic
@@ -66,11 +67,18 @@ class AnalysisProgress:
     review: int = 0
     errors: int = 0
     pending_art: int = 0
+    art: int = 0
+    real: int = 0
+    batch: int = 0
+    batch_total: int = 0
+    batch_processed: int = 0
 
 
 class AnalysisJob:
     def __init__(self, conn, control, report, log, *, options, bundle, make_siglip, make_specialist,
-                 art_enabled=True, selection=None, force=False, retry_limit=None):
+                 art_enabled=True, selection=None, force=False, retry_limit=None, global_retry=False):
+        if global_retry and (selection is not None or retry_limit is None):
+            raise ValueError("El reanálisis global requiere un tamaño de lote y usa todas las ubicaciones activas.")
         if retry_limit is not None and (force or not 1 <= retry_limit <= MAX_RETRY_BATCH):
             raise ValueError("Elige un tamaño válido para el lote de imágenes sin clasificar.")
         if force and not selection:
@@ -79,6 +87,7 @@ class AnalysisJob:
         self.options, self.bundle, self.art_enabled = options, bundle, art_enabled
         self.make_siglip, self.make_specialist = make_siglip, make_specialist
         self.selection, self.force, self.retry_limit = selection, force, retry_limit
+        self.global_retry = global_retry
         self.table = INFERENCE_TABLES[options.model]
         self.key = bundle.key(options) if bundle is not None else None
 
@@ -91,7 +100,10 @@ class AnalysisJob:
         with self.conn:
             self.conn.execute("DELETE FROM analysis_scope")
             if self.retry_limit is not None:
-                return self._prepare_retry(selection)
+                count = self._prepare_retry(selection)
+                if self.global_retry:
+                    count -= self._exclude_unavailable()
+                return count
             self.conn.execute(f"""INSERT INTO analysis_scope(id,digest,need_type,need_general)
                 SELECT i.id,i.sha256,({TYPE_NEEDED}),({GENERAL_NEEDED}) FROM images i
                 WHERE {IN_SCOPE}
@@ -120,8 +132,22 @@ class AnalysisJob:
             ORDER BY (p.method IS :method), coalesce(p.analyzed_at,''), i.id
             LIMIT :limit""", {
                 "force": False, "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY,
-                "method": METHOD, "selection": selection, "limit": self.retry_limit,
+                "method": METHOD, "selection": selection, "limit": -1 if self.global_retry else self.retry_limit,
             }).rowcount
+
+    def _exclude_unavailable(self):
+        cursor, omitted = 0, 0
+        while rows := self.conn.execute("""SELECT i.id,i.location_id,i.path,i.sha256 FROM analysis_scope s
+            JOIN images i ON i.id=s.id WHERE i.id>? ORDER BY i.id LIMIT ?""", (cursor, MAX_RETRY_BATCH)).fetchall():
+            self.control.check_cancel()
+            entries = [SimpleNamespace(id=row["id"], location_id=row["location_id"],
+                                       path=Path(row["path"]), digest=row["sha256"]) for row in rows]
+            invalid, _ = verify_entries(self.conn, entries, update_catalog=False)
+            self.conn.executemany("DELETE FROM analysis_scope WHERE id=?", ((image_id,) for image_id in invalid))
+            omitted += len(invalid)
+            cursor = rows[-1]["id"]
+        self.control.check_cancel()
+        return omitted
 
     def _update(self, **fields):
         self.progress = replace(self.progress, **fields)
@@ -146,6 +172,10 @@ class AnalysisJob:
                 (cursor,),
             ).fetchall():
                 for row in rows:
+                    if self.global_retry and self.progress.processed % self.retry_limit == 0:
+                        processed = self.progress.processed
+                        self._update(batch=1 + processed // self.retry_limit, batch_processed=0,
+                                     batch_total=min(self.retry_limit, total - processed))
                     self._checkpoint()
                     if model is None:
                         model = self.make_siglip()
@@ -191,6 +221,9 @@ class AnalysisJob:
         self.progress = replace(
             self.progress, processed=self.progress.processed + 1,
             typed=self.progress.typed + typed, general=self.progress.general + (label_count is not None),
+            art=self.progress.art + (typed and decision.image_type == DIGITAL_ART),
+            real=self.progress.real + (typed and decision.image_type == REAL_LIFE),
+            batch_processed=self.progress.batch_processed + int(self.global_retry),
             general_labels=self.progress.general_labels + (label_count or 0), errors=self.progress.errors + bool(error),
         )
 

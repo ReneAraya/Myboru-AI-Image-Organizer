@@ -364,7 +364,6 @@ class TileGrid(QListWidget):
             entry = old.data(ENTRY_ROLE)
             if entry.digest and not old.icon().isNull():
                 icons[entry.id, entry.digest] = old.icon()
-        self.anchor = None
         self.clear()
         self.setEnabled(True)
         for row, payload in enumerate(rows):
@@ -388,6 +387,10 @@ class TileGrid(QListWidget):
                 lambda image, index=row: self._thumbnail(generation, index, image),
                 lambda error, index=row: self._thumbnail_error(generation, index, error),
             )
+        if self.anchor is not None and not any(
+            self.item(i).data(ENTRY_ROLE).id == self.anchor for i in range(self.count())
+        ):
+            self.anchor = None
         if self.currentItem() is not None:
             self.verticalScrollBar().setValue(scroll)
         self._sync()
@@ -488,14 +491,17 @@ class TileGrid(QListWidget):
                 self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
                 if left:
                     image_id = item.data(ENTRY_ROLE).id if item is not None else None
-                    self._pressed = (image_id, point)
+                    self._pressed = (image_id, point, event.modifiers())
                 event.accept()
                 return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if self._allow_drag and self._pressed and event.buttons() & Qt.MouseButton.LeftButton:
-            image_id, point = self._pressed
+            image_id, point, modifiers = self._pressed
+            if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+                event.accept()
+                return
             if image_id is not None and (event.position().toPoint() - point).manhattanLength() >= QApplication.startDragDistance():
                 item = self.itemAt(point)
                 if item is not None and item.data(ENTRY_ROLE).id == image_id:
@@ -512,12 +518,12 @@ class TileGrid(QListWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._pressed is not None:
-            pressed, _ = self._pressed
+            pressed, _, modifiers = self._pressed
             self._pressed = None
             item = self.itemAt(event.position().toPoint())
             released = item.data(ENTRY_ROLE).id if item is not None else None
             if released == pressed:
-                self.gesture.emit(item, event.modifiers())
+                self.gesture.emit(item, modifiers)
             event.accept()
             return
         super().mouseReleaseEvent(event)

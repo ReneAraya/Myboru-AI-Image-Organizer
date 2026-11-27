@@ -12,9 +12,11 @@ from animelibrary import locations as storage, organization as org
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
-from animelibrary.image_types import REAL_LIFE, set_image_type
+from animelibrary.analysis_store import GENERAL_KEY, record_labels
+from animelibrary.general_labels import SOURCE as GENERAL_SOURCE
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
-from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for, set_review
 from animelibrary.win_actions import rename_unique
 
 
@@ -55,6 +57,37 @@ class OrganizationTests(unittest.TestCase):
     def proposals(self):
         return {p.entry.name: p for p in org.page(self.conn, 0, self.target)[0]}
 
+    def test_photo_status_uses_current_general_evidence_and_type_scope(self):
+        names = ("identificada", "revision", "pendiente", "arte", "sin-tipo")
+        paths = [self.image(self.source, f"{name}.png", (i * 45, 0, 0)) for i, name in enumerate(names)]
+        rows = self.index()
+        photo, review, unknown, art, _ = (rows[path] for path in paths)
+        set_image_type(self.conn, (photo["id"], review["id"], unknown["id"]), REAL_LIFE)
+        set_image_type(self.conn, (art["id"],), DIGITAL_ART)
+        with self.conn:
+            record_labels(self.conn, photo, GENERAL_SOURCE, GENERAL_KEY, "CPU", ("paisaje",), {"paisaje": (-2, -3)})
+            record_labels(self.conn, review, GENERAL_SOURCE, GENERAL_KEY, "CPU", (), {"paisaje": (-12, -12)})
+            record_labels(self.conn, unknown, GENERAL_SOURCE, "obsoleto", "CPU", ("persona",), {"persona": (-1, -1)})
+        edit_label(self.conn, art["id"], "anime", "naruto")
+        org.analyze(self.conn)
+
+        photography = {"view_states": True, "image_types": (REAL_LIFE,)}
+        for state, name in ((org.IDENTIFIED, "identificada"), (org.REVIEW, "revision"), (org.UNKNOWN, "pendiente")):
+            entries, total, _ = org.page(self.conn, 0, self.target, state=state, **photography)
+            self.assertEqual(total, 1)
+            self.assertEqual(entries[0].entry.name, f"{name}.png")
+            self.assertIsNone(entries[0].anime)
+            self.assertFalse(entries[0].candidates)
+        self.assertEqual(org.view_totals(self.conn, image_types=(REAL_LIFE,)), (3, 1, 1, 1, 0))
+        known, count, _ = org.page(self.conn, 0, self.target, state=org.IDENTIFIED,
+                                   image_types=(REAL_LIFE, DIGITAL_ART), view_states=True)
+        self.assertEqual(count, 2)
+        self.assertEqual({p.entry.name for p in known}, {"identificada.png", "arte.png"})
+        self.assertEqual(org.selection_in_filter(self.conn, (photo["id"], unknown["id"]), state=org.IDENTIFIED,
+                                                 **photography), {photo["id"]})
+        set_review(self.conn, review["id"], review["sha256"], True)
+        self.assertEqual(org.visual_identification_state(self.conn, review["id"]), org.IDENTIFIED)
+
     def test_guarded_label_assignment_validates_types_confirmation_and_history(self):
         files = [self.image(self.source, f"{n}.png", (n * 60, 0, 0)) for n in range(3)]
         rows = self.index()
@@ -70,6 +103,9 @@ class OrganizationTests(unittest.TestCase):
         series = org.series_for_image_label(self.conn, origin, anime_id)
         with self.assertRaisesRegex(ValueError, "Vida real"):
             org.label_assignment_conflicts(self.conn, (origin, photo), series)
+        with self.assertRaisesRegex(ValueError, "Vida real"):
+            org.assign(self.conn, (origin, photo), series)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         self.assertEqual(photo.anime_labels, ())
         with self.assertRaisesRegex(ValueError, "ya no está disponible"):
             org.series_for_image_label(self.conn, photo, anime_id)
@@ -80,7 +116,12 @@ class OrganizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "confirmaciones cambiaron"):
             org.assign(self.conn, entries, series, label_origin=(origin, anime_id))
         originals = {path: path.read_bytes() for path in files}
-        org.assign(self.conn, entries, series, label_origin=(origin, anime_id), reviewed_conflicts=conflicts)
+        with self.assertRaisesRegex(ValueError, "carpeta"):
+            org.assign(self.conn, entries, series, label_origin=(origin, anime_id), reviewed_conflicts=conflicts,
+                       expected_folder=series.folder)
+        series = org.series_for_image_label(self.conn, origin, anime_id)
+        org.assign(self.conn, entries, series, label_origin=(origin, anime_id), reviewed_conflicts=conflicts,
+                   expected_folder=series.folder)
         self.assertEqual({label.name for label in labels_for(self.conn, id1)}, {"bleach", "naruto", "cabello_rosa"})
         assigned = self.proposals()["1.png"]
         self.assertEqual((assigned.anime.id, assigned.anime.folder), (series.id, "Grupo de prueba"))
