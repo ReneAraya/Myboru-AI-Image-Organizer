@@ -67,7 +67,7 @@ class GroupsDialog(QDialog):
         self.review_button = self._button("Revisar imágenes ordenadas", self._review, row)
         self.review_button.setToolTip("Revisa las imágenes ya organizadas que podrían moverse al destino del grupo.")
         row.addStretch()
-        self._button("Cerrar", self.reject, row).setToolTip("Vuelve a Organización.")
+        self._button("Cerrar", self.reject, row).setToolTip("Vuelve a Organizar.")
         layout.addLayout(row)
 
         self.timer = QTimer(self)

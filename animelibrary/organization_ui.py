@@ -20,6 +20,7 @@ from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import PROFILES
 from .library_widgets import ImageLabelBar, TileGrid, grid_footer
 from .file_ui import ORGANIZATION_BATCH
+from .people_strip import PeopleStrip
 from .viewer import Viewer
 
 
@@ -216,7 +217,7 @@ class DescriptiveTagDialog(QDialog):
 
     def __init__(self, parent, load, active):
         super().__init__(parent)
-        self.setWindowTitle("Etiquetas de Organización")
+        self.setWindowTitle("Etiquetas de Organizar")
         self.resize(430, 460)
         self.load = load
         self.index = 0
@@ -269,6 +270,7 @@ class OrganizationPane(QWidget):
     profile_requested = Signal(str)
     analysis_requested = Signal(object, object)
     labels_changed = Signal()
+    group_review_requested = Signal(int)
     idle = Signal()
     availability_changed = Signal(bool)
 
@@ -290,6 +292,7 @@ class OrganizationPane(QWidget):
         self.active_tag = None
         self.content_tag = None
         self.person_id = None
+        self.group_id = None
         self.current = None
         self._analyzing = self._querying = False
         self._dots = 0
@@ -339,8 +342,8 @@ class OrganizationPane(QWidget):
         self.system_selector.addItem("Ambos tipos", "both")
         self.system_selector.addItem("Arte digital", "art")
         self.system_selector.addItem("Vida real", "real")
-        self.system_selector.setAccessibleName("Vista de Organización")
-        self.system_selector.setToolTip("Elige qué sistema y qué imágenes quieres ver en Organización.")
+        self.system_selector.setAccessibleName("Vista de Organizar")
+        self.system_selector.setToolTip("Elige qué sistema y qué imágenes quieres ver en Organizar.")
         self.system_selector.currentIndexChanged.connect(self._switch_system)
         system_row = QHBoxLayout()
         profile_label = QLabel("Perfil")
@@ -362,7 +365,7 @@ class OrganizationPane(QWidget):
         system_row.addWidget(self.pending_types)
         self.content_filter_button = QPushButton()
         self.content_filter_button.setObjectName("searchChip")
-        self.content_filter_button.setToolTip("Quita el filtro de contenido de Organización.")
+        self.content_filter_button.setToolTip("Quita el filtro de contenido de Organizar.")
         self.content_filter_button.clicked.connect(lambda: self._set_content_tag(None))
         self.content_filter_button.hide()
         system_row.addWidget(self.content_filter_button)
@@ -421,10 +424,12 @@ class OrganizationPane(QWidget):
 
     @property
     def anime_enabled(self):
-        return self.system != "real"
+        return self.system != "real" and self.group_id is None
 
     @property
     def image_types(self):
+        if self.group_id is not None:
+            return REAL_LIFE, UNCLASSIFIED
         return (UNCLASSIFIED,) if self.pending_types.isChecked() else PROFILE_TYPES[self.system]
 
     def _profile_controls(self):
@@ -440,8 +445,11 @@ class OrganizationPane(QWidget):
             else "Analiza la selección o las imágenes que coinciden con los filtros."
         )
         self._sync_tag_filters()
-        self.profile_note.setVisible(self.pending_types.isChecked())
-        self.profile_note.setText("Consulta de imágenes sin clasificar fuera del filtro del perfil.")
+        self.profile_note.setVisible(self.group_id is not None or self.pending_types.isChecked())
+        self.profile_note.setText(
+            "Grupo facial activo · imágenes de Vida real y Sin clasificar."
+            if self.group_id is not None else "Consulta de imágenes sin clasificar fuera del filtro del perfil."
+        )
         self.detail.setPlaceholderText("Selecciona una imagen para consultar sus datos.")
 
     def set_profile(self, profile):
@@ -523,6 +531,10 @@ class OrganizationPane(QWidget):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
+        self.people_strip = PeopleStrip(self.paths.database, self.pool, groups=True)
+        self.people_strip.requested.connect(self.filter_group)
+        self.people_strip.review_requested.connect(self.group_review_requested.emit)
+        grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.filter_requested.connect(self._set_content_tag)
@@ -602,6 +614,7 @@ class OrganizationPane(QWidget):
 
     def stop(self):
         self.closed = True
+        self.people_strip.stop()
         self._analyzing = self._querying = False
         self._sync_activity()
         self.viewer.release()
@@ -619,6 +632,7 @@ class OrganizationPane(QWidget):
             return
         target = self._destination()
         self.root.setText(str(target or ""))
+        self.people_strip.set_scope(True)
         picked = tuple(self.grid.selected)
         if picked:
             types = self.image_types
@@ -661,8 +675,11 @@ class OrganizationPane(QWidget):
         self.active_tag_button.setAccessibleName(f"Etiqueta activa · {title}")
         self.active_tag_button.setToolTip(f"Ver o cambiar la etiqueta activa · {title}")
         self.active_tag_button.setText(title if len(title) <= 26 else title[:25] + "…")
-        self.clear_active_tag.setEnabled(series is not None or self.content_tag is not None or self.person_id is not None)
+        self.clear_active_tag.setEnabled(any(value is not None for value in (
+            series, self.content_tag, self.person_id, self.group_id,
+        )))
         self.people_filter.show_filter(self.person_id)
+        self.people_strip.set_selected(self.group_id)
         if self.content_tag:
             title = self.content_tag.replace("_", " ")
             short = title if len(title) <= 28 else title[:26] + "…"
@@ -671,8 +688,8 @@ class OrganizationPane(QWidget):
         self.content_filter_button.setVisible(bool(self.content_tag))
 
     def _clear_tag_filters(self):
-        self.active_tag = self.content_tag = self.person_id = None
-        self._sync_tag_filters()
+        self.active_tag = self.content_tag = self.person_id = self.group_id = None
+        self._profile_controls()
         self._refresh_filters()
 
     def _set_active_tag(self, series):
@@ -695,9 +712,15 @@ class OrganizationPane(QWidget):
         self.filter_person(person_id)
 
     def filter_person(self, person_id):
-        if not self.closed and person_id != self.person_id:
-            self.person_id = person_id
-            self._sync_tag_filters()
+        if not self.closed and (person_id != self.person_id or self.group_id is not None):
+            self.person_id, self.group_id = person_id, None
+            self._profile_controls()
+            self._refresh_filters(first_page=True)
+
+    def filter_group(self, group_id):
+        if not self.closed and group_id != self.group_id:
+            self.group_id, self.person_id = group_id, None
+            self._profile_controls()
             self._refresh_filters(first_page=True)
 
     def _refresh_filters(self, *, first_page=False):
@@ -806,6 +829,7 @@ class OrganizationPane(QWidget):
             "content_tag": self.content_tag,
             "image_types": self.image_types,
             "person_id": self.person_id,
+            "group_id": self.group_id,
         }
 
     def _resize_page(self, capacity):
@@ -851,7 +875,8 @@ class OrganizationPane(QWidget):
             totals = counts
             if totals is None or changed:
                 totals = org.view_totals(conn, active_tag=filters["active_tag"], content_tag=filters["content_tag"],
-                                         image_types=filters["image_types"], person_id=filters["person_id"])
+                                         image_types=filters["image_types"], person_id=filters["person_id"],
+                                         group_id=filters["group_id"])
             invalid = set(picked) - org.selection_in_filter(conn, picked, **filters)
             return (rows, total, position), totals, current, changed, invalid
 
@@ -1038,7 +1063,7 @@ class OrganizationPane(QWidget):
         if self.closed:
             return
         if not self.anime_enabled:
-            self._error("Para asignar anime, usa la vista Arte digital de Organización.")
+            self._error("Para asignar anime, usa la vista Arte digital de Organizar.")
             return
         if self.writing or not self.can_edit():
             self._error("Espera a que termine la operación activa.")

@@ -47,7 +47,7 @@ def _analyze_image(conn, target, model, engine, references, check_cancel, starte
 
 
 def analyze_selection(conn, paths, targets, control, report, report_error, *, prefer_cuda=False,
-                      model=MODEL, factory=open_engine) -> FaceProgress:
+                      model=MODEL, factory=open_engine, total=None) -> FaceProgress:
     from .ai_model import ModelUnavailable
 
     engine = people = None
@@ -66,7 +66,7 @@ def analyze_selection(conn, paths, targets, control, report, report_error, *, pr
             people = KnownPeople.load(conn, model, control.check_cancel)
         return people
 
-    state = FaceProgress(len(targets))
+    state = FaceProgress(len(targets) if total is None else total)
     report(state)
     try:
         with exclusive_inference():

@@ -33,6 +33,18 @@ def _target(row):
     return FaceTarget(row["id"], Path(row["path"]), row["sha256"], tuple(row[k] for k in IDENTITY_FIELDS))
 
 
+def scope_targets(conn, model):
+    """Iterate pending faces in the frozen analysis scope without loading the collection into Python."""
+    args = (model.name, model.version)
+    scope = f"""FROM unified_selection u JOIN images i ON i.id=u.id AND i.sha256=u.digest
+                WHERE {ELIGIBLE} AND NOT EXISTS (
+                    SELECT 1 FROM face_runs r WHERE r.image_id=i.id AND r.digest=i.sha256
+                    AND r.model=? AND r.model_version=?
+                )"""
+    total = conn.execute(f"SELECT count(*) {scope}", args).fetchone()[0]
+    return total, map(_target, conn.execute(f"SELECT i.* {scope} ORDER BY i.id", args))
+
+
 def eligible_targets(conn, selected_ids) -> tuple[FaceTarget, ...]:
     rows = conn.execute(
         f"""SELECT i.* FROM images i WHERE {ELIGIBLE}

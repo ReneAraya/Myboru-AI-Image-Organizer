@@ -132,6 +132,14 @@ def remove_association(conn, face_id):
         _record(conn, "Quitar asociación", changes)
 
 
+def reject_group_member(conn, face_id):
+    with _write(conn):
+        person, _, match = _snapshot(conn, face_id)
+        changes = []
+        _change(conn, changes, face_id, [person, None, match])
+        _record(conn, "Quitar rostro del grupo", changes)
+
+
 def split_face(conn, face_id):
     with _write(conn):
         face = _face(conn, face_id)

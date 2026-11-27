@@ -4,10 +4,10 @@ from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
-    QPlainTextEdit, QProgressBar, QPushButton, QTabWidget, QTableWidget, QTableWidgetItem,
+    QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QAbstractItemView, QHeaderView,
 )
 
@@ -17,7 +17,9 @@ from .background import TaskPool, submit
 from .database import connect
 from .files import open_original, signature
 from .indexer import ScanControl
-from .model_registry import exclusive_inference, import_model, installed_bundle, model_bundle, open_model
+from .model_registry import (
+    exclusive_inference, import_model, installed_bundle, missing_model_dependencies, model_bundle, open_model,
+)
 from .pixai_assets import PIXAI_FOLDER, WEIGHTS
 from .tag_store import AI_SOURCE, MODEL_NAMES, PIXAI_SOURCE, add_aliases, catalog_entries
 
@@ -103,14 +105,6 @@ class AiSettingsPane(QWidget):
         layout = QVBoxLayout(self.art_model_panel)
         layout.setContentsMargins(0, 0, 0, 0)
         root.addWidget(self.art_model_panel)
-        self.real_model_note = QLabel("La instalación y comprobación de SigLIP 2 están en "
-                                     "Configuración → Modelos locales → SigLIP 2.")
-        self.real_model_note.setWordWrap(True)
-        self.real_model_note.hide()
-        root.addWidget(self.real_model_note)
-        heading = QLabel("Modelos de IA local")
-        heading.setObjectName("sectionTitle")
-        layout.addWidget(heading)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
         self.model_status.setWordWrap(True)
@@ -138,6 +132,12 @@ class AiSettingsPane(QWidget):
         layout.addWidget(self.hint)
 
         form = QFormLayout()
+        self.primary = QComboBox(accessibleName="Modelo principal de Arte digital")
+        for source, title in MODEL_NAMES.items():
+            self.primary.addItem(title, source)
+        form.addRow("Modelo principal", self.primary)
+        self.alternate = QLabel()
+        form.addRow("Alternativa", self.alternate)
         self.device = QComboBox()
         self.device.setToolTip("Elige el dispositivo que usará la inferencia local.")
         self.device.addItem("Automático (CUDA si está disponible)", "auto")
@@ -191,6 +191,7 @@ class AiSettingsPane(QWidget):
             self.notice.setText(f"No se pudo leer la configuración. {error}")
         self.saved_options = options
         self.active_source = options.model
+        self.primary.currentIndexChanged.connect(self._pick_primary)
         self.device.setCurrentIndex(self.device.findData(options.device))
         for category, value in options.pixai_thresholds.items():
             self.thresholds[category].setValue(value)
@@ -207,10 +208,19 @@ class AiSettingsPane(QWidget):
         self.refresh_model_status()
         self.changed.emit()
 
-    def set_profile(self, profile):
-        self.art_model_panel.setVisible(profile != "real")
-        self.real_model_note.setVisible(profile == "real")
-        self.refresh_model_status()
+    def _pick_primary(self):
+        source = self.primary.currentData()
+        if source == self.active_source:
+            return
+        if not self.can_test():
+            self.notice.setText("Espera a que termine la operación activa.")
+            self.refresh_model_status()
+            return
+        try:
+            self.select_model(source)
+        except (OSError, ValueError) as error:
+            self.notice.setText(str(error))
+            self.refresh_model_status()
 
     @staticmethod
     def _threshold():
@@ -229,6 +239,8 @@ class AiSettingsPane(QWidget):
             try:
                 bundles[key] = model_bundle(self.paths, key)
                 state = "Instalado" if bundles[key] else "Pendiente de importar"
+                if bundles[key] is not None and (missing := missing_model_dependencies(key)):
+                    state += " · Faltan dependencias: " + ", ".join(missing)
             except Exception as error:
                 bundles[key] = None
                 errors[key] = state = str(error)
@@ -240,6 +252,9 @@ class AiSettingsPane(QWidget):
         self.model_status.setText("\n".join(entries))
         self.bundles, self.bundle_errors = bundles, errors
         self.bundle = bundles[source]
+        with QSignalBlocker(self.primary):
+            self.primary.setCurrentIndex(self.primary.findData(source))
+        self.alternate.setText(MODEL_NAMES[AI_SOURCE if source == PIXAI_SOURCE else PIXAI_SOURCE])
         pixai = source == PIXAI_SOURCE
         self.wd_fields.setVisible(not pixai)
         self.pixai_fields.setVisible(pixai)
@@ -248,6 +263,7 @@ class AiSettingsPane(QWidget):
             if pixai else "Importa la carpeta con model.onnx y selected_tags.csv de WD."
         )
         busy = self.importing or self.testing
+        self.primary.setEnabled(not busy)
         for key, action in self.import_actions.items():
             action.setEnabled(not busy and bundles[key] is None)
         self.import_button.setEnabled(any(action.isEnabled() for action in self.import_actions.values()))
@@ -389,18 +405,21 @@ class TagsPane(QWidget):
         self.cancelling = False
         self.closing = False
         layout = QVBoxLayout(self)
-        self.analysis_tabs = QTabWidget()
         self.technical_tab = self._job_tab()
-        self.analysis_tabs.addTab(self._catalog_tab(), "Nombres y alias")
-        layout.addWidget(self.analysis_tabs)
+        self.start.hide()
+        layout.addWidget(self.technical_tab)
         self.settings.changed.connect(self._model_changed)
         self._load_latest()
         self._buttons()
-        self._catalog_refresh()
 
-    def add_analysis(self, pane):
-        self.analysis_tabs.insertTab(0, pane, "Análisis")
-        self.analysis_tabs.setCurrentWidget(pane)
+    def open_catalog(self, parent):
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("Nombres y alias del catálogo")
+        dialog.resize(630, 440)
+        QVBoxLayout(dialog).addWidget(self._catalog_tab())
+        self._catalog_refresh()
+        dialog.exec()
+        dialog.deleteLater()
 
     def sync_model_controls(self):
         self._buttons()

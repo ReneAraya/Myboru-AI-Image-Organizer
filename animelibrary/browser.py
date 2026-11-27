@@ -22,6 +22,7 @@ from .library import (
 )
 from .library_widgets import ImageLabelBar, SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
 from .locations import checked_neighbor, checked_page, verify_entries, visible_selection
+from .people_strip import PeopleStrip
 from .profiles import PROFILES
 from .viewer import Viewer
 from .win_actions import reveal_in_explorer
@@ -238,6 +239,9 @@ class LibraryPane(QWidget):
                         self.selection_count, self.label_tools, self.move_selected, self.undo_button):
             toolbar.addWidget(control)
         results.addLayout(toolbar)
+        self.people_strip = PeopleStrip(self.paths.database, self._query_pool)
+        self.people_strip.requested.connect(self.filter_person)
+        results.addWidget(self.people_strip)
         self.grid = TileGrid(self.cache, self.sizes)
         self.grid.setAccessibleName("Resultados de la biblioteca")
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -332,7 +336,8 @@ class LibraryPane(QWidget):
     def _render_search(self):
         tokens = search_tokens(self.query.text)
         active = {search_key(term) for term in tokens}
-        self.people_filter.show_filter(self.query.person_id)
+        self.people_filter.show_filter(None if self.people_strip.enabled_scope else self.query.person_id)
+        self.people_strip.set_selected(self.query.person_id)
         self.chips.set_terms(tokens)
         self.viewer.search_chips.set_terms(tokens)
         self.viewer.editor.set_active_tags(active)
@@ -416,9 +421,11 @@ class LibraryPane(QWidget):
         if profile == self.profile:
             return
         self.profile = profile
+        self.people_strip.set_scope(profile in ("real", "both"))
         with QSignalBlocker(self.type_display):
             self.type_display.setCurrentIndex(self.type_display.findData("profile"))
         self._type_scope_changed()
+        self._render_search()
 
     def _type_scope_changed(self):
         mode = self.type_display.currentData()
@@ -502,6 +509,7 @@ class LibraryPane(QWidget):
         if self._closed:
             return
         self.destination_notice.setVisible(not has_destination)
+        self.people_strip.set_scope(self.profile in ("real", "both"))
         picked = tuple(self.grid.selected)
         if picked:
             types = self.query.image_types
@@ -860,6 +868,7 @@ class LibraryPane(QWidget):
 
     def stop(self):
         self._closed = True
+        self.people_strip.stop()
         self.complete_timer.stop()
         self.viewer.release()
         self._query_pool.clear()

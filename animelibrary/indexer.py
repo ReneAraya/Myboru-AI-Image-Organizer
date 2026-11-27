@@ -11,7 +11,7 @@ from .files import (
     EXTENSIONS, is_link, native_path, normalize_roots, quick_record,
     read_image, require_plain_directory, within,
 )
-from .locations import guard_scan_directory, refresh_status, registered_descendants
+from .locations import guard_scan_directory, membership, refresh_status, registered_descendants
 from .models import ImageRecord, ScanError, ScanProgress
 
 
@@ -66,11 +66,14 @@ class Indexer:
         excluded: Path,
         control: ScanControl,
         report: Callable[[ScanProgress], None] | None = None,
+        *,
+        source_only: bool = False,
     ):
         self.catalog = catalog
         self.excluded = excluded
         self.control = control
         self.report = report
+        self.source_only = source_only
         self._directories: list[Path] = []
         self._images = []
         self._errors: list[ScanError] = []
@@ -103,7 +106,7 @@ class Indexer:
             self._checkpoint()
             self._flush()
             refresh_status(self.catalog.conn)
-            self.catalog.complete(self.scan_id, self.control.check_cancel)
+            self.catalog.complete(self.scan_id, self.control.check_cancel, source_only=self.source_only)
         except ScanCancelled:
             self._flush()
             self.catalog.set_status(self.scan_id, "cancelled")
@@ -125,6 +128,10 @@ class Indexer:
     def _visit(self, directory: Path) -> bool:
         failed = False
         try:
+            if self.source_only:
+                location = membership(self.catalog.conn, directory / "_")
+                if location is not None and location.role == "destination":
+                    return False
             if not guard_scan_directory(self.catalog.conn, directory):
                 self._directories.extend(registered_descendants(self.catalog.conn, directory))
                 return False
@@ -179,7 +186,7 @@ class Indexer:
         self._images.append((record, previous))
 
     def _checkpoint(self) -> None:
-        self.control.checkpoint(self._save_and_publish)
+        self.control.checkpoint(self._publish_pause)
         count = len(self._directories) + len(self._images) + len(self._errors)
         if count >= BATCH_SIZE:
             self._flush()
@@ -193,12 +200,18 @@ class Indexer:
             self._images.clear()
             self._errors.clear()
 
+    def _publish_pause(self) -> None:
+        self._flush()
+        self._publish(paused=True)
+
     def _save_and_publish(self) -> None:
         self._flush()
         self._publish()
 
-    def _publish(self) -> ScanProgress:
+    def _publish(self, *, paused=False) -> ScanProgress:
         progress = self.catalog.progress(self.scan_id, self._directory)
+        if paused:
+            progress = replace(progress, status="paused")
         self._last_report = monotonic()
         if self.report is not None:
             self.report(progress)

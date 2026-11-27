@@ -232,9 +232,19 @@ class FaceReviewDialog(QDialog):
             self.face_offset += direction * review.PAGE_SIZE
             self._refresh_faces()
 
-    def _refresh(self):
+    def focus_group(self, group_id):
+        self.mode.setCurrentIndex(self.mode.findData("group"))
+        with closing(connect(self.database)) as conn:
+            count = conn.execute("SELECT count(DISTINCT group_id) FROM current_faces WHERE group_id>?",
+                                 (group_id,)).fetchone()[0]
+        self.subject_offset = count // review.PAGE_SIZE * review.PAGE_SIZE
+        self.face_offset = 0
+        self._refresh(group_id)
+
+    def _refresh(self, group_id=None):
         mode = self.mode.currentData()
         previous = self._selected(self.subjects)
+        wanted = group_id if group_id is not None else previous["id"] if previous else None
         self.subjects.blockSignals(True)
         self.subjects.clear()
         try:
@@ -254,7 +264,7 @@ class FaceReviewDialog(QDialog):
                     text = f'Grupo {row["id"]} · {row["faces"]} rostros · {row["pending"]} pendientes'
                 item = _item(text, dict(row))
                 self.subjects.addItem(item)
-                if previous and previous["id"] == row["id"]:
+                if wanted == row["id"]:
                     self.subjects.setCurrentItem(item)
             if self.subjects.currentItem() is None and self.subjects.count():
                 self.subjects.setCurrentRow(0)
@@ -307,7 +317,9 @@ class FaceReviewDialog(QDialog):
         for key in ("confirm", "details"):
             getattr(self, key + "_button").setEnabled(face is not None)
         self.accept_match_button.setEnabled(bool(face and face["state"] == "review" and not face["person"]))
-        self.remove_button.setEnabled(bool(face and (face["person"] or face["state"] == "review")))
+        self.remove_button.setEnabled(bool(face and (
+            face["person"] or face["state"] == "review" or face["group_id"] is not None
+        )))
         self.split_button.setEnabled(bool(face and face["group_id"] is not None))
         for key in ("confirm_group", "merge"):
             getattr(self, key + "_button").setEnabled(bool(subject and mode == "group"))
@@ -363,7 +375,9 @@ class FaceReviewDialog(QDialog):
         self._write(review.confirm_faces, (row["id"],), person_id=row["candidate_id"])
 
     def _remove(self):
-        self._write(review.remove_association, self._selected(self.faces)["id"])
+        face = self._selected(self.faces)
+        operation = review.remove_association if face["person"] or face["state"] == "review" else review.reject_group_member
+        self._write(operation, face["id"])
 
     def _split(self):
         self._write(review.split_face, self._selected(self.faces)["id"])

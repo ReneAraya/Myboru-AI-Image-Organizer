@@ -265,7 +265,7 @@ class Catalog:
                LIMIT 1""", (scan_id, digest, key),
         ).fetchone() is not None)
 
-    def complete(self, scan_id: int, check_cancel: Callable[[], None]) -> None:
+    def complete(self, scan_id: int, check_cancel: Callable[[], None], *, source_only=False) -> None:
         row = self.conn.execute("SELECT failed FROM scans WHERE id = ?", (scan_id,)).fetchone()
         if row["failed"] or self.next_directory(scan_id) is not None:
             self.set_status(scan_id, "incomplete")
@@ -280,9 +280,10 @@ class Catalog:
                     """UPDATE images SET present = 0
                        WHERE path_key >= ? AND path_key < ? AND present = 1 AND seen_run != ?
                          AND location_detached=0
+                         AND (NOT ? OR location_id IN (SELECT id FROM locations WHERE role='source'))
                          AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=images.location_id
                                          AND (l.status!='available' OR l.role='retired'))""",
-                    (lower, upper, scan_id),
+                    (lower, upper, scan_id, source_only),
                 ).rowcount
                 check_cancel()
 

@@ -12,8 +12,8 @@ from .ai_model import ModelUnavailable
 from .background import TaskPool, submit
 from .database import connect
 from .indexer import ScanControl
-from .model_registry import exclusive_inference
-from .siglip import SiglipModel
+from .model_registry import exclusive_inference, missing_model_dependencies
+from .siglip import METHOD, SiglipModel
 from .siglip_assets import REAL_MODEL_NAMES, TOTAL_BYTES, install_siglip, installed_siglip
 from .type_jobs import TypeJob, count_candidates
 
@@ -82,8 +82,10 @@ class TypePane(QWidget):
         form.addRow("Dispositivo", self.device)
         self.selection_source = QComboBox()
         self.selection_source.addItem("Selección de Biblioteca", "destination")
-        self.selection_source.addItem("Selección de Organización", "source")
+        self.selection_source.addItem("Selección de Organizar", "source")
         form.addRow("Vista para la selección", self.selection_source)
+        form.labelForField(self.selection_source).hide()
+        self.selection_source.hide()
         layout.addLayout(form)
 
         asset_row = QHBoxLayout()
@@ -114,6 +116,7 @@ class TypePane(QWidget):
         self.cancel.clicked.connect(self._cancel)
         for button in (self.pending, self.selected, self.pause, self.resume, self.cancel):
             actions.addWidget(button)
+            button.hide()
         actions.addStretch()
         layout.addLayout(actions)
 
@@ -132,6 +135,8 @@ class TypePane(QWidget):
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(300)
         layout.addWidget(self.log, 1)
+        self.log.hide()
+        self.bar.hide()
         self.download_percent.connect(self.bar.setValue)
         self.refresh_model_status()
 
@@ -144,13 +149,15 @@ class TypePane(QWidget):
         self.refresh_model_status()
 
     def refresh_model_status(self):
-        self.model.setText(REAL_MODEL_NAMES[self.active_source])
+        self.model.setText(f"{REAL_MODEL_NAMES[self.active_source]} · criterio {METHOD.rsplit('-', 1)[-1]}")
         self.installable = False
         self.installation_error = ""
         try:
             self.folder = installed_siglip(self.paths)
             self.installable = self.folder is None
             message = "Modelo pendiente de instalar" if self.folder is None else "Modelo instalado y verificado"
+            if self.folder is not None and (missing := missing_model_dependencies(self.active_source)):
+                message += " · Faltan dependencias: " + ", ".join(missing)
         except (OSError, ValueError) as error:
             self.folder = None
             self.installation_error = message = str(error)
@@ -162,6 +169,7 @@ class TypePane(QWidget):
         active = self.worker is not None
         ready = self.folder is not None and not self.busy() and not self.closing
         self.install.setEnabled(self.installable and not self.busy() and not self.closing)
+        self.bar.setVisible(self.installing)
         self.pending.setEnabled(ready)
         self.selected.setEnabled(ready)
         self.pause.setEnabled(active and not self.paused and not self.cancelling)

@@ -409,7 +409,7 @@ BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.locati
 
 
 def _filters(state, location="source", *, active_tag=None, content_tag=None, navigation=False,
-             image_types=(), view_states=False, person_id=None):
+             image_types=(), view_states=False, person_id=None, group_id=None):
     scope, args = location_filter(location)
     kind, types = type_filter(image_types)
     where = f" AND {scope} AND {kind}"
@@ -417,6 +417,9 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
     if person_id is not None:
         where += " AND i.id IN (SELECT image_id FROM face_visible_people WHERE person_id=?)"
         args = (*args, person_id)
+    if group_id is not None:
+        where += " AND i.id IN (SELECT image_id FROM current_faces WHERE group_id=?)"
+        args = (*args, group_id)
     if state is not None:
         where += f" AND {VIEW_STATE if view_states else ANIME_STATE}=?"
         args = (*args, state)
@@ -476,8 +479,8 @@ def visual_identification_state(conn, image_id):
     return row[0] if row else UNKNOWN
 
 
-def view_totals(conn, *, active_tag=None, content_tag=None, image_types=(), person_id=None):
-    where, args = _filters(None, active_tag=active_tag, content_tag=content_tag, image_types=image_types, person_id=person_id)
+def view_totals(conn, *, active_tag=None, content_tag=None, image_types=(), person_id=None, group_id=None):
+    where, args = _filters(None, active_tag=active_tag, content_tag=content_tag, image_types=image_types, person_id=person_id, group_id=group_id)
     return tuple(conn.execute(
         f"""SELECT count(*),count(*) FILTER (WHERE state=0),count(*) FILTER (WHERE state=1),
             count(*) FILTER (WHERE state=2),count(*) FILTER (WHERE approved=1 AND excluded=0)
@@ -522,10 +525,10 @@ def _proposal(conn, row, root, labels=(), people=()):
 
 
 def page(conn, index, root, *, state=None, location="source", active_tag=None, content_tag=None,
-         size=None, image_types=(), view_states=False, person_id=None):
+         size=None, image_types=(), view_states=False, person_id=None, group_id=None):
     size = PAGE_SIZE if size is None else size
     where, args = _filters(state, location, active_tag=active_tag, content_tag=content_tag,
-                           image_types=image_types, view_states=view_states, person_id=person_id)
+                           image_types=image_types, view_states=view_states, person_id=person_id, group_id=group_id)
     with conn:
         conn.execute("BEGIN")
         total = conn.execute(
@@ -543,9 +546,9 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, c
     return proposals, total, index
 
 
-def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False, person_id=None):
+def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False, person_id=None, group_id=None):
     where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True,
-                           image_types=image_types, view_states=view_states, person_id=person_id)
+                           image_types=image_types, view_states=view_states, person_id=person_id, group_id=group_id)
     query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
     row = conn.execute(query + where + " AND i.id=?", (*args, image_id)).fetchone()
     if row is not None:
@@ -555,9 +558,9 @@ def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content
     return None
 
 
-def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False, person_id=None):
+def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, content_tag=None, image_types=(), view_states=False, person_id=None, group_id=None):
     where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True,
-                           image_types=image_types, view_states=view_states, person_id=person_id)
+                           image_types=image_types, view_states=view_states, person_id=person_id, group_id=group_id)
     query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
     comparison, direction = (">", "ASC") if forward else ("<", "DESC")
     row = conn.execute(query + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
@@ -748,9 +751,9 @@ NO_PENDING_JOB = """ AND NOT EXISTS (
 
 
 def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, content_tag=None,
-                  image_types=ANIME_TYPES, view_states=False, person_id=None):
+                  image_types=ANIME_TYPES, view_states=False, person_id=None, group_id=None):
     where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, image_types=image_types,
-                           view_states=view_states, person_id=person_id)
+                           view_states=view_states, person_id=person_id, group_id=group_id)
     where += " AND i.image_type!='real_life'"
     candidates = f"""SELECT r.image_id FROM organization_review r
         JOIN images i ON i.id=r.image_id AND i.sha256=r.digest

@@ -141,7 +141,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(window.settings_tabs.tabText(0), "Perfil")
             self.assertEqual(window.settings_tabs.tabText(2), "Datos de la biblioteca")
             pane = window.profile_settings
-            self.assertEqual(pane.findChildren(QComboBox), [pane.profile, pane.model_choice])
+            self.assertEqual(pane.findChildren(QComboBox), [pane.profile])
             self.assertEqual(pane.profile.currentText(), "Arte digital")
             self.assertEqual(self.app.styleSheet(), DARK)
             self.assertTrue(window.tags.start.isEnabled())
@@ -157,8 +157,9 @@ class GuiTests(unittest.TestCase):
                 self.assertFalse(window.tags.complete_ratings.isEnabled())
                 self.assertFalse(window.ai_settings.test_button.isEnabled())
                 self.assertTrue(window.catalog_data.reanalysis_button.isHidden())
-                self.assertTrue(window.ai_settings.art_model_panel.isHidden())
-                self.assertIs(window.tags.analysis_tabs.currentWidget(), window.analysis)
+                self.assertTrue(window.art_model_section.isHidden())
+                self.assertFalse(window.face_model_section.isHidden())
+                self.assertEqual(window.tabs.tabText(window.tabs.indexOf(window.analysis)), "Análisis")
                 self.assertTrue(window.analysis.start.isEnabled())
                 window.tags._launch(False)
                 window.ai_settings._test()
@@ -190,110 +191,59 @@ class GuiTests(unittest.TestCase):
         self.paths._save_json(self.paths.ai_settings, {"model": "invalid", "device": "cpu", "batch": 4})
         self.paths._save_json(self.paths.real_model_settings, ["invalid"])
         self.paths.save_completion_sound(False)
-        weights = self.paths.models / siglip_assets.MODEL_FOLDER / "model.safetensors"
-        weights.parent.mkdir(parents=True)
-        weights.write_bytes(b"fixture weights")
-        files = dict.fromkeys(("model.safetensors", "config.json"), None)
-        config = weights.with_name("config.json")
+        folder = self.paths.models / siglip_assets.MODEL_FOLDER
+        folder.mkdir(parents=True)
+        (folder / "model.safetensors").write_bytes(b"fixture weights")
+        config = folder / "config.json"
         config.write_text("{}", encoding="utf-8")
-
-        def verify_fixture():
-            weights.with_name("verified.json").write_text(json.dumps({
-                "revision": siglip_assets.MODEL_REVISION,
-                "files": siglip_assets._signatures(weights.parent),
-            }), encoding="utf-8")
-
+        receipt = folder / "verified.json"
+        files = dict.fromkeys(("model.safetensors", "config.json"), None)
         with patch.dict(siglip_assets.FILES, files, clear=True), patch.object(siglip_assets, "urlopen") as network, patch(
             "animelibrary.ai_ui.model_bundle", side_effect=lambda _paths, source: object() if source == PIXAI_SOURCE else None,
         ), patch("animelibrary.ai_ui.open_model") as art, patch("animelibrary.type_ui.SiglipModel") as real, patch(
-            "animelibrary.profiles_ui.missing_model_dependencies", return_value=(),
-        ), patch("animelibrary.ai_ui.winsound.PlaySound") as sound:
-            verify_fixture()
+            "animelibrary.ai_ui.winsound.PlaySound"
+        ) as sound:
+            receipt.write_text(json.dumps({
+                "revision": siglip_assets.MODEL_REVISION, "files": siglip_assets._signatures(folder),
+            }), encoding="utf-8")
             window = MainWindow(self.paths, None)
             self.addCleanup(self._close_test_window, window)
-            pane = window.profile_settings
-            self.assertEqual([pane.profile.itemText(i) for i in range(3)], ["Arte digital", "Vida real", "Ambos"])
+            models, profile = window.ai_settings, window.profile_settings
+            siglip = window.type_classification
             self.assertEqual(window.settings_tabs.tabText(1), "Modelos locales")
-            self.assertTrue(any(label.text() == "Modelos activos" for label in pane.findChildren(QLabel)))
-            self.assertFalse(hasattr(window.ai_settings, "source"))
-            self.assertIsInstance(window.type_classification.model, QLabel)
-            self.assertEqual(window.type_classification.model.text(), "SigLIP 2 Base")
-            self.assertEqual(window.ai_settings.active_source, PIXAI_SOURCE)
-            self.assertIn("PixAI v1.0 · Seleccionado · Instalado · Disponible", pane.model_status.text())
-            self.assertIn("WD SwinV2 v3 · Alternativa · Pendiente de instalar", pane.model_status.text())
+            self.assertIn("criterio v5", siglip.model.text())
+            self.assertIn("instalado", siglip.installed_status.text())
+            self.assertEqual(models.primary.currentData(), PIXAI_SOURCE)
+            self.assertIn("WD SwinV2", models.alternate.text())
+            self.assertFalse(profile.completion_sound.isChecked())
+            self.assertIn("PixAI v1.0 · Instalado", models.model_status.text())
             with patch("animelibrary.ai_ui.QFileDialog.getExistingDirectory", return_value="") as picker:
-                action = window.ai_settings.import_actions[AI_SOURCE]
-                self.assertTrue(action.isEnabled())
-                action.trigger()
+                models.import_actions[AI_SOURCE].trigger()
                 picker.assert_called_once()
-            self.assertFalse(pane.change_model.isChecked())
-            self.assertFalse(pane.model_choice.isEnabled())
-            self.assertFalse(pane.save_model.isEnabled())
-            self.assertFalse(pane.completion_sound.isChecked())
-            self.assertEqual(load_options(self.paths).model, PIXAI_SOURCE)
-            self.assertEqual(
-                [control for control in window.settings_tabs.findChildren(QCheckBox)
-                 if control.text() == pane.completion_sound.text()],
-                [pane.completion_sound],
-            )
 
-            pane.change_model.setChecked(True)
-            self.assertTrue(pane.model_choice.isEnabled())
-            pane.model_choice.setCurrentIndex(pane.model_choice.findData(AI_SOURCE))
-            self.assertIn("PixAI v1.0 · Seleccionado", pane.model_status.text())
-            pane.save_model.click()
-            self.assertIn("WD SwinV2 v3 · Seleccionado", pane.model_status.text())
+            models.primary.setCurrentIndex(models.primary.findData(AI_SOURCE))
+            self.assertEqual(models.active_source, AI_SOURCE)
+            self.assertIn("PixAI", models.alternate.text())
             options = load_options(self.paths)
             self.assertEqual((options.model, options.device, options.batch), (AI_SOURCE, "cpu", 4))
-            self.assertFalse(window.tags.start.isEnabled())
 
-            pane.profile.setCurrentIndex(pane.profile.findData("real"))
-            self.assertFalse(pane.change_model.isChecked())
-            self.assertFalse(pane.model_choice.isEnabled())
-            self.assertEqual(pane.model_choice.count(), 1)
-            self.assertEqual(pane.model_status.text(), "SigLIP 2 Base · Seleccionado · Instalado · Disponible")
+            profile.profile.setCurrentIndex(profile.profile.findData("real"))
+            self.assertTrue(window.art_model_section.isHidden())
+            self.assertFalse(window.face_model_section.isHidden())
+            self.assertFalse(window.siglip_model_section.isHidden())
             config.unlink()
-            window.type_classification.refresh_model_status()
-            self.assertIn("Archivos locales inválidos · No disponible", pane.model_status.text())
+            siglip.refresh_model_status()
+            self.assertIsNone(siglip.folder)
+            self.assertTrue(siglip.installation_error)
             config.write_text("{}", encoding="utf-8")
-            weights.with_name("verified.json").write_text("[]", encoding="utf-8")
-            window.type_classification.refresh_model_status()
-            self.assertIn("Archivos locales inválidos · No disponible", pane.model_status.text())
-            verify_fixture()
-            window.type_classification.refresh_model_status()
-            self.assertIn("Instalado · Disponible", pane.model_status.text())
-            with patch("animelibrary.profiles_ui.missing_model_dependencies", return_value=("torch",)):
-                window.type_classification.refresh_model_status()
-                self.assertIn("Instalado · Faltan dependencias", pane.model_status.text())
-            pane.change_model.setChecked(True)
-            pane.save_model.click()
-            self.assertEqual(json.loads(self.paths.real_model_settings.read_text(encoding="utf-8")),
-                             siglip_assets.MODEL_ID)
+            receipt.write_text("[]", encoding="utf-8")
+            siglip.refresh_model_status()
+            self.assertTrue(siglip.installation_error)
 
-            pane.profile.setCurrentIndex(pane.profile.findData("both"))
-            self.assertFalse(pane.change_model.isChecked())
-            self.assertFalse(pane.change_model.isEnabled())
-            self.assertFalse(pane.model_choice.isEnabled())
-            self.assertFalse(pane.both_note.isHidden())
-            self.assertEqual(pane.both_note.text(),
-                             "Para cambiar un modelo, selecciona primero Arte digital o Vida real y realiza el cambio allí. "
-                             "Las selecciones se aplicarán automáticamente al perfil Ambos.")
-            self.assertIn("Arte digital · WD SwinV2 v3 · Seleccionado", pane.model_status.text())
-            self.assertIn("Vida real · SigLIP 2 Base · Seleccionado", pane.model_status.text())
-            self.assertNotIn("PixAI", pane.model_status.text())
-
-            reopened = MainWindow(AppPaths(self.paths.project_root), None)
-            self.addCleanup(self._close_test_window, reopened)
-            other = reopened.profile_settings
-            self.assertEqual(other.profile.currentText(), "Ambos")
-            self.assertEqual(other.model_status.text(), pane.model_status.text())
-            self.assertFalse(other.change_model.isChecked())
-            self.assertEqual(reopened.ai_settings.active_source, AI_SOURCE)
-            self.assertEqual(reopened.type_classification.active_source, siglip_assets.MODEL_ID)
-            self.assertFalse(other.completion_sound.isChecked())
-            other.profile.setCurrentIndex(other.profile.findData("art"))
-            self.assertEqual(other.model_choice.currentData(), AI_SOURCE)
-            self.assertFalse(other.model_choice.isEnabled())
+            profile.profile.setCurrentIndex(profile.profile.findData("both"))
+            self.assertFalse(window.art_model_section.isHidden())
+            self.assertFalse(window.face_model_section.isHidden())
+            self.assertEqual(AppPaths(self.paths.project_root).load_preferences().profile, "both")
             network.assert_not_called()
             art.assert_not_called()
             real.assert_not_called()
@@ -456,7 +406,6 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: not library._loading and library.grid.count() == 2, library.count.text)
             window.tabs.setCurrentWidget(window.settings_tabs)
             window.settings_tabs.setCurrentWidget(window.local_models)
-            window.local_models.setCurrentWidget(pane)
             with patch("animelibrary.type_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
                 pane.pending.click()
                 self.wait_for(lambda: pane.worker is None, pane.status.text)
@@ -512,7 +461,7 @@ class GuiTests(unittest.TestCase):
             window.show()
             self.addCleanup(self._close_test_window, window)
             library, organizer, pane, tags = window.library, window.organization, window.type_classification, window.tags
-            window.tabs.setCurrentWidget(tags)
+            window.tabs.setCurrentWidget(window.analysis)
             tags.start.click()
             self.wait_for(lambda: tags.worker is None, tags.status.text)
             self.assertIn("0 imágenes elegibles", tags.status.text())
@@ -526,7 +475,6 @@ class GuiTests(unittest.TestCase):
 
             window.tabs.setCurrentWidget(window.settings_tabs)
             window.settings_tabs.setCurrentWidget(window.local_models)
-            window.local_models.setCurrentWidget(pane)
             with patch("animelibrary.type_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
                 pane.pending.click()
                 self.wait_for(lambda: pane.worker is None, pane.status.text)
@@ -534,7 +482,8 @@ class GuiTests(unittest.TestCase):
 
             organizer.state_filter.setCurrentIndex(organizer.state_filter.findData(org.IDENTIFIED))
             self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 0, organizer.summary.text)
-            window.local_models.setCurrentWidget(tags.technical_tab)
+            window.tabs.setCurrentWidget(window.analysis)
+            window.analysis.specialist_toggle.setChecked(True)
             tags.start.click()
             self.wait_for(lambda: tags.worker is None, tags.status.text)
             configured.assert_called_with(self.paths, PIXAI_SOURCE)
@@ -616,9 +565,8 @@ class GuiTests(unittest.TestCase):
             organization.pending_types.setChecked(True)
             self.wait_for(lambda: organization.grid.isEnabled() and organization.grid.count() == 2,
                           organization.summary.text)
-            organization.grid.select_page()
-            window.tabs.setCurrentWidget(window.tags)
-            analysis.scope.setCurrentIndex(analysis.scope.findData("source"))
+            self.assertFalse(organization.grid.selected)
+            window.tabs.setCurrentWidget(analysis)
             analysis.start.click()
             self.wait_for(lambda: analysis.worker is None and analysis.progress is not None, analysis.status.text)
             self.assertIn("Análisis finalizado", analysis.status.text())
@@ -980,29 +928,27 @@ class GuiTests(unittest.TestCase):
             library.profile_selector.setCurrentIndex(library.profile_selector.findData("real"))
             library.type_display.setCurrentIndex(library.type_display.findData("pending"))
             self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
-            library.grid.select_page()
-            window.tabs.setCurrentWidget(window.tags)
-            analysis.retry.setChecked(True)
-            analysis.retry_limit.setValue(1)
-            analysis.scope.setCurrentIndex(analysis.scope.findData("destination"))
-            analysis.start.click()
+            window.tabs.setCurrentWidget(analysis)
+            analysis.roles["source"].setChecked(False)
+            analysis.reanalyze.click()
             self.wait_for(lambda: analysis.worker is None and analysis.progress is not None, analysis.status.text)
-            self.assertIn("1 imagen sin clasificar", confirm.call_args.args[2])
+            self.assertIn("Imágenes elegibles · 1", confirm.call_args.args[2])
             self.assertEqual((analysis.progress.total, analysis.progress.typed), (1, 1))
             with closing(connect(self.paths.database)) as conn:
                 by_name = dict(conn.execute("SELECT name,image_type FROM images"))
             self.assertEqual(by_name, {"destino.png": REAL_LIFE, "origen.png": UNCLASSIFIED})
-            analysis.retry_all.click()
+            analysis.roles["source"].setChecked(True)
+            analysis.reanalyze.click()
             self.wait_for(lambda: analysis.worker is None and confirm.call_count == 2, analysis.status.text)
             self.assertIn("SigLIP 2", confirm.call_args.args[2])
-            self.assertIn("Primer lote · 1 de 1", confirm.call_args.args[2])
+            self.assertIn("Sin clasificar (tipo visual) · 1", confirm.call_args.args[2])
             self.assertEqual(analysis.progress.status, "cancelled")
             with closing(connect(self.paths.database)) as conn:
                 self.assertEqual(conn.execute("SELECT image_type FROM images WHERE name='origen.png'").fetchone()[0],
                                  UNCLASSIFIED)
-            analysis.retry_all.click()
+            analysis.reanalyze.click()
             self.wait_for(lambda: analysis.worker is None and confirm.call_count == 3, analysis.status.text)
-            self.assertEqual((analysis.progress.processed, analysis.progress.real, analysis.progress.batch), (1, 1, 1))
+            self.assertEqual((analysis.progress.processed, analysis.progress.real), (1, 1))
             specialist.assert_not_called()
             window.tabs.setCurrentWidget(organizer)
             self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.summary.text)
@@ -1086,7 +1032,7 @@ class GuiTests(unittest.TestCase):
             org_view.analyze_button.click()
             self.wait_for(lambda: len(calls) == 1 and window.analysis.worker is None, window.analysis.status.text)
             self.assertEqual(confirm.call_args.args[1], "Analizar etiquetas")
-            self.assertIn("Imágenes disponibles · 1", confirm.call_args.args[2])
+            self.assertIn("Imágenes elegibles · 1", confirm.call_args.args[2])
             self.assertEqual(calls, [("parque.png", False, True)])
             self.assertEqual(labels("parque.png"), {"zona_verde", "documento", "texto_visible"})
             window.tabs.setCurrentWidget(org_view)
@@ -3029,7 +2975,7 @@ class StartupWindow(MainWindow):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         assert [self.tabs.tabText(i) for i in range(self.tabs.count())] == [
-            "Biblioteca", "Organización", "Ubicaciones", "Etiquetas", "Estadísticas", "Configuración"
+            "Biblioteca", "Organizar", "Ubicaciones", "Análisis", "Estadísticas", "Configuración"
         ]
         assert self.locations.isAncestorOf(self.start_button)
         assert self.windowTitle() == "Myboru – AI Image Organizer"

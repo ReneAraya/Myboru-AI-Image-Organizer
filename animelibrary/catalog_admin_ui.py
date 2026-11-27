@@ -18,7 +18,7 @@ class CatalogDataPane(QWidget):
     cleaned = Signal(str)
     replaced = Signal()
 
-    def __init__(self, paths, available, selected_ids, reanalyze):
+    def __init__(self, paths, available, selected_ids, reanalyze, open_aliases=None):
         super().__init__()
         self.paths, self.available = paths, available
         self.selected_ids, self.reanalyze = selected_ids, reanalyze
@@ -31,13 +31,16 @@ class CatalogDataPane(QWidget):
 
         self.selection_source = QComboBox()
         self.selection_source.addItem("Selección de Biblioteca", "destination")
-        self.selection_source.addItem("Selección de Organización", "source")
+        self.selection_source.addItem("Selección de Organizar", "source")
         self.selection_source.setToolTip("Elige la vista que contiene las imágenes que quieres reanalizar.")
         layout.addWidget(self.selection_source)
         self.reanalysis_button = self._button(
             layout, "Reanalizar con PixAI…", "Actualiza las predicciones PixAI de las imágenes seleccionadas.",
             self._reanalyze,
         )
+        if open_aliases is not None:
+            self._button(layout, "Administrar nombres y alias…",
+                         "Consulta y edita los nombres de anime y personaje del catálogo.", open_aliases)
         self._button(layout, "Crear respaldo SQLite…", "Guarda una copia verificable del catálogo en data/backups.",
                      self._backup)
         descriptions = {

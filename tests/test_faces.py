@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
+from animelibrary.analysis_plan import run_plan
 from animelibrary.catalog_admin import backup_catalog, restore_catalog
 from animelibrary.config import AppPaths
 from animelibrary.database import SCHEMA_VERSION, Catalog, connect, initialize
@@ -286,8 +287,7 @@ class FaceTests(FaceFixture):
         app = self.app()
         conn = self.catalog()
         eligible, rejected = self.images(conn, (1, UNCLASSIFIED, self.source), (3, DIGITAL_ART, self.source))
-        with patch("animelibrary.ai_ui.AiSettingsPane.notify_completion") as notify:
-            window = MainWindow(self.paths, None, preferences=Preferences(profile="art"))
+        window = MainWindow(self.paths, None, preferences=Preferences(profile="art"))
         def close_window():
             window.close()
             deadline = time.monotonic() + 5
@@ -298,30 +298,36 @@ class FaceTests(FaceFixture):
             self.assertFalse(window._busy())
             self.dispose_widget(window)
         self.addCleanup(close_window)
-        pane = window.faces
-        self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Biblioteca", "Organización", "Ubicaciones", "Etiquetas", "Estadísticas", "Configuración"])
-        self.assertEqual(window.tags.analysis_tabs.tabText(window.tags.analysis_tabs.indexOf(pane)), "Rostros")
+        analysis = window.analysis
         self.assertEqual(conn.execute("SELECT count(*) FROM face_runs").fetchone()[0], 0)
-        pane.selected_ids = lambda role: (eligible, rejected) if role == "source" else ()
-        pane.scope.setCurrentIndex(2)
-        with patch("animelibrary.face_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
-            pane.start.click()
-        self.assertFalse(pane.busy())
-        with patch("animelibrary.face_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+        analysis.selected_ids = lambda role: (eligible, rejected) if role == "source" else ()
+
+        def launch():
+            analysis.selected_faces.click()
+            deadline = time.monotonic() + 5
+            while analysis.worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.005)
+            self.assertIsNone(analysis.worker, analysis.status.text())
+
+        with patch.object(window.ai_settings, "notify_completion") as notify, patch.object(
+            QInputDialog, "getItem", return_value=("Organizar", True)
+        ), patch.object(QMessageBox, "question",
+                        side_effect=(QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)) as confirm:
+            launch()
+            self.assertEqual(conn.execute("SELECT count(*) FROM face_runs").fetchone()[0], 0)
+
             def synthetic(*args, **kwargs):
-                return analyze_selection(*args, **kwargs, factory=lambda *_: fixture_engine())
-            with patch("animelibrary.face_ui.analyze_selection", side_effect=synthetic):
-                pane.start.click()
-                deadline = time.monotonic() + 5
-                while pane.busy() and time.monotonic() < deadline:
-                    app.processEvents()
-                    time.sleep(0.005)
-            self.assertFalse(pane.busy(), pane.status.text())
-            self.assertIn("Archivos elegibles · 1", confirm.call_args.args[2])
-            self.assertIn("Omitidos · 1", confirm.call_args.args[2])
-        self.assertEqual(pane.bar.value(), 1)
-        self.assertIn("1 rostros", pane.status.text())
+                def analyze(*params, **options):
+                    return analyze_selection(*params, **options, factory=lambda *_: fixture_engine())
+                return run_plan(*args, **kwargs, analyze_faces=analyze)
+
+            with patch("animelibrary.analysis_ui.run_plan", side_effect=synthetic):
+                launch()
+            self.assertIn("Imágenes elegibles · 1", confirm.call_args.args[2])
+            self.assertIn("YuNet + SFace", confirm.call_args.args[2])
+        self.assertEqual(analysis.bar.value(), 1)
+        self.assertIn("1 rostros", analysis.status.text())
         self.assertEqual(len(faces_for_image(conn, eligible)), 1)
         self.assertEqual(faces_for_image(conn, rejected), ())
         notify.assert_called_once()

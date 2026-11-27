@@ -29,7 +29,7 @@ MAX_RETRY_BATCH = 500
 SELECTED = "(:selection IS NULL OR i.id IN (SELECT value FROM json_each(:selection)))"
 RETRY_SCOPE = f"""{IN_SCOPE} AND {SELECTED} AND i.image_type='unclassified'
     AND i.image_type_source IS NOT 'manual'"""
-TYPE_NEEDED = """i.image_type_source IS NOT 'manual' AND (:force OR (
+TYPE_NEEDED = """:run_type AND i.image_type_source IS NOT 'manual' AND (:force_type OR (
     i.image_type_source IS NULL AND NOT EXISTS (
         SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
             AND p.model=:model AND p.revision=:revision
@@ -39,10 +39,10 @@ TYPE_NEEDED = """i.image_type_source IS NOT 'manual' AND (:force OR (
             ))
     )
 ))"""
-GENERAL_NEEDED = """:force OR NOT EXISTS (
+GENERAL_NEEDED = """:run_labels AND (:force_labels OR NOT EXISTS (
     SELECT 1 FROM analysis_label_runs g WHERE g.image_id=i.id AND g.digest=i.sha256
         AND g.source=:general_source AND g.model_key=:general_key
-)"""
+))"""
 
 
 def count_unclassified(conn, selection, limit):
@@ -72,11 +72,15 @@ class AnalysisProgress:
     batch: int = 0
     batch_total: int = 0
     batch_processed: int = 0
+    facial: int = 0
+    faces: int = 0
+    indexed: int = 0
 
 
 class AnalysisJob:
     def __init__(self, conn, control, report, log, *, options, bundle, make_siglip, make_specialist,
-                 art_enabled=True, selection=None, force=False, retry_limit=None, global_retry=False):
+                 art_enabled=True, selection=None, force=False, retry_limit=None, global_retry=False,
+                 scope_table=False, run_type=True, run_labels=True, force_type=None, force_labels=None):
         if global_retry and (selection is not None or retry_limit is None):
             raise ValueError("El reanálisis global requiere un tamaño de lote y usa todas las ubicaciones activas.")
         if retry_limit is not None and (force or not 1 <= retry_limit <= MAX_RETRY_BATCH):
@@ -86,7 +90,11 @@ class AnalysisJob:
         self.conn, self.control, self.report, self.log = conn, control, report, log
         self.options, self.bundle, self.art_enabled = options, bundle, art_enabled
         self.make_siglip, self.make_specialist = make_siglip, make_specialist
-        self.selection, self.force, self.retry_limit = selection, force, retry_limit
+        self.selection, self.retry_limit = selection, retry_limit
+        self.scope_table = scope_table
+        self.run_type, self.run_labels = run_type, run_labels
+        self.force_type = force if force_type is None else force_type
+        self.force_labels = force if force_labels is None else force_labels
         self.global_retry = global_retry
         self.table = INFERENCE_TABLES[options.model]
         self.key = bundle.key(options) if bundle is not None else None
@@ -105,19 +113,22 @@ class AnalysisJob:
                 if self.global_retry:
                     count -= self._exclude_unavailable()
                 return count
+            scope = """AND EXISTS (SELECT 1 FROM unified_selection u
+                WHERE u.id=i.id AND u.digest=i.sha256)""" if self.scope_table else ""
             self.conn.execute(f"""INSERT INTO analysis_scope(id,digest,need_type,need_general)
                 SELECT i.id,i.sha256,({TYPE_NEEDED}),({GENERAL_NEEDED}) FROM images i
-                WHERE {IN_SCOPE}
-                AND {SELECTED}
-                AND (
-                    ({TYPE_NEEDED}) OR (i.image_type='real_life' AND ({GENERAL_NEEDED}))
-                    OR (i.image_type='digital_art' AND :art_enabled AND (:force OR NOT EXISTS (
-                        SELECT 1 FROM {self.table} f JOIN active_image_specialist a ON a.image_id=f.image_id
-                        WHERE f.image_id=i.id AND f.digest=i.sha256 AND f.model_key=:key AND f.state='done'
-                            AND a.source=:specialist AND a.digest=i.sha256
-                    )))
+                WHERE {IN_SCOPE} AND {SELECTED} {scope} AND ({TYPE_NEEDED}
+                    OR (i.image_type='real_life' AND ({GENERAL_NEEDED}))
+                    OR (:run_labels AND i.image_type='digital_art' AND :art_enabled
+                        AND (:force_labels OR NOT EXISTS (
+                            SELECT 1 FROM {self.table} f JOIN active_image_specialist a ON a.image_id=f.image_id
+                            WHERE f.image_id=i.id AND f.digest=i.sha256 AND f.model_key=:key AND f.state='done'
+                                AND a.source=:specialist AND a.digest=i.sha256
+                        )))
                 )""", {
-                    "force": self.force, "model": MODEL_ID, "method": METHOD, "revision": MODEL_REVISION,
+                    "run_type": self.run_type, "run_labels": self.run_labels,
+                    "force_type": self.force_type, "force_labels": self.force_labels,
+                    "model": MODEL_ID, "method": METHOD, "revision": MODEL_REVISION,
                     "prior_methods": json.dumps(PRIOR_METHODS),
                     "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY, "art_enabled": self.art_enabled,
                     "specialist": self.options.model, "key": self.key,
@@ -132,7 +143,7 @@ class AnalysisJob:
             WHERE {RETRY_SCOPE}
             ORDER BY (p.method IS :method), coalesce(p.analyzed_at,''), i.id
             LIMIT :limit""", {
-                "force": False, "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY,
+                "run_labels": True, "force_labels": False, "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY,
                 "method": METHOD, "selection": selection, "limit": -1 if self.global_retry else self.retry_limit,
             }).rowcount
 
@@ -202,9 +213,9 @@ class AnalysisJob:
             )
             if decision is not None and decision.image_type == UNCLASSIFIED:
                 self.log(f'{row["name"]} · {review_diagnostic(decision)}')
-                if self.force and row["image_type"] != UNCLASSIFIED:
+                if self.force_type and row["image_type"] != UNCLASSIFIED:
                     raise ValueError("La nueva evaluación es inconclusa. Se conservan el tipo y las etiquetas anteriores.")
-            needs_specialist = (self.force and self.art_enabled and decision is not None
+            needs_specialist = (self.force_type and self.force_labels and self.art_enabled and decision is not None
                                 and decision.image_type == DIGITAL_ART and row["image_type"] == REAL_LIFE)
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
@@ -260,7 +271,7 @@ class AnalysisJob:
             self._update(reused=count)
 
     def _specialist(self):
-        if not self.art_enabled or self.retry_limit is not None:
+        if not self.run_labels or not self.art_enabled or self.retry_limit is not None:
             return "complete"
         if self.bundle is None:
             count = self.conn.execute(f"""SELECT count(*) FROM analysis_scope s
@@ -274,7 +285,7 @@ class AnalysisJob:
             return "complete"
 
         self._update(phase="specialist", processed=0, phase_total=0)
-        if not self.force:
+        if not self.force_labels:
             self._reuse_specialist()
         initial_errors = self.progress.errors
 
@@ -286,7 +297,7 @@ class AnalysisJob:
 
         InferenceJob(
             self.conn, self.options, self.bundle, self.control, report, self.log, self.make_specialist,
-            analysis_scope=True, force=self.force,
+            analysis_scope=True, force=self.force_labels,
         ).run()
         changed = self.conn.execute("""SELECT count(*) FROM analysis_scope
             WHERE pending_art_type IS NOT NULL AND failed=0

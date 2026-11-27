@@ -6,7 +6,7 @@ PROFILES = {
     "real": ("Vida real", "Muestra fotografías y documentos clasificados como Vida real."),
     "both": ("Ambos", "Muestra Arte digital y Vida real."),
 }
-REAL_UNAVAILABLE = "SigLIP 2 añade etiquetas visuales generales. La identificación individual de personas queda para otra etapa."
+REAL_DESCRIPTION = "SigLIP 2 añade etiquetas visuales. Los nombres de personas se gestionan desde Análisis."
 
 
 @dataclass(frozen=True, slots=True)

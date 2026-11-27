@@ -1,12 +1,13 @@
 from contextlib import closing
 from datetime import datetime
+from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QPushButton, QScrollArea, QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
     QWidget,
 )
 
@@ -17,7 +18,7 @@ from .browser import LibraryPane
 from .catalog_admin_ui import CatalogDataPane
 from .branding import APP_NAME, application_icon
 from .config import AppPaths
-from .database import RESUMABLE, connect
+from .database import Catalog, RESUMABLE, connect
 from .face_ui import FacePane
 from .file_ui import FileActions
 from .files import path_key
@@ -35,6 +36,7 @@ from .worker import ScanWorker, StatsWorker
 
 STATUS = {
     "running": "Escaneando",
+    "paused": "Pausado",
     "complete": "Escaneo completo",
     "cancelled": "Escaneo cancelado · reanudable",
     "interrupted": "Escaneo interrumpido · reanudable",
@@ -117,21 +119,19 @@ class MainWindow(QMainWindow):
         )
         self.type_classification.changed.connect(self._image_types_changed)
         self.type_classification.idle.connect(self._close_when_idle)
-        self.analysis = AnalysisPane(
-            paths, self.ai_settings, self._can_classify_types, self._maintenance_selection,
-            lambda: self.preferences.art_enabled, lambda: self.type_classification.device.currentData(),
-        )
-        self.analysis.changed.connect(self._image_types_changed)
-        self.analysis.idle.connect(self._close_when_idle)
-        self.tags.add_analysis(self.analysis)
-        self.faces = FacePane(paths, self._can_classify_types, self._maintenance_selection,
-                              self.ai_settings.notify_completion)
+        self.faces = FacePane(paths, self._can_classify_types)
         self.faces.idle.connect(self._close_when_idle)
         self.faces.changed.connect(self._refresh_people)
         self.faces.person_requested.connect(self._show_person_photos)
-        self.tags.analysis_tabs.insertTab(1, self.faces, "Rostros")
+        self.analysis = AnalysisPane(
+            paths, self.ai_settings, self._can_classify_types, self._maintenance_selection,
+            lambda: self.preferences.art_enabled, lambda: self.type_classification.device.currentData(), self.faces,
+        )
+        self.analysis.add_label_tools(self.tags)
+        self.analysis.changed.connect(self._analysis_finished)
+        self.analysis.idle.connect(self._close_when_idle)
         self.profile_settings = ProfilePane(
-            paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
+            paths, self.preferences, self._can_change_analysis,
         )
         self.profile_settings.changed.connect(self._preferences_changed)
         self.library.profile_requested.connect(self._request_profile)
@@ -146,6 +146,7 @@ class MainWindow(QMainWindow):
             open_locations=self._open_locations, profile=self.preferences.profile,
         )
         self.organization.profile_requested.connect(self._request_profile)
+        self.organization.group_review_requested.connect(self.faces.review)
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)
         self.locations.changed.connect(self._locations_changed)
@@ -184,19 +185,17 @@ class MainWindow(QMainWindow):
         self.tags.idle.connect(self._close_when_idle)
         self.ai_settings.idle.connect(self._close_when_idle)
         self.tabs.addTab(self.library, "Biblioteca")
-        self.tabs.addTab(self.organization, "Organización")
+        self.tabs.addTab(self.organization, "Organizar")
         self.tabs.addTab(self.locations, "Ubicaciones")
-        self.tabs.addTab(self.tags, "Etiquetas")
+        self.tabs.addTab(self.analysis, "Análisis")
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
         self.settings_tabs = QTabWidget()
         self.settings_tabs.addTab(self.profile_settings, "Perfil")
-        self.local_models = QTabWidget()
-        self.local_models.addTab(self.ai_settings, "Modelos de arte")
-        self.local_models.addTab(self.type_classification, "SigLIP 2")
-        self.local_models.addTab(self.tags.technical_tab, "Etiquetado especializado")
+        self.local_models = self._local_model_settings()
         self.settings_tabs.addTab(self.local_models, "Modelos locales")
         self.catalog_data = CatalogDataPane(
             paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
+            lambda: self.tags.open_catalog(self),
         )
         self._profile_tools()
         self.catalog_data.operating.connect(self._set_maintenance)
@@ -220,8 +219,34 @@ class MainWindow(QMainWindow):
         self.refresh_stats()
         self.file_actions.restore_journal()
 
+    def _local_model_settings(self):
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setAccessibleName("Modelos locales")
+        content = QWidget()
+        layout = QVBoxLayout(content)
+
+        def section(title, pane, description=None):
+            group = QGroupBox(title)
+            inner = QVBoxLayout(group)
+            if description:
+                inner.addWidget(QLabel(description, wordWrap=True))
+            inner.addWidget(pane)
+            layout.addWidget(group)
+            return group
+
+        self.siglip_model_section = section(
+            "Tipo visual y Vida real · SigLIP 2", self.type_classification,
+            "SigLIP 2 identifica el tipo visual de las imágenes y permite distinguir Arte digital, "
+            "Vida real y contenido pendiente. Se utiliza en todos los perfiles.",
+        )
+        self.art_model_section = section("Arte digital · PixAI y WD SwinV2", self.ai_settings)
+        self.face_model_section = section("Rostros · YuNet y SFace", self.faces)
+        layout.addStretch()
+        scroll.setWidget(content)
+        return scroll
+
     def _can_change_analysis(self):
-        return not (self.tags.worker or self.ai_settings.testing)
+        return not (self._analysis_busy() or self.ai_settings.testing or self.ai_settings.importing)
 
     def _request_profile(self, profile):
         selector = self.profile_settings.profile
@@ -243,7 +268,10 @@ class MainWindow(QMainWindow):
         profile = self.preferences.profile
         self.ai_settings.art_enabled = self.preferences.can_run(ART)
         self.catalog_data.set_art_enabled(self.ai_settings.art_enabled, art_visible=profile != "real")
-        self.ai_settings.set_profile(profile)
+        self.art_model_section.setVisible(profile != "real")
+        self.face_model_section.setVisible(profile != "art")
+        self.ai_settings.refresh_model_status()
+        self.faces.refresh_models()
         self.tags.sync_model_controls()
         self.analysis.refresh_models()
 
@@ -260,6 +288,21 @@ class MainWindow(QMainWindow):
         self.organization.refresh()
         self._refresh_open_editors()
 
+    def _analysis_finished(self):
+        self.library.people_strip.refresh()
+        self.organization.people_strip.refresh()
+        self._image_types_changed()
+        self._availability_changed(False)
+        try:
+            with closing(connect(self.paths.database)) as conn:
+                latest = Catalog(conn).latest()
+        except (OSError, SqlError):
+            return
+        if latest is not None:
+            self.latest = latest
+            self._show_progress(latest)
+            self._sync_buttons()
+
     def _can_maintain(self):
         return not self._closing and not self._busy()
 
@@ -273,9 +316,8 @@ class MainWindow(QMainWindow):
 
     def _reanalyze_selection(self, selection):
         if self.tags.reanalyze(selection):
-            self.tabs.setCurrentWidget(self.settings_tabs)
-            self.settings_tabs.setCurrentWidget(self.local_models)
-            self.local_models.setCurrentWidget(self.tags.technical_tab)
+            self.analysis.specialist_toggle.setChecked(True)
+            self.tabs.setCurrentWidget(self.analysis)
             return True
         return False
 
@@ -286,11 +328,12 @@ class MainWindow(QMainWindow):
 
     def _launch_label_analysis(self, entries, *, force):
         if self.analysis.launch_selection(entries, force=force):
-            self.tags.analysis_tabs.setCurrentWidget(self.analysis)
-            self.tabs.setCurrentWidget(self.tags)
+            self.tabs.setCurrentWidget(self.analysis)
 
     def _refresh_people(self):
-        self.library.people_filter.show_filter(self.library.query.person_id)
+        self.library.people_strip.refresh()
+        self.organization.people_strip.refresh()
+        self.library._render_search()
         self.organization.people_filter.show_filter(self.organization.person_id)
         self._refresh_labels()
 
