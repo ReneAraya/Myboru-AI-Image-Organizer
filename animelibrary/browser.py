@@ -225,11 +225,12 @@ class LibraryPane(QWidget):
         self.move_selected = QPushButton("Mover")
         self.move_selected.setToolTip("Mueve las imágenes seleccionadas a la carpeta que elijas.")
         self.move_selected.clicked.connect(self._move_selection)
+        self.label_tools = QPushButton("Etiquetas de selección")
         self.undo_button = QPushButton("Deshacer")
         self.undo_button.setToolTip("Revierte la última operación reversible cuando es posible.")
         self.undo_button.clicked.connect(self._undo_move)
         for control in (self.select_page_button, self.clear_selection_button,
-                        self.selection_count, self.move_selected, self.undo_button):
+                        self.selection_count, self.label_tools, self.move_selected, self.undo_button):
             toolbar.addWidget(control)
         results.addLayout(toolbar)
         self.grid = TileGrid(self.cache, self.sizes)

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from .ai_model import ModelUnavailable, load_options
 from .analysis_jobs import MAX_RETRY_BATCH, AnalysisJob, AnalysisProgress, count_unclassified
 from .database import connect
+from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanCancelled, ScanControl
 from .model_registry import exclusive_inference, model_bundle, open_model
 from .siglip import SiglipModel
@@ -169,7 +170,9 @@ class AnalysisPane(QWidget):
         self._show_bar()
 
     def refresh_models(self):
-        if self.retry.isChecked() or (self.worker is not None and self.worker.global_retry):
+        worker = self.worker
+        siglip_only = (worker.retry_limit is not None or not worker.art_enabled) if worker else self.retry.isChecked()
+        if siglip_only:
             self.models.setText("SigLIP 2 Base · Tipo visual y etiquetas de Vida real")
             return
         specialist = MODEL_NAMES[self.settings.active_source] if self.art_enabled() else "Desactivado en Configuración"
@@ -224,14 +227,44 @@ class AnalysisPane(QWidget):
         force = retry_limit is None and role is not None and self.force.isChecked()
         self._start_worker(selection, force, retry_limit)
 
-    def _start_worker(self, selection, force, retry_limit, *, global_retry=False):
+    def launch_selection(self, entries, *, force):
+        if not self._can_launch() or not entries:
+            return False
+        can_use_art = any(kind == DIGITAL_ART or (not manual and (force or kind == UNCLASSIFIED))
+                          for _, kind, manual in entries)
+        use_art = self.art_enabled() and can_use_art
+        title = "Volver a etiquetar imágenes seleccionadas" if force else "Analizar etiquetas"
+        models = []
+        if any(not manual or kind == REAL_LIFE for _, kind, manual in entries):
+            models.append("SigLIP 2 · Tipo visual y etiquetas de Vida real según el tipo.")
+        if use_art:
+            specialist = MODEL_NAMES[self.settings.active_source]
+            models.append(f"{specialist} · Si corresponde etiquetar Arte digital.")
+        elif can_use_art:
+            models.append("El análisis especializado de Arte digital está desactivado en Configuración.")
+        if not models:
+            models.append("Se conservarán los tipos confirmados manualmente.")
+        message = "\n".join((f"Imágenes disponibles · {len(entries)}", "", *models))
+        if force:
+            message += "\n\nSe conservarán las etiquetas manuales y los resultados anteriores si el análisis falla."
+        if QMessageBox.question(
+            self, title, message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes or not self._can_launch():
+            return False
+        self._start_worker(tuple(image_id for image_id, _, _ in entries), force, None, art_enabled=use_art)
+        return True
+
+    def _start_worker(self, selection, force, retry_limit, *, global_retry=False, art_enabled=None):
         self.progress, self.seconds = None, 0.0
         if not global_retry:
             self.started = monotonic()
             self.timer.start()
         self.log.clear()
         self.status.setText("Buscando imágenes pendientes…")
-        worker = AnalysisWorker(self.paths, selection, force, self.art_enabled(), self.device(), self,
+        if art_enabled is None:
+            art_enabled = self.art_enabled()
+        worker = AnalysisWorker(self.paths, selection, force, art_enabled, self.device(), self,
                                 retry_limit=retry_limit, global_retry=global_retry)
         self.worker = worker
         worker.progress.connect(self._progress)

@@ -210,8 +210,63 @@ class CandidateButton(QPushButton):
         super().mouseReleaseEvent(event)
 
 
+class DescriptiveTagDialog(QDialog):
+    PAGE_SIZE = 80
+
+    def __init__(self, parent, load, active):
+        super().__init__(parent)
+        self.setWindowTitle("Etiquetas de Organización")
+        self.resize(430, 460)
+        self.load = load
+        self.index = 0
+        self.tag = None
+        layout = QVBoxLayout(self)
+        layout.addWidget(plain_label(f"Filtro descriptivo actual · {active.replace('_', ' ') if active else 'Todas'}"))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Buscar etiqueta")
+        self.search.setAccessibleName("Buscar etiqueta")
+        layout.addWidget(self.search)
+        self.results = QListWidget()
+        self.results.setAccessibleName("Etiquetas disponibles")
+        layout.addWidget(self.results, 1)
+        paging = QHBoxLayout()
+        self.previous = button("Anterior", lambda: self._refresh(self.index - 1), paging)
+        self.following = button("Siguiente", lambda: self._refresh(self.index + 1), paging)
+        paging.addStretch()
+        layout.addLayout(paging)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.apply = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.apply.setText("Filtrar por etiqueta")
+        self.apply.setEnabled(False)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        self.results.currentItemChanged.connect(lambda item, _: self.apply.setEnabled(item is not None))
+        self.results.itemDoubleClicked.connect(lambda _: self._accept())
+        self.search.textChanged.connect(lambda: self._refresh(0))
+        layout.addWidget(buttons)
+        self._refresh(0)
+        self.search.setFocus()
+
+    def _refresh(self, index):
+        self.index = index
+        names = self.load(self.search.text(), index * self.PAGE_SIZE, self.PAGE_SIZE + 1)
+        self.results.clear()
+        for name in names[:self.PAGE_SIZE]:
+            item = QListWidgetItem(name.replace("_", " "))
+            item.setData(USER, name)
+            self.results.addItem(item)
+        self.previous.setEnabled(index > 0)
+        self.following.setEnabled(len(names) > self.PAGE_SIZE)
+
+    def _accept(self):
+        if item := self.results.currentItem():
+            self.tag = item.data(USER)
+            self.accept()
+
+
 class OrganizationPane(QWidget):
     profile_requested = Signal(str)
+    analysis_requested = Signal(object, object)
     labels_changed = Signal()
     idle = Signal()
     availability_changed = Signal(bool)
@@ -262,14 +317,15 @@ class OrganizationPane(QWidget):
         self.active_tag_button = button("Todas", self._choose_active_tag, filters)
         self.tag_label.setBuddy(self.active_tag_button)
         filters.insertWidget(1, self.tag_label)
-        self.clear_active_tag = button("Limpiar", lambda: self._set_active_tag(None), filters)
-        self.clear_active_tag.setToolTip("Quita la etiqueta activa y conserva el filtro de estado.")
-        self.clear_active_tag.setAccessibleName("Limpiar etiqueta activa")
+        self.all_tags = button("Ver todas las etiquetas…", self._choose_descriptive_tag, filters)
+        self.all_tags.setToolTip("Consulta las etiquetas descriptivas del perfil y elige un filtro.")
+        self.clear_active_tag = button("Limpiar filtros", self._clear_tag_filters, filters)
+        self.clear_active_tag.setAccessibleName("Limpiar etiquetas activas")
+        self.clear_active_tag.setToolTip("Quita los filtros de etiquetas y conserva el estado de identificación.")
         self.clear_active_tag.setEnabled(False)
         self.active_tag_button.setAccessibleName("Etiqueta activa · Todas")
         self.active_tag_button.setToolTip("Filtra las imágenes pendientes que contienen la etiqueta elegida.")
-        self.analyze_button = button("Analizar etiquetas", self._analyze, filters)
-        self.analyze_button.setToolTip("Actualiza las propuestas a partir de las etiquetas ya guardadas.")
+        self.analyze_button = button("Analizar etiquetas", self._analyze_tags, filters)
         filters.addStretch()
         self.show_drop = QPushButton("Clasificar por arrastre")
         self.show_drop.setToolTip("Muestra los destinos de anime para clasificar imágenes arrastrando la selección.")
@@ -367,12 +423,17 @@ class OrganizationPane(QWidget):
 
     def _profile_controls(self):
         self.system_selector.setVisible(self.profile == "both")
-        for control in (self.tag_label, self.active_tag_button, self.clear_active_tag,
-                        self.analyze_button, self.show_drop, self.assign_anime, self.approve):
+        for control in (self.show_drop, self.assign_anime, self.approve):
             control.setVisible(self.anime_enabled)
         self.drop_panel.setVisible(self.anime_enabled and self.show_drop.isChecked())
         for action in self._anime_actions:
             action.setVisible(self.anime_enabled)
+        self.analyze_button.setToolTip(
+            "Actualiza las propuestas de anime con las etiquetas guardadas."
+            if self.system == "art" and not self.pending_types.isChecked()
+            else "Analiza la selección o las imágenes que coinciden con los filtros."
+        )
+        self._sync_tag_filters()
         self.profile_note.setVisible(self.pending_types.isChecked())
         self.profile_note.setText("Consulta de imágenes sin clasificar fuera del filtro del perfil.")
         self.detail.setPlaceholderText("Selecciona una imagen para consultar sus datos.")
@@ -428,6 +489,8 @@ class OrganizationPane(QWidget):
         actions.addAction("Historial de movimientos…", self.actions.history).setToolTip("Consulta las operaciones registradas y el resultado de cada archivo.")
         tools.setMenu(actions)
         root_row.addWidget(tools)
+        self.label_tools = QPushButton("Etiquetas de selección")
+        root_row.addWidget(self.label_tools)
         undo = QPushButton("Deshacer…")
         undo.setToolTip("Elige si quieres revertir un movimiento o una clasificación manual.")
         menu = QMenu(undo)
@@ -564,31 +627,58 @@ class OrganizationPane(QWidget):
         self._refresh_filters()
 
     def _choose_active_tag(self):
+        if not self.anime_enabled:
+            self._choose_descriptive_tag()
+            return
         dialog = SeriesDialog(self.paths.database, self, filter_only=True)
         if dialog.exec() == ACCEPTED:
             self._set_active_tag(dialog.series)
+
+    def _choose_descriptive_tag(self):
+        types = self.image_types
+
+        def load(text, offset, size):
+            try:
+                return self._db(lambda conn: org.descriptive_tags(conn, types, text, offset=offset, size=size))
+            except SqlError as error:
+                self._error(f"No se pudieron consultar las etiquetas. {error}")
+                return ()
+
+        dialog = DescriptiveTagDialog(self, load, self.content_tag)
+        if dialog.exec() == ACCEPTED:
+            self._set_content_tag(dialog.tag)
+
+    def _sync_tag_filters(self):
+        series = self.active_tag if self.anime_enabled else None
+        title = series.name if series else (self.content_tag or "Todas").replace("_", " ")
+        self.active_tag_button.setAccessibleName(f"Etiqueta activa · {title}")
+        self.active_tag_button.setToolTip(f"Ver o cambiar la etiqueta activa · {title}")
+        self.active_tag_button.setText(title if len(title) <= 26 else title[:25] + "…")
+        self.clear_active_tag.setEnabled(series is not None or self.content_tag is not None)
+        if self.content_tag:
+            title = self.content_tag.replace("_", " ")
+            short = title if len(title) <= 28 else title[:26] + "…"
+            self.content_filter_button.setText(f"Contenido · {short} ×")
+            self.content_filter_button.setAccessibleName(f"Quitar filtro {title}")
+        self.content_filter_button.setVisible(bool(self.content_tag))
+
+    def _clear_tag_filters(self):
+        self.active_tag = self.content_tag = None
+        self._sync_tag_filters()
+        self._refresh_filters()
 
     def _set_active_tag(self, series):
         if series == self.active_tag:
             return
         self.active_tag = series
-        title = series.name if series else "Todas"
-        self.active_tag_button.setAccessibleName(f"Etiqueta activa · {title}")
-        self.active_tag_button.setToolTip(f"Filtra las imágenes pendientes por etiqueta. Filtro actual · {title}")
-        self.active_tag_button.setText(title if len(title) <= 26 else title[:25] + "…")
-        self.clear_active_tag.setEnabled(series is not None)
+        self._sync_tag_filters()
         self._refresh_filters()
 
     def _set_content_tag(self, tag):
         if self.closed or tag == self.content_tag:
             return
         self.content_tag = tag
-        if tag:
-            title = tag.replace("_", " ")
-            short = title if len(title) <= 28 else title[:26] + "…"
-            self.content_filter_button.setText(f"Contenido · {short} ×")
-            self.content_filter_button.setAccessibleName(f"Quitar filtro {title}")
-        self.content_filter_button.setVisible(bool(tag))
+        self._sync_tag_filters()
         self._refresh_filters(first_page=True)
 
     def _refresh_filters(self, *, first_page=False):
@@ -646,6 +736,12 @@ class OrganizationPane(QWidget):
         else:
             self.activity_timer.stop()
             self._dots = 0
+
+    def _analyze_tags(self):
+        if self.system == "art" and not self.pending_types.isChecked():
+            self._analyze()
+        else:
+            self.analysis_requested.emit(tuple(self.grid.selected), self._filters())
 
     def _analyze(self, thresholds=None):
         def work(conn):

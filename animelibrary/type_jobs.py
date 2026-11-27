@@ -1,5 +1,6 @@
 import json
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
@@ -33,11 +34,12 @@ def count_candidates(conn, selection=None):
     return conn.execute(f"SELECT count(*) FROM images i WHERE {where}", values).fetchone()[0]
 
 
-def save_type_result(conn, row, decision, error, device):
+def save_type_result(conn, row, decision, error, device, *, in_transaction=False):
     status = "error" if error else "review" if decision.image_type == UNCLASSIFIED else "classified"
     kind = decision.image_type if decision is not None else UNCLASSIFIED
-    conn.execute("BEGIN IMMEDIATE")
-    with conn:
+    with nullcontext() if in_transaction else conn:
+        if not in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         current = conn.execute(
             f"SELECT 1 FROM images i WHERE {AVAILABLE} AND i.id=? AND i.sha256=?",
             (row["id"], row["sha256"]),

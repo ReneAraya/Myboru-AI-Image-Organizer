@@ -6,11 +6,12 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from animelibrary import locations, organization
+from animelibrary import locations, organization, selection_tags
 from animelibrary.ai_jobs import latest_session
 from animelibrary.ai_model import AiOptions, Bundle
 from animelibrary.analysis_jobs import AnalysisJob, count_unclassified
 from animelibrary.config import AppPaths
+from animelibrary.content_rating import set_rating
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.general_labels import PROMPTS, SOURCE, accepted_labels
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, image_label_names, set_image_type
@@ -149,6 +150,115 @@ class AnalysisTests(unittest.TestCase):
         self.assertIsNone(latest_session(self.conn, PIXAI_SOURCE))
         empty, calls, _, _ = self.run_analysis(PIXAI_SOURCE, selection=(anime, self.ids["dudosa.png"]))
         self.assertEqual((empty.status, calls), ("empty", []))
+        self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
+
+    def test_remove_and_restore_selected_descriptive_tags_with_provenance(self):
+        self.index(("anime.png", "foto.png"), ("fuera.png",))
+        art, photo, other = (self.ids[name] for name in ("anime.png", "foto.png", "fuera.png"))
+        self.run_analysis()
+        set_image_type(self.conn, (photo,), REAL_LIFE)
+        photo_digest = self.conn.execute("SELECT sha256 FROM images WHERE id=?", (photo,)).fetchone()[0]
+        set_rating(self.conn, photo, photo_digest, "e")
+        edit_label(self.conn, photo, "visual", "retrato manual")
+        art_proposal = next(item for item in organization.page(self.conn, 0, self.destination)[0]
+                            if item.entry.id == art)
+        organization.assign(self.conn, (art_proposal.entry,), art_proposal.anime)
+        with self.conn:
+            wd = ensure_tag(self.conn, "visual", "colorido")
+            automatic_rating = ensure_tag(self.conn, "rating", "rating:g")
+            self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,.72)", (art, wd, AI_SOURCE))
+            self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,.86)", (art, automatic_rating, PIXAI_SOURCE))
+            self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,.61)", (other, wd, AI_SOURCE))
+            self.conn.execute("INSERT INTO tag_provenance VALUES (?,?,?,'v3','2001-11-01')", (art, wd, AI_SOURCE))
+
+        def rows(sql):
+            return {tuple(row) for row in self.conn.execute(sql)}
+
+        selected = ((art, art_proposal.entry.digest), (photo, photo_digest))
+        initial = selection_tags.removal_preview(self.conn, selected)
+        self.assertEqual((initial.images, len(initial.automatic), initial.manual), (2, 4, 2))
+        self.assertEqual({row[3] for row in initial.automatic}, {PIXAI_SOURCE, AI_SOURCE, SOURCE})
+        with self.conn:
+            self.conn.execute("UPDATE image_tags SET confidence=.8 WHERE image_id=? AND tag_id=? AND source=?",
+                              (art, wd, AI_SOURCE))
+        with self.assertRaisesRegex(ValueError, "cambiaron"):
+            selection_tags.remove(self.conn, initial)
+        self.assertIsNone(selection_tags.last_removal(self.conn))
+        expected = rows("SELECT * FROM image_tags")
+        provenance = rows("SELECT * FROM tag_provenance")
+        assignments = rows("SELECT * FROM organization_assignments")
+        types = rows("SELECT id,image_type,image_type_source FROM images")
+        history = rows("SELECT * FROM analysis_label_runs")
+        new = selection_tags.removal_preview(self.conn, selected)
+        self.assertEqual(selection_tags.remove(self.conn, new), 4)
+        removed = {(image, tag, source, score) for image, _, tag, source, score, _, _ in new.automatic}
+        self.assertEqual(rows("SELECT * FROM image_tags"), expected - removed)
+        with closing(connect(self.paths.database)) as reopened:
+            self.assertEqual(selection_tags.restore(reopened, selection_tags.last_removal(reopened)["id"]), (4, 0, 0))
+        self.assertIsNone(selection_tags.last_removal(self.conn))
+        self.assertEqual(rows("SELECT * FROM image_tags"), expected)
+        self.assertEqual(rows("SELECT * FROM tag_provenance"), provenance)
+        self.assertEqual(rows("SELECT * FROM organization_assignments"), assignments)
+        self.assertEqual(rows("SELECT id,image_type,image_type_source FROM images"), types)
+        self.assertEqual(rows("SELECT * FROM analysis_label_runs"), history)
+        self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
+
+    def test_forced_retag_keeps_photo_type_and_labels_when_new_specialist_fails(self):
+        self.index(("foto.png",))
+        image_id = self.ids["foto.png"]
+        self.run_analysis()
+        previous = tuple(self.conn.execute("SELECT * FROM image_type_predictions").fetchone())
+        labels = labels_for(self.conn, image_id)
+
+        class Classifier:
+            device, fallback = "CUDA", ""
+
+            def analyze(self, *_args, **_kwargs):
+                return ImageTypeDecision(DIGITAL_ART, "drawing", {"drawing": (-4, -5)}, -4.5, 3), None
+
+            def close(self):
+                pass
+
+        class Specialist:
+            device = "CPU"
+            fail = True
+
+            def __init__(self, *_):
+                pass
+
+            def predict(self, *_):
+                if self.fail:
+                    raise ValueError("Inferencia fallida")
+                return [TagSuggestion("visual", "tinta", PIXAI_SOURCE, .9)], False
+
+        def retag(make_siglip):
+            options = AiOptions(model=PIXAI_SOURCE)
+            job = AnalysisJob(
+                self.conn, ScanControl(), lambda _: None, lambda _: None,
+                options=options, bundle=Bundle(self.paths.models, "local", PIXAI_SOURCE), make_siglip=make_siglip,
+                make_specialist=Specialist, selection=(image_id,), force=True,
+            )
+            return job.run(job.prepare())
+
+        failed = retag(Classifier)
+        self.assertEqual((failed.specialized, failed.errors), (0, 1))
+        self.assertEqual(tuple(self.conn.execute("SELECT * FROM image_type_predictions").fetchone()), previous)
+        self.assertEqual(labels_for(self.conn, image_id), labels)
+        Specialist.fail = False
+        successful = retag(Classifier)
+        self.assertEqual((successful.typed, successful.specialized, successful.errors), (1, 1, 0))
+        self.assertEqual(tuple(self.conn.execute("SELECT image_type,method,device FROM image_type_predictions").fetchone()),
+                         (DIGITAL_ART, METHOD, "CUDA"))
+        self.assertEqual([label.name for label in labels_for(self.conn, image_id)], ["tinta"])
+
+        class InvalidGeneral(Classifier):
+            def analyze(self, *_args, **_kwargs):
+                return ImageTypeDecision(REAL_LIFE, "photo", {"photo": (-4, -5)}, -4.5, 3), {"inválido": (0, 0)}
+
+        self.assertEqual(retag(InvalidGeneral).errors, 1)
+        self.assertEqual(self.conn.execute("SELECT image_type FROM images").fetchone()[0], DIGITAL_ART)
+        self.assertEqual([label.name for label in labels_for(self.conn, image_id)], ["tinta"])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM image_type_history").fetchone()[0], 1)
         self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
 
     def test_global_retry_freezes_available_scope_and_keeps_one_model_for_all_batches(self):

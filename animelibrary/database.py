@@ -11,7 +11,7 @@ from .tag_store import CATALOG_START, ensure_tag
 from .tagging import normalized_tag
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 RESUMABLE = ("running", "cancelled", "interrupted", "incomplete")
 IDENTITY_FIELDS = ("size", "modified_ns", "created_ns", "changed_ns", "device", "inode")
 
@@ -49,7 +49,9 @@ def initialize(path: Path) -> None:
         if version == SCHEMA_VERSION:
             return
 
-        scripts = ["schema_v12.sql"]
+        scripts = ["schema_v13.sql"]
+        if version < 12:
+            scripts.insert(0, "schema_v12.sql")
         if version < 11:
             scripts.insert(0, "schema_v11.sql")
         if version < 10:

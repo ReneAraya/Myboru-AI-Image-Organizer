@@ -1,7 +1,7 @@
 """Coordinate image type, general visual labels and the selected art specialist."""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
@@ -94,7 +94,8 @@ class AnalysisJob:
     def prepare(self):
         self.conn.execute("""CREATE TEMP TABLE IF NOT EXISTS analysis_scope (
             id INTEGER PRIMARY KEY, digest BLOB NOT NULL, need_type INTEGER NOT NULL,
-            need_general INTEGER NOT NULL, handled INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0
+            need_general INTEGER NOT NULL, handled INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+            pending_art_type TEXT
         )""")
         selection = None if self.selection is None else json.dumps(self.selection)
         with self.conn:
@@ -199,20 +200,31 @@ class AnalysisJob:
                 Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS),
                 classify=bool(row["need_type"]), tag_real=bool(row["need_general"]),
             )
-            if decision is not None:
-                typed = save_type_result(self.conn, row, decision, None, model.device)
-                if not typed:
-                    raise ValueError("Cambió la imagen o su clasificación manual.")
-                if self.retry_limit is not None and decision.image_type == UNCLASSIFIED:
-                    self.log(f'{row["name"]} · {review_diagnostic(decision)}')
-            if scores is not None:
-                label_count = save_general_labels(self.conn, row, scores, model.device)
-                if label_count is None:
-                    raise ValueError("Cambió la imagen o su clasificación.")
+            if decision is not None and decision.image_type == UNCLASSIFIED:
+                self.log(f'{row["name"]} · {review_diagnostic(decision)}')
+                if self.force and row["image_type"] != UNCLASSIFIED:
+                    raise ValueError("La nueva evaluación es inconclusa. Se conservan el tipo y las etiquetas anteriores.")
+            needs_specialist = (self.force and self.art_enabled and decision is not None
+                                and decision.image_type == DIGITAL_ART and row["image_type"] == REAL_LIFE)
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                if needs_specialist:
+                    # A photo's prior results stay visible until the specialist has succeeded.
+                    self.conn.execute("UPDATE analysis_scope SET pending_art_type=? WHERE id=?",
+                                      (json.dumps((model.device, asdict(decision)), allow_nan=False), row["id"]))
+                elif decision is not None:
+                    typed = save_type_result(self.conn, row, decision, None, model.device, in_transaction=True)
+                    if not typed:
+                        raise ValueError("Cambió la imagen o su clasificación manual.")
+                if scores is not None:
+                    label_count = save_general_labels(self.conn, row, scores, model.device, in_transaction=True)
+                    if label_count is None:
+                        raise ValueError("Cambió la imagen o su clasificación.")
         except (OSError, RuntimeError, ValueError) as exc:
             if isinstance(exc, ModelUnavailable):
                 raise
             error = str(exc) or type(exc).__name__
+            typed, label_count = False, None
             if row["need_type"] and decision is None:
                 save_type_result(self.conn, row, None, error, model.device)
             self.log(f'{row["name"]} · {error}')
@@ -253,7 +265,8 @@ class AnalysisJob:
         if self.bundle is None:
             count = self.conn.execute(f"""SELECT count(*) FROM analysis_scope s
                 JOIN images i ON i.id=s.id AND i.sha256=s.digest
-                WHERE {IN_SCOPE} AND s.failed=0 AND i.image_type='digital_art'""").fetchone()[0]
+                WHERE {IN_SCOPE} AND s.failed=0
+                    AND (i.image_type='digital_art' OR s.pending_art_type IS NOT NULL)""").fetchone()[0]
             if count:
                 self.log(f"Instala {MODEL_NAMES[self.options.model]} en Modelos locales para etiquetar {count} imágenes.")
                 self._update(pending_art=count)
@@ -275,6 +288,10 @@ class AnalysisJob:
             self.conn, self.options, self.bundle, self.control, report, self.log, self.make_specialist,
             analysis_scope=True, force=self.force,
         ).run()
+        changed = self.conn.execute("""SELECT count(*) FROM analysis_scope
+            WHERE pending_art_type IS NOT NULL AND failed=0
+              AND id IN (SELECT id FROM images WHERE image_type='digital_art')""").fetchone()[0]
+        self._update(typed=self.progress.typed + changed, art=self.progress.art + changed)
         return "complete"
 
     def run(self, total):

@@ -35,6 +35,8 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
+from animelibrary.organization_ui import DescriptiveTagDialog
+from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.siglip import ImageTypeDecision, METHOD
 from animelibrary.type_jobs import save_type_result
@@ -1009,6 +1011,122 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: not library._loading and library.grid.count() == 0, library.count.text)
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
+    def test_real_tag_tools_filter_analyze_remove_restore_and_retag(self):
+        fixtures = {}
+        for name, color in (("parque.png", "blue"), ("calle.png", "green")):
+            path = self.source / name
+            with Image.new("RGB", (18, 18), color) as image:
+                image.save(path)
+            fixtures[path] = path.read_bytes()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            set_image_type(conn, tuple(ids.values()), REAL_LIFE)
+            edit_label(conn, ids["parque.png"], "visual", "zona verde")
+            edit_label(conn, ids["calle.png"], "visual", "avenida")
+
+        def labels(name):
+            with closing(connect(self.paths.database)) as conn:
+                return {item.name for item in labels_for(conn, ids[name])}
+
+        window = MainWindow(self.paths, None, preferences=Preferences(profile="real"))
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        org_view = window.organization
+        window.tabs.setCurrentWidget(org_view)
+        self.wait_for(lambda: org_view.grid.isEnabled() and org_view.grid.count() == 2, org_view.summary.text)
+
+        def browse(dialog):
+            names = [dialog.results.item(row).text() for row in range(dialog.results.count())]
+            self.assertEqual(names, ["avenida", "zona verde"])
+            dialog.search.setText("zona")
+            self.assertEqual(dialog.results.count(), 1)
+            dialog.results.setCurrentRow(0)
+            dialog._accept()
+            return dialog.result()
+
+        with patch.object(DescriptiveTagDialog, "exec", new=browse):
+            org_view.active_tag_button.click()
+        self.wait_for(lambda: org_view.grid.isEnabled() and org_view.grid.count() == 1, org_view.summary.text)
+        self.assertEqual(org_view.active_tag_button.text(), "zona verde")
+        with patch.object(DescriptiveTagDialog, "exec", return_value=QDialog.DialogCode.Rejected) as dialog:
+            org_view.all_tags.click()
+            dialog.assert_called_once()
+        self.assertEqual(org_view.content_tag, "zona_verde")
+        org_view.clear_active_tag.click()
+        self.wait_for(lambda: org_view.grid.isEnabled() and org_view.grid.count() == 2, org_view.summary.text)
+        self.assertEqual(org_view.active_tag_button.text(), "Todas")
+        self.assertEqual((labels("parque.png"), labels("calle.png")), ({"zona_verde"}, {"avenida"}))
+        self.assertEqual(window.preferences.profile, "real")
+        with patch.object(DescriptiveTagDialog, "exec", new=browse):
+            org_view.active_tag_button.click()
+        self.wait_for(lambda: org_view.grid.isEnabled() and org_view.grid.count() == 1, org_view.summary.text)
+
+        calls = []
+
+        class Classifier:
+            device, fallback = "CPU", ""
+
+            def close(self):
+                pass
+
+            def analyze(self, path, _, *, classify, tag_real):
+                calls.append((path.name, classify, tag_real))
+                scores = document_scores()
+                if len(calls) > 1:
+                    scores["documento"] = (-18, -18)
+                return None, scores
+
+        with patch("animelibrary.analysis_ui.installed_siglip", return_value=self.paths.models), patch(
+            "animelibrary.analysis_ui.SiglipModel", return_value=Classifier()
+        ), patch("animelibrary.analysis_ui.open_model") as specialist, patch.object(
+            AiSettingsPane, "notify_completion"
+        ), patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            org_view.analyze_button.click()
+            self.wait_for(lambda: len(calls) == 1 and window.analysis.worker is None, window.analysis.status.text)
+            self.assertEqual(confirm.call_args.args[1], "Analizar etiquetas")
+            self.assertIn("Imágenes disponibles · 1", confirm.call_args.args[2])
+            self.assertEqual(calls, [("parque.png", False, True)])
+            self.assertEqual(labels("parque.png"), {"zona_verde", "documento", "texto_visible"})
+            window.tabs.setCurrentWidget(org_view)
+            self.wait_for(lambda: org_view.grid.isEnabled() and org_view.grid.count() == 1, org_view.summary.text)
+            self.assertEqual(org_view.content_tag, "zona_verde")
+            org_view.grid.select_page()
+            menu = org_view.label_tools.menu()
+            menu.aboutToShow.emit()
+            actions = {action.text().removesuffix("…"): action for action in menu.actions()}
+            actions[RETAG].trigger()
+            self.wait_for(lambda: len(calls) == 2 and window.analysis.worker is None, window.analysis.status.text)
+            self.assertEqual(confirm.call_args.args[1], RETAG)
+            self.assertEqual(labels("parque.png"), {"zona_verde", "texto_visible"})
+            self.assertEqual(labels("calle.png"), {"avenida"})
+            specialist.assert_not_called()
+
+        window.tabs.setCurrentWidget(org_view)
+        self.wait_for(lambda: org_view.grid.isEnabled() and len(org_view.grid.selected) == 1, org_view.summary.text)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm:
+            actions[REMOVE].trigger()
+            self.wait_for(lambda: confirm.called and not window._maintenance_active, org_view.summary.text)
+            self.assertIn("Etiquetas manuales que se conservarán · 1", confirm.call_args.args[2])
+            self.assertIn("SigLIP 2 · 1", confirm.call_args.args[2])
+            self.assertEqual(labels("parque.png"), {"zona_verde", "texto_visible"})
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            actions[REMOVE].trigger()
+            self.wait_for(lambda: not window._maintenance_active and labels("parque.png") == {"zona_verde"},
+                          org_view.summary.text)
+            window.tabs.setCurrentWidget(window.library)
+            menu = window.library.label_tools.menu()
+            menu.aboutToShow.emit()
+            actions = {action.text().removesuffix("…"): action for action in menu.actions()}
+            self.assertFalse(actions[REMOVE].isEnabled())
+            self.assertTrue(actions[RESTORE].isEnabled())
+            actions[RESTORE].trigger()
+            self.wait_for(lambda: not window._maintenance_active and labels("parque.png") == {
+                "zona_verde", "texto_visible"
+            }, window.statusBar().currentMessage)
+        self.assertEqual({path: path.read_bytes() for path in fixtures}, fixtures)
+
     def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
         cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))
         for index, (name, _) in enumerate(cases):
@@ -1055,7 +1173,10 @@ class GuiTests(unittest.TestCase):
         expect({"foto.png"})
         self.assertTrue(organizer.assign_anime.isHidden())
         self.assertTrue(organizer.approve.isHidden())
-        self.assertTrue(organizer.analyze_button.isHidden())
+        self.assertTrue(organizer.analyze_button.isVisible())
+        self.assertTrue(organizer.active_tag_button.isVisible())
+        self.assertTrue(organizer.all_tags.isVisible())
+        self.assertTrue(organizer.clear_active_tag.isVisible())
         self.assertTrue(organizer.manual_move.isVisible())
         self.assertFalse(window._can_organize())
         self.assertTrue(organizer.state_filter.isVisible())
@@ -1278,6 +1399,8 @@ class GuiTests(unittest.TestCase):
 
         def inspect(dialog):
             self.assertIn(METHOD, dialog.text())
+            self.assertIn("Candidata · Fotografía", dialog.text())
+            self.assertIn("UTC", dialog.text())
             self.assertIn("Vida real menos Arte digital +5.00", dialog.informativeText())
             self.assertIn("photo  -6.00 / -7.00", dialog.detailedText())
             return QMessageBox.StandardButton.Ok

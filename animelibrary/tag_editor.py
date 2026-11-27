@@ -152,7 +152,7 @@ class TagEditor(QWidget):
     def _show_type_diagnostic(self):
         if self.diagnostic is None:
             return
-        method, score, margin, raw = self.diagnostic
+        method, score, margin, raw, category, analyzed_at, reason = self.diagnostic
         scores = json.loads(raw)
         comparison = score_comparison(scores)
         preserved = score_comparison({name.removeprefix("aspect:"): pair for name, pair in scores.items()
@@ -160,12 +160,15 @@ class TagEditor(QWidget):
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Diagnóstico de tipo visual")
         dialog.setTextFormat(Qt.TextFormat.PlainText)
-        dialog.setText(f"Criterio {method}")
+        candidate = CATEGORY_TITLES.get(category, category or "Sin candidata")
+        dialog.setText(f"Candidata · {candidate}\nCriterio · {method}\nAnálisis · {analyzed_at} UTC")
         summary = f"Logit medio {score:+.2f} · Margen sobre el siguiente tipo o medio {margin:.2f}"
         if comparison:
             summary += f"\nEncuadre original · {comparison}"
         if preserved:
             summary += f"\nEncuadre sin estirar · {preserved}"
+        if reason:
+            summary += f"\n{reason}"
         dialog.setInformativeText(summary)
         dialog.setDetailedText("\n".join(
             f"{name}  {pair[0]:+.2f} / {pair[1]:+.2f}" for name, pair in scores.items()
@@ -183,7 +186,8 @@ class TagEditor(QWidget):
             try:
                 with closing(connect(self.database)) as conn:
                     image_type = conn.execute(
-                        f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,p.scores,
+                        f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,
+                                   p.scores,p.analyzed_at,
                                    CASE WHEN i.image_type='real_life' THEN {GENERAL_LABEL_COUNT} END AS general_count
                             FROM images i LEFT JOIN image_type_predictions p
                             ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
@@ -206,7 +210,9 @@ class TagEditor(QWidget):
                     if detail.startswith("La puntuación de la categoría es insuficiente."):
                         detail = "No hay evidencia suficiente para decidir el tipo visual."
                     if image_type["scores"] is not None and image_type["score"] is not None and image_type["margin"] is not None:
-                        self.diagnostic = tuple(image_type[key] for key in ("method", "score", "margin", "scores"))
+                        self.diagnostic = (*tuple(image_type[key] for key in
+                                                  ("method", "score", "margin", "scores", "category", "analyzed_at")),
+                                           detail if message else None)
                     if image_type["image_type_source"] == "manual":
                         detail = "Tipo visual confirmado manualmente."
                     if kind == REAL_LIFE:

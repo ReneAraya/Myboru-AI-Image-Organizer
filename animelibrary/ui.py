@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import locations as storage
+from . import locations as storage, organization as org
 from .ai_ui import AiSettingsPane, TagsPane
 from .analysis_ui import AnalysisPane
 from .browser import LibraryPane
@@ -25,6 +25,7 @@ from .models import CollectionStats, ScanProgress
 from .organization_ui import OrganizationPane
 from .profiles import ART, Preferences
 from .profiles_ui import ProfilePane
+from .selection_tags_ui import SelectionTagActions
 from .style import apply_theme
 from .tag_store import AI_SOURCE
 from .type_ui import TypePane
@@ -141,6 +142,15 @@ class MainWindow(QMainWindow):
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)
         self.locations.changed.connect(self._locations_changed)
+        self.selection_tags = SelectionTagActions(
+            self, paths.database, self._can_classify_types, self._set_maintenance, self._refresh_labels,
+            self._launch_label_analysis,
+        )
+        self.selection_tags.bind(self.library.label_tools, lambda: tuple(self.library.grid.selected.values()))
+        self.selection_tags.bind(self.organization.label_tools, lambda: tuple(
+            proposal.entry for proposal in self.organization.grid.selected.values()
+        ))
+        self.organization.analysis_requested.connect(self._analyze_organization_labels)
         for pane in (self.library, self.organization):
             pane.availability_changed.connect(self._availability_changed)
             shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), pane)
@@ -261,6 +271,16 @@ class MainWindow(QMainWindow):
             self.local_models.setCurrentWidget(self.tags.technical_tab)
             return True
         return False
+
+    def _analyze_organization_labels(self, ids, filters):
+        self.selection_tags.analyze(
+            ids, force=False, pick=None if ids else lambda conn: org.filtered_ids(conn, **filters),
+        )
+
+    def _launch_label_analysis(self, entries, *, force):
+        if self.analysis.launch_selection(entries, force=force):
+            self.tags.analysis_tabs.setCurrentWidget(self.analysis)
+            self.tabs.setCurrentWidget(self.tags)
 
     def _refresh_labels(self):
         self.library.modified()

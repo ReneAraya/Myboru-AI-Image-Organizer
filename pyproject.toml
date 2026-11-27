@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "animelibrary"
-version = "0.3.3.1.7"
+version = "0.3.3.1.8"
 description = "Myboru – AI Image Organizer para Windows"
 requires-python = ">=3.14"
 dependencies = [
@@ -23,4 +23,4 @@ siglip2 = ["torch==2.10.0", "torchvision==0.25.0", "transformers==4.57.6"]
 include = ["animelibrary*"]
 
 [tool.setuptools.package-data]
-animelibrary = ["schema.sql", "schema_v2.sql", "schema_v3.sql", "schema_v4.sql", "schema_v5.sql", "schema_v6.sql", "schema_v7.sql", "schema_v8.sql", "schema_v9.sql", "schema_v10.sql", "schema_v11.sql", "schema_v12.sql", "pixai_official/*.json", "pixai_official/*.txt", "assets/*.ico"]
+animelibrary = ["schema.sql", "schema_v2.sql", "schema_v3.sql", "schema_v4.sql", "schema_v5.sql", "schema_v6.sql", "schema_v7.sql", "schema_v8.sql", "schema_v9.sql", "schema_v10.sql", "schema_v11.sql", "schema_v12.sql", "schema_v13.sql", "pixai_official/*.json", "pixai_official/*.txt", "assets/*.ico"]

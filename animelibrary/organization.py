@@ -12,7 +12,7 @@ from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
 from .analysis_store import GENERAL_LABEL_COUNT, VISUAL_REVIEW_NEEDED
 from .image_types import ANIME_TYPES, REAL_LIFE, type_filter
 from .siglip_assets import MODEL_ID, MODEL_REVISION
-from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
+from .tag_store import AI_SOURCE, DESCRIPTIVE_TAG, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
 from .tagging import normalized_tag
 
 
@@ -437,6 +437,24 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
         where += f" AND EXISTS ({labels} AND v.image_id=i.id)" if navigation else f" AND i.id IN ({labels})"
         args = (*args, normalized_tag(content_tag))
     return where, args
+
+
+def filtered_ids(conn, *, state=None, **filters):
+    where, args = _filters(state, **filters)
+    return tuple(row[0] for row in conn.execute(
+        f"SELECT i.id FROM images i {REVIEW_JOIN} WHERE {ACTIVE_IMAGES}" + where + " ORDER BY i.id", args,
+    ))
+
+
+def descriptive_tags(conn, image_types, text, *, offset, size):
+    kind, args = type_filter(image_types)
+    return tuple(row[0] for row in conn.execute(
+        f"""SELECT DISTINCT t.name FROM tag_catalog t JOIN visible_tags v ON v.tag_id=t.id
+            JOIN images i ON i.id=v.image_id
+            WHERE {ACTIVE_IMAGES} AND {SOURCE_SCOPE} AND {kind} AND {DESCRIPTIVE_TAG}
+                AND instr(t.name,?)>0
+            ORDER BY t.name LIMIT ? OFFSET ?""", (*SOURCE_ARGS, *args, normalized_tag(text), size, offset),
+    ))
 
 
 def selection_in_filter(conn, ids, *, state=None, **filters):

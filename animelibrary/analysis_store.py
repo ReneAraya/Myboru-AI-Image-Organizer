@@ -1,6 +1,7 @@
 """Persistence shared by the phases of unified analysis."""
 
 import json
+from contextlib import nullcontext
 
 from .general_labels import METHOD, SOURCE, accepted_labels
 from .locations import ACTIVE_IMAGES
@@ -34,11 +35,11 @@ def record_labels(conn, row, source, key, device, labels, scores=None):
     )
 
 
-def save_general_labels(conn, row, scores, device):
+def save_general_labels(conn, row, scores, device, *, in_transaction=False):
     labels = accepted_labels(scores)
-    with conn:
-        # Claim the write before checking the current type and digest.
-        conn.execute("BEGIN IMMEDIATE")
+    with nullcontext() if in_transaction else conn:
+        if not in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         if not conn.execute(
             f"SELECT 1 FROM images i WHERE {ACTIVE_IMAGES} AND i.id=? AND i.sha256=? AND i.image_type='real_life'",
             (row["id"], row["sha256"]),

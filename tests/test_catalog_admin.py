@@ -196,7 +196,11 @@ class CatalogAdminTests(unittest.TestCase):
             first = labels_for(conn, selection[0][0])
             self.assertTrue(any(label.manual and label.name == "naruto" for label in first))
             self.assertTrue(any(label.name == "one_piece" for label in first))
-            self.assertTrue(any(label.name == "bleach" for label in first))
+            self.assertFalse(any(label.name == "bleach" for label in first))
+            self.assertEqual(conn.execute(
+                """SELECT t.name,x.confidence FROM image_tags x JOIN tag_catalog t ON t.id=x.tag_id
+                   WHERE x.image_id=? AND x.source=?""", (selection[0][0], AI_SOURCE),
+            ).fetchone()[:], ("bleach", .99))
             for name in ("b.png", "c.png"):
                 labels = labels_for(conn, self.rows[name]["id"])
                 self.assertTrue(any(label.name == "naruto" for label in labels))

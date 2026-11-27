@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,16 +15,17 @@ from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
 from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
 from .tagging import TagSuggestion, normalized_tag
-from .type_jobs import count_candidates
+from .siglip import ImageTypeDecision
+from .type_jobs import count_candidates, save_type_result
 
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
 SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
 
-ART_ELIGIBLE = """i.present = 1 AND i.sha256 IS NOT NULL AND i.image_type='digital_art'
-AND i.location_detached=0
+ART_LOCATION = """i.present = 1 AND i.sha256 IS NOT NULL AND i.location_detached=0
 AND (i.location_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM location_configuration WHERE imported=1))
 AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.id=i.location_id AND (l.status!='available' OR l.role='retired'))"""
+ART_ELIGIBLE = ART_LOCATION + " AND i.image_type='digital_art'"
 
 PENDING = ART_ELIGIBLE + """
 AND NOT EXISTS (
@@ -70,7 +72,7 @@ class InferenceJob:
         self.table = INFERENCE_TABLES[self.source]
         self.ratings_only = ratings_only
         self.reanalysis = selection is not None
-        self.analysis_scope = analysis_scope
+        self.analysis_scope, self.force = analysis_scope, force
         self.session_source = RATING_SESSION if ratings_only else self.source
         if self.analysis_scope:
             self.session_source = f"{self.source}:unified"
@@ -96,7 +98,10 @@ class InferenceJob:
             self.pending_args = (self.key,)
             if analysis_scope:
                 if force:
-                    self.pending, self.pending_args = ART_ELIGIBLE, ()
+                    self.pending, self.pending_args = ART_LOCATION + """ AND (
+                        i.image_type='digital_art' OR EXISTS (SELECT 1 FROM analysis_scope staged
+                            WHERE staged.id=i.id AND staged.digest=i.sha256 AND staged.pending_art_type IS NOT NULL)
+                    )""", ()
                 self.pending += f""" AND {ACTIVE_IMAGES} AND EXISTS (
                     SELECT 1 FROM analysis_scope s WHERE s.id=i.id AND s.digest=i.sha256 AND s.failed=0
                 )"""
@@ -199,6 +204,14 @@ class InferenceJob:
                     if rating_for(self.conn, image_id) is None:
                         self._save_labels(image_id, filter(is_rating_prediction, result.labels))
                 else:
+                    if self.analysis_scope and self.force:
+                        staged = self.conn.execute("SELECT pending_art_type FROM analysis_scope WHERE id=?",
+                                                   (image_id,)).fetchone()[0]
+                        if staged:
+                            device, decision = json.loads(staged)
+                            if not save_type_result(self.conn, result.row, ImageTypeDecision(**decision), None, device,
+                                                    in_transaction=True):
+                                raise ValueError("Cambió la clasificación manual antes de guardar el reetiquetado.")
                     if self.analysis_scope or self.reanalysis:
                         prior = self.conn.execute(
                             f"SELECT model_key FROM {self.table} WHERE image_id=? AND digest=? AND state='done'",
