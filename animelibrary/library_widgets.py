@@ -1,4 +1,4 @@
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 
 from .background import TaskPool, submit
 from .style import THEME_COLORS
+from .tagging import normalized_tag
 
 
 SELECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -55,6 +56,70 @@ class SearchChips(QScrollArea):
         self.layout.addStretch(1)
         self.setVisible(bool(terms))
 
+
+
+class ImageLabelBar(QScrollArea):
+    filter_requested = Signal(str)
+
+    def __init__(self, *, reserve_space=False):
+        super().__init__()
+        self.setAccessibleName("Etiquetas de la imagen")
+        self.setObjectName("imageLabelBar")
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setFixedHeight(52)
+        policy = self.sizePolicy()
+        policy.setRetainSizeWhenHidden(reserve_space)
+        self.setSizePolicy(policy)
+        self.content = QWidget()
+        self.content.setObjectName("imageLabelContent")
+        self.row = QHBoxLayout(self.content)
+        self.row.setContentsMargins(3, 2, 3, 2)
+        self.row.setSpacing(6)
+        self.setWidget(self.content)
+        self._presentation = (None, (), 0)
+        self.hide()
+
+    def set_entry(self, entry):
+        labels = entry.display_labels if entry is not None else ()
+        person_count = len(entry.confirmed_people) if entry is not None else 0
+        presentation = (entry.id if entry is not None else None, labels, person_count)
+        if presentation == self._presentation:
+            return
+        self._presentation = presentation
+        while self.row.count():
+            item = self.row.takeAt(0)
+            if widget := item.widget():
+                widget.hide()
+                widget.deleteLater()
+        if not labels:
+            self.hide()
+            return
+
+        seen = set()
+        for position, label in enumerate(labels):
+            key = normalized_tag(label)
+            if key in seen:
+                continue
+            seen.add(key)
+            if position <= person_count:
+                widget = QLabel(label)
+                widget.setTextFormat(Qt.TextFormat.PlainText)
+                widget.setObjectName("imageTypeBadge" if position == 0 else "confirmedPersonLabel")
+            else:
+                widget = tag_button(label.replace("_", " "))
+                widget.setAccessibleName(f"Filtrar por {label}")
+                widget.setToolTip(f"Filtrar por {label}")
+                widget.clicked.connect(lambda _, value=key: self._request(value))
+            self.row.addWidget(widget)
+        self.row.addStretch()
+        self.horizontalScrollBar().setValue(0)
+        self.show()
+
+    def _request(self, key):
+        # Applying a filter can rebuild the bar and its buttons.
+        QTimer.singleShot(0, self, lambda: self.filter_requested.emit(key))
 
 
 TILE_SIZES = (
@@ -164,16 +229,8 @@ class TileDelegate(QStyledItemDelegate):
         painter.setBrush(color("#2a2340" if selected else "#20283b" if hovered else "#171e2d"))
         painter.drawRoundedRect(tile, 6, 6)
 
-        entry = index.data(ENTRY_ROLE)
-        kind, *labels = entry.display_labels
-        font = painter.font()
-        font.setPixelSize(11)
-        painter.setFont(font)
-        line_height = painter.fontMetrics().height() + 2
-        footer_height = line_height * (1 + bool(labels))
-
         gap = 4 if selected else 2
-        picture = tile.adjusted(gap, gap, -gap, -gap - footer_height)
+        picture = tile.adjusted(gap, gap, -gap, -gap)
         painter.fillRect(picture, color("#101420"))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon) and not icon.isNull():
@@ -182,19 +239,6 @@ class TileDelegate(QStyledItemDelegate):
             painter.setPen(color("#9c9dab"))
             message = "Sin vista previa" if index.data(THUMBNAIL_ERROR_ROLE) else "Cargando…"
             painter.drawText(picture, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
-
-        footer = QRect(tile.left() + gap, tile.bottom() - gap - footer_height + 1,
-                       tile.width() - gap * 2, line_height)
-        painter.setPen(color("#e9dcff"))
-        painter.setBrush(color("#2a2340"))
-        painter.drawRoundedRect(footer, 3, 3)
-        painter.drawText(footer, Qt.AlignmentFlag.AlignCenter, kind)
-        if labels:
-            footer.translate(0, line_height)
-            painter.setPen(color("#9c9dab"))
-            text = " · ".join(label.replace("_", " ") for label in labels)
-            painter.drawText(footer, Qt.AlignmentFlag.AlignCenter,
-                             painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, footer.width() - 4))
 
         if selected:
             painter.setPen(color("#e9dcff"))
@@ -365,10 +409,16 @@ class TileGrid(QListWidget):
         if changed:
             self._sync()
 
-    def focused_payload(self):
+    def focused_payload(self, *, on_page=False):
         item = self.currentItem()
         if item is not None and item.data(ENTRY_ROLE).id in self.selected:
             return item.data(Qt.ItemDataRole.UserRole)
+        if on_page:
+            for row in range(self.count() - 1, -1, -1):
+                item = self.item(row)
+                if item.data(ENTRY_ROLE).id in self.selected:
+                    return item.data(Qt.ItemDataRole.UserRole)
+            return None
         return next(reversed(self.selected.values()), None)
 
     def _select(self, item, modifiers):

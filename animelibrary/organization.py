@@ -385,7 +385,7 @@ BASE = f"""SELECT i.id,i.path,i.name,i.width,i.height,i.format,i.sha256,i.locati
           LEFT JOIN locations l ON l.id=i.location_id WHERE {ACTIVE_IMAGES}"""
 
 
-def _filters(state, location="source", *, active_tag=None, navigation=False, image_types=()):
+def _filters(state, location="source", *, active_tag=None, content_tag=None, navigation=False, image_types=()):
     scope, args = location_filter(location)
     kind, types = type_filter(image_types)
     where = f" AND {scope} AND {kind}"
@@ -408,6 +408,11 @@ def _filters(state, location="source", *, active_tag=None, navigation=False, ima
         else:
             where += f" AND i.id IN ({sightings})"
         args = (*args, active_tag)
+    if content_tag is not None:
+        labels = """SELECT v.image_id FROM tag_names n JOIN visible_tags v ON v.tag_id=n.tag_id
+                    WHERE n.name_key=?"""
+        where += f" AND EXISTS ({labels} AND v.image_id=i.id)" if navigation else f" AND i.id IN ({labels})"
+        args = (*args, normalized_tag(content_tag))
     return where, args
 
 
@@ -446,9 +451,9 @@ def _proposal(conn, row, root, labels=()):
                     bool(row["approved"]), bool(row["excluded"]), issue, targets)
 
 
-def page(conn, index, root, *, state=None, location="source", active_tag=None, size=None, image_types=()):
+def page(conn, index, root, *, state=None, location="source", active_tag=None, content_tag=None, size=None, image_types=()):
     size = PAGE_SIZE if size is None else size
-    where, args = _filters(state, location, active_tag=active_tag, image_types=image_types)
+    where, args = _filters(state, location, active_tag=active_tag, content_tag=content_tag, image_types=image_types)
     with conn:
         conn.execute("BEGIN")
         total = conn.execute(
@@ -462,16 +467,16 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, s
     return tuple(_proposal(conn, row, root, labels.get(row["id"], ())) for row in rows), total, index
 
 
-def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, image_types=()):
-    where, args = _filters(state, active_tag=active_tag, navigation=True, image_types=image_types)
+def proposal_by_id(conn, image_id, root, *, state=None, active_tag=None, content_tag=None, image_types=()):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True, image_types=image_types)
     row = conn.execute(BASE + where + " AND i.id=?", (*args, image_id)).fetchone()
     if row is not None:
         return _proposal(conn, row, root, display_labels_for_images(conn, (image_id,)).get(image_id, ()))
     return None
 
 
-def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, image_types=()):
-    where, args = _filters(state, active_tag=active_tag, navigation=True, image_types=image_types)
+def neighbor(conn, image_id, forward, root, *, state=None, active_tag=None, content_tag=None, image_types=()):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, navigation=True, image_types=image_types)
     comparison, direction = (">", "ASC") if forward else ("<", "DESC")
     row = conn.execute(BASE + where + f" AND i.id {comparison} ? ORDER BY i.id {direction} LIMIT 1",
                        (*args, image_id)).fetchone()
@@ -586,8 +591,8 @@ NO_PENDING_JOB = """ AND NOT EXISTS (
 )"""
 
 
-def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, image_types=ANIME_TYPES):
-    where, args = _filters(state, active_tag=active_tag, image_types=image_types)
+def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, content_tag=None, image_types=ANIME_TYPES):
+    where, args = _filters(state, active_tag=active_tag, content_tag=content_tag, image_types=image_types)
     candidates = f"""SELECT r.image_id FROM organization_review r
         JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
         JOIN effective_anime_folders f ON f.tag_id=r.tag_id

@@ -15,12 +15,22 @@ from .raster import reduced_image
 PROMPTS = {
     "photo": ("a photograph taken with a camera of the real world",
               "a real-life camera photograph, including people, animals, nature or places"),
+    "photo_people": ("a portrait photograph of a person", "a photographic portrait of a real person"),
+    "photo_group": ("a photo of real people together", "a group photo taken with a camera"),
+    "photo_places": ("an outdoor landscape photograph", "a photograph taken outdoors of real scenery"),
+    "photo_street": ("a street photograph", "a photo of a real city street with buildings or vehicles"),
+    "photo_outdoors": ("an outdoor photograph of people", "a camera photo of a real outdoor event"),
+    "photo_subject": ("a photo of an animal or object", "a camera photograph of a real animal or physical object"),
     "anime": ("an anime or manga style two-dimensional illustration",
               "a hand-drawn anime character or scene, Japanese animation artwork"),
-    "drawing": ("a two-dimensional digital illustration, painting or drawing",
-                "flat digital artwork drawn or painted by an artist"),
-    "render": ("a computer-generated three-dimensional CGI render",
-               "a rendered image from a 3D scene with modeled geometry, including photorealistic CGI"),
+    "drawing": ("a two-dimensional illustration, concept painting, or drawing",
+                "flat artwork drawn or painted by an artist, including digital concept art"),
+    "render": ("a computer-generated 3D image with solid modeled forms and simulated shading",
+               "a stylized render of three-dimensional geometry, made with 3D graphics software"),
+    "render_character": ("a rendered three-dimensional CGI character with modeled surfaces",
+                         "a digital 3D character or scene with volumetric geometry and computer-generated shading"),
+    "render_realistic": ("a realistic computer-generated 3D render of a scene or product",
+                         "a photorealistic CGI scene made in a renderer with simulated materials and lighting"),
     "document": ("a scan or camera photograph of a printed paper document",
                  "a scanned page or a photograph of a physical page with printed text"),
     "screen": ("a screen capture of a desktop, app, web page, game or digital document",
@@ -28,10 +38,18 @@ PROMPTS = {
     "other": ("an ambiguous mixed-media image, collage, pattern, or blank image",
               "an abstract image without a clear photographic or illustrated medium"),
 }
+CATEGORY = {
+    "photo": "photo", "photo_people": "photo", "photo_group": "photo",
+    "photo_places": "photo", "photo_street": "photo", "photo_outdoors": "photo", "photo_subject": "photo",
+    "document": "document", "anime": "anime", "drawing": "drawing",
+    "render": "render", "render_character": "render", "render_realistic": "render",
+    "screen": "screen", "other": "other",
+}
 CATEGORY_TYPE = {
     "photo": REAL_LIFE, "anime": DIGITAL_ART, "drawing": DIGITAL_ART,
     "render": DIGITAL_ART, "document": REAL_LIFE,
 }
+PROMPT_TYPE = {key: CATEGORY_TYPE.get(category, category) for key, category in CATEGORY.items()}
 CATEGORY_TITLES = {
     "photo": "Fotografía", "anime": "Anime 2D", "drawing": "Ilustración o dibujo",
     "render": "Render 3D", "document": "Documento físico", "illustration": "Ilustración", "sketch": "Dibujo",
@@ -40,12 +58,20 @@ DRAWING_PROMPTS = {
     "illustration": ("a finished color illustration", "a polished illustration with painted color and shading"),
     "sketch": ("a sketch or monochrome line drawing", "a pencil sketch or ink drawing made mostly of lines"),
 }
-METHOD = "myboru-siglip2-prompts-v1"
-# Pilot cutoff: weakest accepted mean -7.67; clear margins >=1.47; mixed collage margin 1.15.
-# Documents require extra separation from digital pages and screenshots.
+METHOD = "myboru-siglip2-prompts-v2"
+PREVIOUS_METHOD = "myboru-siglip2-prompts-v1"
+# Keep the v1 strength and margin requirements. Similar media need more separation.
 MIN_MEAN_LOGIT = -8.0
 MIN_MARGIN = 1.25
-DOCUMENT_MARGIN = 2.5
+LOOKALIKE_MARGIN = 2.5
+REVIEW_REASONS = {
+    "unsupported_medium": "La evidencia favorece una captura, un medio mixto o una imagen ambigua.",
+    "type_disagreement": "Las dos descripciones favorecen tipos distintos.",
+    "weak_evidence": "La puntuación de la categoría es insuficiente.",
+    "close_types": "La ventaja sobre el tipo alternativo es insuficiente.",
+    "document_screen": "El documento físico está demasiado cerca de una captura o página digital.",
+    "render_photo": "El render fotorrealista está demasiado cerca de una fotografía.",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +81,7 @@ class ImageTypeDecision:
     scores: dict[str, tuple[float, float]]
     score: float
     margin: float
+    reason: str | None = None
 
 
 def image_type_decision(scores):
@@ -62,15 +89,29 @@ def image_type_decision(scores):
         len(pair) != 2 or any(not isfinite(value) for value in pair) for pair in scores.values()
     ):
         raise ValueError("SigLIP 2 devolvió puntuaciones inválidas.")
-    averages = {category: sum(pair) / len(pair) for category, pair in scores.items()}
-    top, second = sorted(averages, key=averages.get, reverse=True)[:2]
+    averages = {key: sum(pair) / 2 for key, pair in scores.items()}
+    best_by_type = {}
+    for key in sorted(averages, key=averages.get, reverse=True):
+        best_by_type.setdefault(PROMPT_TYPE[key], key)
+    kind, second_kind = tuple(best_by_type)[:2]
+    top, second = best_by_type[kind], best_by_type[second_kind]
     score, margin = averages[top], averages[top] - averages[second]
-    agreement = all(max(scores, key=lambda candidate: scores[candidate][i]) == top for i in range(2))
-    required_margin = DOCUMENT_MARGIN if top == "document" else MIN_MARGIN
-    kind = UNCLASSIFIED
-    if agreement and top in CATEGORY_TYPE and score >= MIN_MEAN_LOGIT and margin >= required_margin:
-        kind = CATEGORY_TYPE[top]
-    return ImageTypeDecision(kind, top, scores, score, margin)
+    agreement = all(PROMPT_TYPE[max(scores, key=lambda key: scores[key][view])] == kind for view in range(2))
+    category = CATEGORY[top]
+    reason = None
+    if kind not in (DIGITAL_ART, REAL_LIFE):
+        reason = "unsupported_medium"
+    elif not agreement:
+        reason = "type_disagreement"
+    elif score < MIN_MEAN_LOGIT:
+        reason = "weak_evidence"
+    elif margin < MIN_MARGIN:
+        reason = "close_types"
+    elif category == "document" and score - averages["screen"] < LOOKALIKE_MARGIN:
+        reason = "document_screen"
+    elif top == "render_realistic" and score - averages[best_by_type[REAL_LIFE]] < LOOKALIKE_MARGIN:
+        reason = "render_photo"
+    return ImageTypeDecision(UNCLASSIFIED if reason else kind, category, scores, score, margin, reason)
 
 
 class SiglipModel:
@@ -209,7 +250,8 @@ class SiglipModel:
         return self._read_and_score(path, expected, self._score)
 
     def predict(self, path, expected):
-        return image_type_decision(self.score(path, expected))
+        decision, _ = self.analyze(path, expected, classify=True, tag_real=False)
+        return decision
 
     def analyze(self, path, expected, *, classify, tag_real):
         return self._read_and_score(path, expected, lambda image: self._analyze(image, classify, tag_real))

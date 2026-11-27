@@ -37,7 +37,7 @@ En **Filtros** de Biblioteca, **Solo este perfil** muestra los tipos clasificado
 
 Para corregir una imagen, usa **Tipo de imagen** en su menú contextual. Para cambiar varias, selecciónalas y abre el menú contextual de una de ellas. Las decisiones manuales se guardan por separado de las etiquetas y de SFW/NSFW. La actualización recupera como Arte digital las asignaciones manuales de anime acompañadas de un movimiento por anime completado y con la misma huella del archivo actual. Conserva las decisiones manuales y las revisiones vigentes de SigLIP 2. Las demás imágenes históricas sin tipo quedan accesibles en **Tipo sin clasificar** y se pueden evaluar con SigLIP 2 cuando el usuario lo solicite.
 
-**Análisis de arte** habilita el especialista elegido cuando **Analizar imágenes** encuentra Arte digital. Cambiar de perfil o de tema solo modifica lo que se muestra y las herramientas visibles. La cuadrícula y el visor muestran primero el tipo persistido, incluso para **Sin clasificar**, y a continuación las etiquetas individuales. La presentación reserva una posición entre ambos para futuros nombres confirmados.
+**Análisis de arte** habilita el especialista elegido cuando **Analizar imágenes** encuentra Arte digital. Cambiar de perfil o de tema solo modifica lo que se muestra y las herramientas visibles. La barra inferior de la selección y la del visor muestran primero el tipo persistido, incluso para **Sin clasificar**, y después las etiquetas individuales. La presentación reserva una posición entre ambos para futuros nombres confirmados.
 
 ## Analizar imágenes
 
@@ -57,9 +57,13 @@ Una vez instalado, el cargador abre la configuración, el tokenizador y los peso
 
 Para diagnóstico, **Clasificar pendientes…** en la página de SigLIP 2 ejecuta solo la fase de tipo y pide confirmar el número de imágenes. Omite decisiones manuales y resultados vigentes ya procesados. **Clasificar selección…** vuelve a evaluar las imágenes elegidas y conserva las decisiones manuales. Pausar y cancelar conservan el avance ya guardado. Al terminar, Biblioteca y Organización se actualizan y se usa el ajuste de sonido existente.
 
-SigLIP 2 compara dos descripciones inglesas por categoría para fotografía, anime 2D, dibujo o ilustración, render 3D y documento físico. También puntúa capturas, páginas digitales e imágenes ambiguas para decidir cuándo abstenerse. Guarda la categoría, los logits, el margen, el dispositivo, la revisión oficial, el método y la fecha en el registro de predicciones automáticas. Las decisiones manuales conservan su propia procedencia. Cuando distingue dibujo de ilustración con evidencia coincidente, también guarda esa categoría específica y la muestra al consultar la etiqueta de tipo en el visor.
+SigLIP 2 compara dos descripciones por categoría y agrupa la evidencia por tipo. Incluye retratos, grupos, fotografías de paisajes y calles, documentos, anime 2D, ilustración y render 3D. También puntúa capturas, páginas digitales e imágenes ambiguas. Guarda la categoría, los logits, el margen, el dispositivo, la revisión, el método, la fecha y el motivo de revisión cuando corresponde. Las decisiones manuales conservan su propia procedencia. Cuando distingue dibujo de ilustración con evidencia coincidente, también guarda esa categoría específica y la muestra al consultar la etiqueta de tipo en el visor.
 
-### Regla piloto y resultados
+### Comparación de la regla vigente
+
+La versión `myboru-siglip2-prompts-v2` mide el margen entre tipos y mantiene la abstención para evidencia débil, desacuerdos y medios difíciles de distinguir. Los pendientes de v1 se pueden evaluar en un análisis solicitado por el usuario. Las clasificaciones previas aceptadas conservan su tipo hasta un reanálisis explícito. [Comparación de 17 muestras con puntuaciones y resultados](docs/validacion-siglip-3.3.1.4.md).
+
+### Regla piloto v1 e historial de validación
 
 La regla `myboru-siglip2-prompts-v1` exige que ambas formulaciones elijan la misma categoría. El promedio ganador debe ser al menos −8 y superar al segundo por 1,25 logits. Para documentos físicos se exige un margen de 2,5. Las categorías de pantalla y medio ambiguo siempre quedan **Sin clasificar**. La regla se fijó después de medir una muestra exploratoria con la revisión `75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2`. Los casos aceptados tuvieron promedios de al menos −7,67 y márgenes de al menos 1,47. El collage obtuvo un margen de 1,15. Son criterios conservadores para esta revisión y estas descripciones. Un raster por sí solo puede ser insuficiente para distinguir un documento digital de uno escaneado o un render fotorrealista de una foto. [Documentación de SigLIP 2](https://huggingface.co/docs/transformers/model_doc/siglip2).
 
@@ -81,7 +85,7 @@ Selecciona orígenes con **Ctrl** o **Mayús** y usa **Quitar seleccionadas** pa
 
 ## Biblioteca y etiquetas
 
-- Pulsa una etiqueta de la biblioteca o del visor para añadirla a la búsqueda. Puedes escribir términos como `1girl blue_eyes` o `naruto -sakura_haruno`. Se admiten hasta diez términos distintos, incluidas las exclusiones. Pulsa la × de un término para quitarlo y usa las flechas junto a la barra para recorrer el historial de búsqueda. Los prefijos `anime:`, `personaje:` y `general:` limitan la categoría.
+- Selecciona una miniatura para ver su barra de etiquetas debajo de la cuadrícula. El visor tiene la misma barra debajo de la imagen. Desplázate horizontalmente si hay muchas etiquetas. En Biblioteca, pulsa una etiqueta individual para añadirla a la búsqueda. El tipo funciona como indicador. Puedes escribir términos como `1girl blue_eyes` o `naruto -sakura_haruno`. Se admiten hasta diez términos distintos, incluidas las exclusiones. Pulsa la × de un término para quitarlo y usa las flechas junto a la barra para recorrer el historial de búsqueda. Los prefijos `anime:`, `personaje:` y `general:` limitan la categoría.
 - Usa los filtros y el orden de la izquierda. Una búsqueda vacía permite recorrer las imágenes disponibles del destino. En el visor, usa las flechas para avanzar por los resultados filtrados, la rueda del ratón para ampliar, arrastra para desplazarte y pulsa **Escape** para volver a tu página.
 - Abre el menú **⋯** junto a una etiqueta del visor para editarla, quitarla o confirmarla. La procedencia puede consultarse al pasar el puntero. En **Etiquetas → Nombres y alias** puedes añadir términos alternativos para animes y personajes. WD sugiere etiquetas generales y personajes. PixAI añade predicciones de anime o franquicia, estilo, metadatos y clasificación. Las franquicias salen de su categoría de origen y se guardan como sugerencias revisables.
 - El control **Miniatura** de Biblioteca y Organización muestra el nivel actual de los seis tamaños disponibles. Usa **−** o **+** para cambiar de nivel. El paginador queda centrado bajo la cuadrícula y el número de imágenes por página se ajusta al espacio visible. La búsqueda, los filtros y la selección se conservan y el tamaño queda guardado en `data/vista.json`.
@@ -180,7 +184,7 @@ En **Organización**, el filtro **Sin identificar** muestra las imágenes de ori
 
 **Etiqueta activa** busca animes y franquicias por su nombre canónico o alias. Combínala con un estado, como **Requiere confirmación**, para ver únicamente las imágenes pendientes que cumplen ambos filtros. Se incluyen las etiquetas visibles de PixAI, las etiquetas de anime vigentes de WD y las confirmaciones manuales. La selección se conserva durante la sesión y **Limpiar** elimina el filtro de etiqueta.
 
-El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
+El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro directamente. Repite el clic derecho sobre el mismo candidato para quitarlo. Las etiquetas de la barra inferior aplican un filtro de contenido independiente y combinable con **Etiqueta activa**. Pulsa la × del filtro de contenido para retirarlo. El visor recorre los mismos resultados y **Escape** vuelve a la página filtrada. Organización muestra puntos animados mientras consulta o analiza las etiquetas guardadas.
 
 ### Procedencia y prioridad de los modelos
 

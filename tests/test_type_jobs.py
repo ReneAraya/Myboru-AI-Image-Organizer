@@ -22,14 +22,18 @@ from animelibrary.type_jobs import TypeJob, count_candidates
 
 
 class TypeDecisionTests(unittest.TestCase):
-    def test_pilot_decision_abstains_for_disagreement_ties_and_screen_material(self):
+    def test_decision_compares_types_and_abstains_for_disagreement_or_overlap(self):
         scores = dict.fromkeys(PROMPTS, (-12.0, -12.0))
         for changes, expected in (
             ({"photo": (-7.0, -7.2)}, REAL_LIFE),
             ({"anime": (-5.0, -5.5)}, DIGITAL_ART),
             ({"photo": (-8.5, -8.5)}, UNCLASSIFIED),
             ({"photo": (-2.0, -9.0), "render": (-15.0, -7.0)}, UNCLASSIFIED),
-            ({"anime": (-4.0, -4.0), "drawing": (-5.1, -5.1)}, UNCLASSIFIED),
+            ({"anime": (-4.0, -5.1), "drawing": (-5.1, -4.0)}, DIGITAL_ART),
+            ({"photo_people": (-4.0, -4.8), "photo_group": (-4.8, -4.0)}, REAL_LIFE),
+            ({"photo_people": (-4.0, -4.0), "anime": (-5.1, -5.1)}, UNCLASSIFIED),
+            ({"render_realistic": (-3.0, -3.0), "photo": (-5.0, -5.0)}, UNCLASSIFIED),
+            ({"render": (-3.0, -3.0), "photo": (-5.0, -5.0)}, DIGITAL_ART),
             ({"document": (-3.0, -3.0), "screen": (-4.8, -4.8)}, UNCLASSIFIED),
             ({"document": (-3.0, -3.1), "screen": (-6.0, -6.0)}, REAL_LIFE),
             ({"screen": (1.0, 2.0)}, UNCLASSIFIED),

@@ -19,7 +19,7 @@ from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
 )
-from .library_widgets import SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
+from .library_widgets import ImageLabelBar, SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
 from .locations import checked_neighbor, checked_page, verify_entries, visible_selection
 from .profiles import PROFILES
 from .viewer import Viewer
@@ -69,6 +69,7 @@ class LibraryPane(QWidget):
         self.viewer.move.connect(self._move)
         self.viewer.tags_changed.connect(self.modified)
         self.viewer.search_tag.connect(self.add_search_tag)
+        self.viewer.label_bar.filter_requested.connect(self.add_search_tag)
         self.viewer.remove_search_tag.connect(self._remove_search_tag)
         self.viewer.context_at.connect(self._viewer_menu)
         self.stack.addWidget(self.viewer)
@@ -239,6 +240,9 @@ class LibraryPane(QWidget):
         self.grid.itemActivated.connect(self._open_item)
         self.grid.capacity_changed.connect(self._resize_page)
         results.addWidget(self.grid, 1)
+        self.label_bar = ImageLabelBar(reserve_space=True)
+        self.label_bar.filter_requested.connect(self.add_search_tag)
+        results.addWidget(self.label_bar)
         self._sync_selection()
         self.thumbnail_size = self.sizes.controls()
         self.first_page = QPushButton("Primera")
@@ -648,6 +652,7 @@ class LibraryPane(QWidget):
     def _clear_selection(self):
         self.grid.clear_picks()
     def _sync_selection(self):
+        self.label_bar.set_entry(self.grid.focused_payload(on_page=True))
         count = len(self.selected_ids)
         self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
         self.select_page_button.setEnabled(not self._loading and self.grid.count() > 0)

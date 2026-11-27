@@ -16,7 +16,7 @@ from animelibrary.general_labels import PROMPTS, SOURCE, accepted_labels
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, image_label_names, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import Query, page
-from animelibrary.siglip import ImageTypeDecision
+from animelibrary.siglip import ImageTypeDecision, METHOD, PREVIOUS_METHOD
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, labels_for
 from animelibrary.tagging import TagSuggestion
 
@@ -147,6 +147,18 @@ class AnalysisTests(unittest.TestCase):
         empty, calls, _, _ = self.run_analysis(PIXAI_SOURCE, selection=(anime, self.ids["dudosa.png"]))
         self.assertEqual((empty.status, calls), ("empty", []))
         self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
+
+    def test_new_rule_revisits_old_abstentions_and_keeps_accepted_types(self):
+        self.index(("foto.png", "dudosa.png"))
+        self.run_analysis()
+        with self.conn:
+            self.conn.execute("UPDATE image_type_predictions SET method=?", (PREVIOUS_METHOD,))
+        result, calls, _, _ = self.run_analysis()
+        self.assertEqual((result.total, result.typed, result.review), (1, 1, 1))
+        self.assertIn(("siglip", "dudosa.png", True, True), calls)
+        self.assertNotIn(("siglip", "foto.png", True, True), calls)
+        saved_methods = dict(self.conn.execute("SELECT image_id, method FROM image_type_predictions"))
+        self.assertEqual(saved_methods, {self.ids["foto.png"]: PREVIOUS_METHOD, self.ids["dudosa.png"]: METHOD})
 
     def test_cancel_keeps_work_for_next_run_and_missing_art_is_reported(self):
         self.index(("anime.png", "foto.png"))

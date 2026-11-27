@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import Qt, Signal
@@ -47,6 +48,7 @@ class LabelDialog(QDialog):
 class TagEditor(QWidget):
     changed = Signal()
     search_tag = Signal(str)
+    presentation_changed = Signal(object)
 
     def __init__(self, database, parent=None, *, content_rating=False):
         super().__init__(parent)
@@ -144,6 +146,7 @@ class TagEditor(QWidget):
         self.buttons.clear()
         self.pending = False
         rating = None
+        presentation = self.entry
         if self.entry is not None:
             try:
                 with closing(connect(self.database)) as conn:
@@ -158,6 +161,7 @@ class TagEditor(QWidget):
                     self.pending = needs_review(conn, self.entry.id)
                     if self.content_rating:
                         rating = rating_for(conn, self.entry.id)
+                presentation = replace(self.entry, image_type=kind, labels=tuple(label.name for label in entries))
                 kind_title, *people = image_label_names(kind, (), confirmed_people=self.entry.confirmed_people)
                 self._add_read_only_label(kind_title, "imageTypeBadge", CATEGORY_TITLES.get(category, ""))
                 for name in people:
@@ -203,6 +207,7 @@ class TagEditor(QWidget):
                 self.rating_label.setText(f"{LEVELS[rating.code]} · {source}")
         self.review.setText("Marcar como revisada" if self.pending else "Marcar para revisión")
         self._sync()
+        self.presentation_changed.emit(presentation)
 
     def _sync(self):
         self.add_button.setEnabled(self.entry is not None)

@@ -15,7 +15,7 @@ from .indexer import ScanCancelled
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
-from .siglip import METHOD
+from .siglip import METHOD, PREVIOUS_METHOD
 from .siglip_assets import MODEL_ID, MODEL_REVISION
 from .tag_store import MODEL_NAMES
 from .type_jobs import save_type_result
@@ -27,7 +27,10 @@ IN_SCOPE = f"""{ACTIVE_IMAGES} AND i.location_detached=0 AND i.location_id IN (
 TYPE_NEEDED = """i.image_type_source IS NOT 'manual' AND (:force OR (
     i.image_type_source IS NULL AND NOT EXISTS (
         SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
-            AND p.model=:model AND p.revision=:revision AND p.method=:method AND p.status!='error'
+            AND p.model=:model AND p.revision=:revision
+            AND ((p.method=:method AND p.status!='error') OR (
+                p.method=:previous_method AND p.status='classified' AND p.image_type=i.image_type
+            ))
     )
 ))"""
 GENERAL_NEEDED = """:force OR NOT EXISTS (
@@ -85,6 +88,7 @@ class AnalysisJob:
                     )))
                 )""", {
                     "force": self.force, "model": MODEL_ID, "method": METHOD, "revision": MODEL_REVISION,
+                    "previous_method": PREVIOUS_METHOD,
                     "general_source": GENERAL_SOURCE, "general_key": GENERAL_KEY, "art_enabled": self.art_enabled,
                     "specialist": self.options.model, "key": self.key,
                     "selection": None if self.selection is None else json.dumps(self.selection),

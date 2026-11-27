@@ -8,7 +8,7 @@ from .database import IDENTITY_FIELDS
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanCancelled
 from .locations import ACTIVE_IMAGES
-from .siglip import CATEGORY_TITLES, METHOD
+from .siglip import CATEGORY_TITLES, METHOD, REVIEW_REASONS
 from .siglip_assets import MODEL_ID, MODEL_REVISION
 
 
@@ -64,7 +64,7 @@ def save_type_result(conn, row, decision, error, device):
                  decision.category if decision else None,
                  json.dumps(decision.scores, allow_nan=False) if decision else None,
                  decision.score if decision else None, decision.margin if decision else None,
-                 device, status, error),
+                 device, status, error or (REVIEW_REASONS.get(decision.reason) if decision else None)),
             )
         if not error:
             conn.execute("UPDATE images SET image_type=?, image_type_source=NULL WHERE id=?", (kind, row["id"]))

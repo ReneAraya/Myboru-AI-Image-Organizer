@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 from .background import submit
 from .image_io import movie_for, preview
 from .locations import STATUS
-from .library_widgets import SearchChips
+from .library_widgets import ImageLabelBar, SearchChips
 from .tag_editor import TagEditor
 
 
@@ -162,6 +162,9 @@ class Viewer(QWidget):
         split.setStretchFactor(1, 0)
         split.setCollapsible(1, False)
         layout.addWidget(split, 1)
+        self.label_bar = ImageLabelBar()
+        self.editor.presentation_changed.connect(self.label_bar.set_entry)
+        layout.addWidget(self.label_bar)
 
         self.shortcuts = []
         for key, callback in (
@@ -230,3 +233,4 @@ class Viewer(QWidget):
             self._stream = None
         self.surface.replace(QImage(), reset=True)
         self.entry = None
+        self.label_bar.set_entry(None)

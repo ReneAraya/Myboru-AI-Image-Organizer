@@ -644,6 +644,146 @@ class GuiTests(unittest.TestCase):
             self.assertEqual([editor.labels.item(row).text() for row in range(3)], ["Vida real", "María", "Carlos"])
         self.assertEqual({path: path.read_bytes() for path in fixtures}, originals)
 
+    def test_library_tag_bar_filters_and_follows_viewer_and_pages(self):
+        for index, name in enumerate(("a.png", "b.png", "c.png")):
+            with Image.new("RGB", (15, 15), (index * 65, 10, 0)) as image:
+                image.save(self.source / name)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name, labels in {"a.png": ("shared", "blue_eyes"), "b.png": ("shared", "green_eyes")}.items():
+                for label in labels:
+                    edit_label(conn, ids[name], "visual", label)
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library = window.library
+        window.tabs.setCurrentWidget(library)
+        self.wait_for(lambda: not library._loading and library.grid.count() == 3, library.count.text)
+        bar, grid = library.label_bar, library.grid
+        first = grid.item(0)
+        grid.setCurrentItem(first)
+        grid._select(first, Qt.KeyboardModifier.NoModifier)
+        self.assertTrue(bar.isVisible())
+        self.assertGreaterEqual(bar.geometry().top(), grid.geometry().bottom())
+        self.assertEqual(bar.row.itemAt(0).widget().text(), "Arte digital")
+        self.assertIsInstance(bar.row.itemAt(0).widget(), QLabel)
+        filter_button = next(widget for widget in bar.content.findChildren(QPushButton) if widget.text() == "shared")
+        filter_button.click()
+        self.wait_for(lambda: not library._loading and grid.count() == 2, library.count.text)
+        self.assertEqual(library.query.text, "shared")
+        self.assertEqual(library.profile_selector.currentData(), "art")
+
+        library._resize_page(1)
+        self.wait_for(lambda: not library._loading and grid.count() == 1, library.count.text)
+        item = grid.item(0)
+        grid.setCurrentItem(item)
+        grid._select(item, Qt.KeyboardModifier.NoModifier)
+        library.following.click()
+        self.wait_for(lambda: not library._loading and grid.item(0).text() == "b.png", library.count.text)
+        self.assertFalse(bar.isVisible())
+        library.prior.click()
+        self.wait_for(lambda: not library._loading and grid.item(0).text() == "a.png", library.count.text)
+        library._open_item(grid.item(0))
+        viewer = library.viewer
+        self.assertTrue(viewer.label_bar.isVisible())
+        surface_bottom = viewer.surface.mapTo(viewer, viewer.surface.rect().bottomLeft()).y()
+        self.assertGreater(viewer.label_bar.geometry().top(), surface_bottom)
+        viewer.editor.set_entry(replace(viewer.entry, confirmed_people=("María", "Carlos")))
+        self.assertEqual([viewer.label_bar.row.itemAt(i).widget().text() for i in range(4)],
+                         ["Arte digital", "María", "Carlos", "blue eyes"])
+        viewer.next.click()
+        self.wait_for(lambda: viewer.entry.name == "b.png" and viewer.next.isEnabled(), viewer.status.text)
+        self.assertEqual([viewer.label_bar.row.itemAt(i).widget().text() for i in range(3)],
+                         ["Arte digital", "green eyes", "shared"])
+        content = viewer.label_bar.row.itemAt(1).widget()
+        library.search.setText(" ".join(("shared", *(f"pending_{i}" for i in range(9)))))
+        content.click()
+        self.wait_for(lambda: "10 etiquetas" in viewer.status.text(), viewer.status.text)
+        self.assertEqual(library.query.text, "shared")
+        library.search.setText("shared")
+        content.click()
+        self.wait_for(lambda: library.query.text == "shared green_eyes", library.count.text)
+        self.assertEqual(library.view_query.text, library.query.text)
+
+    def test_viewer_label_bar_preserves_hd_preview_zoom_and_gif(self):
+        with Image.new("RGB", (2560, 1440), "blue") as hd:
+            hd.save(self.source / "a.png")
+        with Image.new("RGB", (24, 24), "red") as first, Image.new("RGB", (24, 24), "green") as second:
+            first.save(self.source / "b.gif", save_all=True, append_images=[second], duration=80, loop=0)
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library = window.library
+        window.tabs.setCurrentWidget(library)
+        self.wait_for(lambda: not library._loading and library.grid.count() == 2, library.count.text)
+        library._open_item(library.grid.item(0))
+        viewer = library.viewer
+        self.wait_for(lambda: not viewer.surface.picture.isNull(), viewer.status.text)
+        self.assertEqual((viewer.surface.picture.width(), viewer.surface.picture.height()), (1920, 1080))
+        self.assertEqual(viewer.label_bar.row.itemAt(0).widget().text(), "Arte digital")
+        self.assertEqual(viewer.label_bar.row.count(), 2)  # The indicator and the stretch.
+        viewer.surface.set_zoom(1.6)
+        self.assertAlmostEqual(viewer.surface.zoom, 1.6)
+        viewer.next.click()
+        self.wait_for(lambda: viewer.entry.name == "b.gif" and viewer._movie is not None, viewer.status.text)
+        self.assertEqual(viewer.surface.zoom, 1.0)
+        viewer.surface.set_zoom(1.2)
+        self.wait_for(lambda: viewer._movie.currentFrameNumber() == 1, viewer.status.text)
+        self.assertAlmostEqual(viewer.surface.zoom, 1.2)
+        self.assertTrue(viewer.label_bar.isVisible())
+
+    def test_organization_tag_bar_filters_independently_of_candidates(self):
+        for index, name in enumerate(("a.png", "b.png", "c.png")):
+            with Image.new("RGB", (16, 16), (70, index * 40, 10)) as image:
+                image.save(self.source / name)
+        before = {path: path.read_bytes() for path in self.source.iterdir()}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+            ids = {row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM images")}
+            for name, label in (("a.png", "cabello azul"), ("b.png", "cabello azul"), ("c.png", "rojo")):
+                edit_label(conn, ids[name], "visual", label)
+            edit_label(conn, ids["a.png"], "anime", "naruto")
+            org.analyze(conn)
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        grid = organizer.grid
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 3, organizer.summary.text)
+        item = next(grid.item(i) for i in range(3) if grid.item(i).text() == "a.png")
+        grid.setCurrentItem(item)
+        grid._select(item, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(organizer.label_bar.row.itemAt(0).widget().text(), "Arte digital")
+        self.assertTrue(organizer.candidate_area.isVisible())
+        button = next(widget for widget in organizer.label_bar.content.findChildren(QPushButton)
+                      if widget.text() == "cabello azul")
+        button.click()
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 2, organizer.summary.text)
+        self.assertEqual(organizer.content_tag, "cabello_azul")
+        self.assertIsNone(organizer.active_tag)
+        self.assertIs(window.tabs.currentWidget(), organizer)
+        organizer._open(grid.item(0).data(Qt.ItemDataRole.UserRole))
+        self.assertTrue(organizer.viewer.label_bar.isVisible())
+        organizer.viewer.next.click()
+        self.wait_for(lambda: organizer.viewer.entry.name == "b.png", organizer.summary.text)
+        self.assertEqual(organizer.viewer.label_bar.row.itemAt(1).widget().text(), "cabello azul")
+        organizer.content_filter_button.click()
+        self.wait_for(lambda: grid.isEnabled() and grid.count() == 3, organizer.summary.text)
+        self.assertIsNone(organizer.content_tag)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
+        self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, before)
+
     def test_organization_profiles_keep_pending_and_scope_anime_approval(self):
         cases = (("arte.png", DIGITAL_ART), ("foto.png", REAL_LIFE), ("pendiente.png", UNCLASSIFIED))
         for index, (name, _) in enumerate(cases):

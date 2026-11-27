@@ -17,7 +17,7 @@ from .database import connect
 from .groups_ui import GroupsDialog
 from .image_types import ANIME_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import REAL_UNAVAILABLE
-from .library_widgets import TileGrid, grid_footer
+from .library_widgets import ImageLabelBar, TileGrid, grid_footer
 from .file_ui import ORGANIZATION_BATCH
 from .viewer import Viewer
 
@@ -231,6 +231,7 @@ class OrganizationPane(QWidget):
         self._page_size = self._displayed_size = None
         self.counts = None
         self.active_tag = None
+        self.content_tag = None
         self.current = None
         self._analyzing = self._querying = False
         self._dots = 0
@@ -283,6 +284,12 @@ class OrganizationPane(QWidget):
         self.system_selector.currentIndexChanged.connect(self._switch_system)
         system_row = QHBoxLayout()
         system_row.addWidget(self.system_selector)
+        self.content_filter_button = QPushButton()
+        self.content_filter_button.setObjectName("searchChip")
+        self.content_filter_button.setToolTip("Quita el filtro de contenido de Organización.")
+        self.content_filter_button.clicked.connect(lambda: self._set_content_tag(None))
+        self.content_filter_button.hide()
+        system_row.addWidget(self.content_filter_button)
         system_row.addStretch()
         outer.addLayout(system_row)
         self.profile_note = plain_label()
@@ -298,6 +305,7 @@ class OrganizationPane(QWidget):
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._navigate)
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
+        self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
         outer.addWidget(self.stack, 1)
@@ -417,6 +425,9 @@ class OrganizationPane(QWidget):
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
         grid_column.addWidget(self.grid, 1)
+        self.label_bar = ImageLabelBar(reserve_space=True)
+        self.label_bar.filter_requested.connect(self._set_content_tag)
+        grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
         self.prev_page = QPushButton("←")
         self.prev_page.setAccessibleName("Página anterior")
@@ -536,13 +547,25 @@ class OrganizationPane(QWidget):
         self.clear_active_tag.setEnabled(series is not None)
         self._refresh_filters()
 
-    def _refresh_filters(self):
+    def _set_content_tag(self, tag):
+        if self.closed or tag == self.content_tag:
+            return
+        self.content_tag = tag
+        if tag:
+            title = tag.replace("_", " ")
+            short = title if len(title) <= 28 else title[:26] + "…"
+            self.content_filter_button.setText(f"Contenido · {short} ×")
+            self.content_filter_button.setAccessibleName(f"Quitar filtro {title}")
+        self.content_filter_button.setVisible(bool(tag))
+        self._refresh_filters(first_page=True)
+
+    def _refresh_filters(self, *, first_page=False):
         self.grid.clear_picks()
         if self.recycling_view:
             self._navigate(True, after_recycle=True)
         else:
             self.navigation += 1
-            self.refresh(reuse_counts=True)
+            self.refresh(0 if first_page else None, reuse_counts=True)
 
     def _toggle_drop(self, visible):
         self.drop_panel.setVisible(visible and self.anime_enabled)
@@ -633,6 +656,7 @@ class OrganizationPane(QWidget):
         return {
             "state": self.state_filter.currentData() if self.anime_enabled else None,
             "active_tag": self.active_tag.id if self.anime_enabled and self.active_tag else None,
+            "content_tag": self.content_tag,
             "image_types": self.image_types,
         }
 
@@ -719,7 +743,7 @@ class OrganizationPane(QWidget):
             pending = identified + to_identify
             label = "pendiente de mover" if pending == 1 else "pendientes de mover"
             summary = f"{pending:,} {label} · {identified:,} identificadas · {approved:,} aprobadas"
-            if self.active_tag is not None or self.state_filter.currentData() is not None:
+            if self.active_tag is not None or self.content_tag is not None or self.state_filter.currentData() is not None:
                 summary += f" · {total:,} con los filtros activos"
         else:
             label = "imagen de origen" if total == 1 else "imágenes de origen"
@@ -763,6 +787,8 @@ class OrganizationPane(QWidget):
         count = len(selected)
         self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
         self.manual_move.setEnabled(self.grid.isEnabled() and bool(selected))
+        visible = self.grid.focused_payload(on_page=True)
+        self.label_bar.set_entry(visible.entry if visible else None)
         focus = self.current or self.grid.focused_payload()
         if focus:
             self.detail.setPlainText(self._describe(focus))
@@ -1020,8 +1046,7 @@ class OrganizationPane(QWidget):
     def _viewer_tags_changed(self):
         self.labels_changed.emit()
         self.status.setText("Actualiza el análisis para incorporar los cambios de etiquetas.")
-        if self.active_tag is not None:
-            self.refresh()
+        self.refresh()
 
     def _grid_menu(self, point):
         item = self.grid.itemAt(point)
