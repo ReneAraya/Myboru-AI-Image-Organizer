@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .analysis_store import VISUAL_REVIEW_NEEDED
 from .content_rating import CONTENT_PREDICATES
-from .face_store import confirmed_names
+from .face_store import people_for_images
 from .image_types import UNCLASSIFIED, image_label_names, type_filter
 from .locations import ACTIVE_IMAGES
 from .tagging import normalized_tag
@@ -31,6 +31,7 @@ class Query:
     location: str | None = None
     content: str = ""
     image_types: tuple[str, ...] = ()
+    person_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,11 +51,16 @@ class ImageEntry:
     confirmed_people: tuple[str, ...] = field(default=(), compare=False)
     anime_labels: tuple[tuple[str, int], ...] = field(default=(), compare=False)
     type_detail: str = field(default="", compare=False)
+    people: tuple[tuple[int, str], ...] = field(default=(), compare=False)
 
     def with_labels(self, labels):
         labels = tuple(labels)
         return replace(self, labels=tuple(name for name, _ in labels),
                        anime_labels=tuple((name, tag_id) for name, tag_id in labels if tag_id is not None))
+
+    def with_people(self, people):
+        people = tuple(people)
+        return replace(self, people=people, confirmed_people=tuple(name for _, name in people))
 
     @property
     def display_labels(self):
@@ -79,8 +85,8 @@ def _entries_with_labels(conn, rows):
     entries = tuple(map(_entry, rows))
     ids = tuple(entry.id for entry in entries)
     labels = display_labels_for_images(conn, ids)
-    people = confirmed_names(conn, ids)
-    return tuple(replace(entry.with_labels(labels.get(entry.id, ())), confirmed_people=people.get(entry.id, ()))
+    people = people_for_images(conn, ids)
+    return tuple(entry.with_labels(labels.get(entry.id, ())).with_people(people.get(entry.id, ()))
                  for entry in entries)
 
 
@@ -134,6 +140,9 @@ def _filters(query: Query) -> tuple[str, list]:
     scope, arguments = location_filter(query.location)
     kind, types = type_filter(query.image_types)
     clauses, values = [ACTIVE_IMAGES if query.location else AVAILABLE, scope, kind], [*arguments, *types]
+    if query.person_id is not None:
+        clauses.append("i.id IN (SELECT image_id FROM face_visible_people WHERE person_id=?)")
+        values.append(query.person_id)
     if query.format:
         clauses.append("i.format = ?")
         values.append(query.format)

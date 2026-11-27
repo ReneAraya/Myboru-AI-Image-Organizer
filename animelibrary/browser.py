@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from .background import TaskPool, submit
 from .content_rating import CONTENT_FILTERS
 from .database import connect
+from .face_review_ui import PersonFilter
 from .image_io import ThumbnailCache
 from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, set_image_type
 from .library import (
@@ -70,6 +71,7 @@ class LibraryPane(QWidget):
         self.viewer.tags_changed.connect(self.modified)
         self.viewer.search_tag.connect(self.add_search_tag)
         self.viewer.label_bar.filter_requested.connect(self.add_search_tag)
+        self.viewer.label_bar.person_requested.connect(self.show_person_photos)
         self.viewer.remove_search_tag.connect(self._remove_search_tag)
         self.viewer.context_at.connect(self._viewer_menu)
         self.stack.addWidget(self.viewer)
@@ -133,6 +135,9 @@ class LibraryPane(QWidget):
         self.content_filter.currentIndexChanged.connect(self.apply_filters)
         search_bar.addWidget(self.content_filter)
         layout.addLayout(search_bar)
+        self.people_filter = PersonFilter(self.paths.database)
+        self.people_filter.requested.connect(self.filter_person)
+        search_bar.addWidget(self.people_filter)
         self.chips = SearchChips()
         self.chips.removed.connect(self._remove_search_tag)
         layout.addWidget(self.chips)
@@ -243,6 +248,7 @@ class LibraryPane(QWidget):
         results.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True)
         self.label_bar.filter_requested.connect(self.add_search_tag)
+        self.label_bar.person_requested.connect(self.filter_person)
         results.addWidget(self.label_bar)
         self._sync_selection()
         self.thumbnail_size = self.sizes.controls()
@@ -326,6 +332,7 @@ class LibraryPane(QWidget):
     def _render_search(self):
         tokens = search_tokens(self.query.text)
         active = {search_key(term) for term in tokens}
+        self.people_filter.show_filter(self.query.person_id)
         self.chips.set_terms(tokens)
         self.viewer.search_chips.set_terms(tokens)
         self.viewer.editor.set_active_tags(active)
@@ -336,9 +343,10 @@ class LibraryPane(QWidget):
 
     def _set_query(self, query, index):
         old_scope = (set(map(search_key, search_tokens(self.query.text))),
-                     self.query.format, self.query.review_only, self.query.location, self.query.content)
+                     self.query.format, self.query.review_only, self.query.location, self.query.content,
+                     self.query.person_id)
         new_scope = (set(map(search_key, search_tokens(query.text))),
-                     query.format, query.review_only, query.location, query.content)
+                     query.format, query.review_only, query.location, query.content, query.person_id)
         self.query = query
         if old_scope != new_scope:
             self._clear_selection()
@@ -362,7 +370,19 @@ class LibraryPane(QWidget):
         text = " ".join(tokens[:MAX_SEARCH_TAGS])
         self.search.setText(text)
         query = Query(text, self.sort.currentData(), self.format.currentData(), self.review_only.isChecked(),
-                      "destination", self.content_filter.currentData(), self.query.image_types)
+                      "destination", self.content_filter.currentData(), self.query.image_types, self.query.person_id)
+        self._record_query(query)
+
+    def show_person_photos(self, person_id):
+        if self.stack.currentWidget() is self.viewer:
+            self._back()
+        self.filter_person(person_id)
+
+    def filter_person(self, person_id):
+        if person_id != self.query.person_id:
+            self._record_query(replace(self.query, person_id=person_id))
+
+    def _record_query(self, query):
         if query == self.query:
             self._render_search()
             return

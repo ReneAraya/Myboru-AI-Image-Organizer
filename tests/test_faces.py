@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from animelibrary.catalog_admin import backup_catalog, restore_catalog
@@ -46,7 +47,22 @@ def fixture_engine():
     return FaceEngine("Sintético", detect, lambda _, detection: detection.landmarks)
 
 
-class FaceTests(unittest.TestCase):
+class FaceFixture(unittest.TestCase):
+    _app = None
+
+    @staticmethod
+    def app():
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if FaceFixture._app is None:
+            FaceFixture._app = QApplication.instance() or QApplication([])
+            FaceFixture._app.setQuitOnLastWindowClosed(False)
+        return FaceFixture._app
+
+    def dispose_widget(self, widget):
+        widget.deleteLater()
+        QCoreApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+        self.app().processEvents()
+
     def setUp(self):
         # The fixture owns its SQLite catalog, settings, image roots and model directory.
         root = AppPaths().data
@@ -99,6 +115,7 @@ class FaceTests(unittest.TestCase):
         )
         return result, errors
 
+class FaceTests(FaceFixture):
     def test_offline_zero_one_multiple_and_cached_without_touching_originals(self):
         conn = self.catalog()
         zero, one, multi, art = self.images(conn, (0, UNCLASSIFIED, self.destination),
@@ -266,13 +283,21 @@ class FaceTests(unittest.TestCase):
         self.assertEqual(tuple(self.paths.models.iterdir()), (missing,))
 
     def test_rostros_tab_explicit_confirmation_background_progress_and_sound(self):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        app = QApplication.instance() or QApplication([])
+        app = self.app()
         conn = self.catalog()
         eligible, rejected = self.images(conn, (1, UNCLASSIFIED, self.source), (3, DIGITAL_ART, self.source))
         with patch("animelibrary.ai_ui.AiSettingsPane.notify_completion") as notify:
             window = MainWindow(self.paths, None, preferences=Preferences(profile="art"))
-        self.addCleanup(window.close)
+        def close_window():
+            window.close()
+            deadline = time.monotonic() + 5
+            while window._busy() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.005)
+            window.close()
+            self.assertFalse(window._busy())
+            self.dispose_widget(window)
+        self.addCleanup(close_window)
         pane = window.faces
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
                          ["Biblioteca", "Organización", "Ubicaciones", "Etiquetas", "Estadísticas", "Configuración"])

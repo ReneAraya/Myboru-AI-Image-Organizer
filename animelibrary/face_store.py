@@ -3,11 +3,12 @@ import json
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import groupby
+from time import perf_counter
 from pathlib import Path
 
 from .database import IDENTITY_FIELDS
 from .face_engine import Face, decode_embedding, similarity
+from .face_matching import POLICY, search_buckets
 from .locations import ACTIVE_IMAGES
 
 
@@ -15,6 +16,9 @@ ELIGIBLE = f"""{ACTIVE_IMAGES} AND i.location_detached=0
     AND i.image_type IN ('real_life','unclassified')"""
 GROUP_MINIMUM = 0.68
 GROUP_MARGIN = 0.08
+BATCH_LIMIT = 500
+CANDIDATE_LIMIT = 24
+SMALL_GROUP_INDEX = 128
 
 
 @dataclass(frozen=True)
@@ -25,15 +29,28 @@ class FaceTarget:
     signature: tuple
 
 
+def _target(row):
+    return FaceTarget(row["id"], Path(row["path"]), row["sha256"], tuple(row[k] for k in IDENTITY_FIELDS))
+
+
 def eligible_targets(conn, selected_ids) -> tuple[FaceTarget, ...]:
-    return tuple(
-        FaceTarget(row["id"], Path(row["path"]), row["sha256"], tuple(row[k] for k in IDENTITY_FIELDS))
-        for row in conn.execute(
-            f"""SELECT i.* FROM images i WHERE {ELIGIBLE}
-                AND i.id IN (SELECT value FROM json_each(?)) ORDER BY i.id""",
-            (json.dumps(tuple(selected_ids)),),
-        )
+    rows = conn.execute(
+        f"""SELECT i.* FROM images i WHERE {ELIGIBLE}
+            AND i.id IN (SELECT value FROM json_each(?)) ORDER BY i.id""",
+        (json.dumps(tuple(selected_ids)),),
     )
+    return tuple(map(_target, rows))
+
+
+def pending_targets(conn, model, limit):
+    rows = conn.execute(
+        f"""SELECT i.* FROM images i WHERE {ELIGIBLE} AND NOT EXISTS (
+              SELECT 1 FROM face_runs r WHERE r.image_id=i.id AND r.digest=i.sha256
+                    AND r.model=? AND r.model_version=?
+            ) ORDER BY i.id LIMIT ?""",
+        (model.name, model.version, max(1, min(BATCH_LIMIT, int(limit)))),
+    )
+    return tuple(map(_target, rows))
 
 
 @contextmanager
@@ -56,31 +73,81 @@ def _new_group(conn, name, version) -> int:
     ).lastrowid
 
 
-def _proposal(conn, target, model, embedding, check_cancel):
-    vector = decode_embedding(embedding)
-    candidates = []
-    rows = conn.execute(
-        """SELECT f.group_id,f.image_id,f.person_id,f.embedding FROM current_faces f
-           JOIN images i ON i.id=f.image_id
-           WHERE f.group_id IS NOT NULL AND f.model=? AND f.model_version=?
-             AND i.image_type IN ('real_life','unclassified')
-           ORDER BY f.group_id""",
-        (model.name, model.version),
+def _index_face(conn, face_id, model, vector):
+    conn.executemany(
+        "INSERT OR IGNORE INTO face_buckets VALUES (?,?,?,?,?)",
+        ((face_id, model.name, model.version, band, bucket) for band, bucket in search_buckets(vector)),
     )
-    for group_id, members in groupby(rows, key=lambda row: row["group_id"]):
+
+
+def prepare_groups(conn, model, check_cancel):
+    """Backfill the index for pre-v15 faces in small transactions on first use."""
+    key = model.name, model.version
+    if conn.execute("SELECT 1 FROM face_indexed_models WHERE model=? AND model_version=?", key).fetchone():
+        return
+    after = 0
+    while True:
         check_cancel()
-        confirmed = set()
-        scores = []
-        occupied = False
-        for member in members:
-            check_cancel()
-            if member["image_id"] == target.image_id:
-                occupied = True
-            if member["person_id"] is not None:
-                confirmed.add(member["person_id"])
-            scores.append(similarity(vector, decode_embedding(member["embedding"])))
-        if not occupied:
-            candidates.append((group_id, min(scores), max(scores), len(confirmed) <= 1))
+        rows = conn.execute(
+            """SELECT f.id,f.embedding FROM face_instances f JOIN face_runs r ON r.id=f.run_id
+               WHERE f.id>? AND r.model=? AND r.model_version=?
+                 AND NOT EXISTS (SELECT 1 FROM face_buckets b WHERE b.face_id=f.id)
+               ORDER BY f.id LIMIT 128""", (after, *key),
+        ).fetchall()
+        if not rows:
+            with _write(conn):
+                conn.execute("INSERT OR IGNORE INTO face_indexed_models VALUES (?,?)", key)
+            return
+        with _write(conn):
+            for row in rows:
+                check_cancel()
+                _index_face(conn, row["id"], model, decode_embedding(row["embedding"]))
+        after = rows[-1]["id"]
+
+
+def _candidate_groups(conn, model, vector):
+    namespace = model.name, model.version
+    possible = conn.execute(
+        """SELECT g.id FROM face_groups g WHERE g.model=? AND g.model_version=?
+           ORDER BY g.id LIMIT ?""", (*namespace, SMALL_GROUP_INDEX + 1),
+    ).fetchall()
+    if len(possible) <= SMALL_GROUP_INDEX:
+        return tuple(row["id"] for row in possible)
+    votes = defaultdict(int)
+    for band, bucket in search_buckets(vector):
+        rows = conn.execute(
+            """SELECT f.group_id FROM (
+                 SELECT face_id FROM face_buckets
+                 WHERE model=? AND model_version=? AND band=? AND bucket=?
+                 ORDER BY face_id DESC LIMIT 192
+               ) b JOIN current_faces f ON f.id=b.face_id WHERE f.group_id IS NOT NULL""",
+            (*namespace, band, bucket),
+        )
+        for group in {row[0] for row in rows}:
+            votes[group] += 1
+    return tuple(sorted(votes, key=lambda group: (-votes[group], -group))[:CANDIDATE_LIMIT])
+
+
+def _proposal(conn, target, model, vector, check_cancel):
+    candidates = []
+    for group in _candidate_groups(conn, model, vector):
+        check_cancel()
+        if conn.execute(
+            "SELECT 1 FROM current_faces WHERE group_id=? AND image_id=? LIMIT 1", (group, target.image_id),
+        ).fetchone():
+            continue
+        confirmed = conn.execute(
+            "SELECT DISTINCT person_id FROM current_faces WHERE group_id=? AND person_id IS NOT NULL LIMIT 2",
+            (group,),
+        ).fetchall()
+        rows = conn.execute(
+            """SELECT f.embedding FROM current_faces f JOIN images i ON i.id=f.image_id
+               WHERE f.group_id=? AND i.image_type IN ('real_life','unclassified')
+               ORDER BY f.id DESC LIMIT 8""", (group,),
+        )
+        values = [similarity(vector, decode_embedding(row["embedding"])) for row in rows]
+        if values:
+            candidates.append((group, min(values), max(values), len(confirmed) <= 1))
     candidates.sort(key=lambda item: (-item[2], item[0]))
     evidence = tuple((group, weakest, strongest) for group, weakest, strongest, _ in candidates[:3])
     if not candidates or candidates[0][2] < GROUP_MINIMUM:
@@ -92,7 +159,8 @@ def _proposal(conn, target, model, embedding, check_cancel):
     return None, evidence
 
 
-def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ...], check_cancel) -> bool:
+def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ...], check_cancel, *,
+             people, timings, started) -> bool:
     with _write(conn):
         check_cancel()
         if eligible_targets(conn, (target.image_id,)) != (target,):
@@ -103,19 +171,37 @@ def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ..
             "INSERT INTO face_runs(image_id,digest,model,model_version,device) VALUES (?,?,?,?,?)",
             (target.image_id, target.digest, model.name, model.version, device),
         ).lastrowid
+        used_people = set()
+        comparison_ms = 0.0
         for ordinal, face in enumerate(faces):
             check_cancel()
-            group, evidence = _proposal(conn, target, model, face.embedding, check_cancel)
+            comparison = perf_counter()
+            vector = decode_embedding(face.embedding)
+            match = people.match(face, target.digest, used_people, check_cancel)
+            group, evidence = (None, ()) if match else _proposal(conn, target, model, vector, check_cancel)
+            comparison_ms += (perf_counter() - comparison) * 1000
             face_id = conn.execute(
-                """INSERT INTO face_instances(run_id,ordinal,x0,y0,x1,y1,confidence,embedding,group_id,review)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO face_instances(run_id,ordinal,x0,y0,x1,y1,confidence,embedding,group_id,review,pixels)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (run_id, ordinal, *face.box, face.confidence, face.embedding, group,
-                 "proposed" if group is not None else "pending"),
+                 "proposed" if group is not None else "pending", face.pixels),
             ).lastrowid
+            _index_face(conn, face_id, model, vector)
             conn.executemany(
                 "INSERT INTO face_group_evidence VALUES (?,?,?,?)",
                 ((face_id, *score) for score in evidence),
             )
+            if match:
+                conn.execute("INSERT INTO face_matches VALUES (?,?,?,?,?,?,?,?)",
+                             (face_id, match.person_id, match.state, match.state, match.score,
+                              match.support, match.rival, POLICY))
+                if match.state == "auto":
+                    used_people.add(match.person_id)
+        conn.execute(
+            """UPDATE face_runs SET detection_ms=?,extraction_ms=?,comparison_ms=?,elapsed_ms=? WHERE id=?""",
+            (timings.get("detection_ms"), timings.get("extraction_ms"), comparison_ms,
+             (perf_counter() - started) * 1000, run_id),
+        )
         check_cancel()
     return True
 
@@ -218,17 +304,22 @@ def faces_for_image(conn, image_id: int):
 
 def images_for_person(conn, person_id: int) -> tuple[int, ...]:
     return tuple(row[0] for row in conn.execute(
-        """SELECT DISTINCT image_id FROM current_faces WHERE person_id=? ORDER BY image_id""", (person_id,),
+        """SELECT DISTINCT image_id FROM face_visible_people WHERE person_id=? ORDER BY image_id""", (person_id,),
     ))
 
 
-def confirmed_names(conn, image_ids) -> dict[int, tuple[str, ...]]:
+def people_for_images(conn, image_ids) -> dict[int, tuple[tuple[int, str], ...]]:
     names = defaultdict(list)
     for row in conn.execute(
-        """SELECT DISTINCT f.image_id,p.name FROM current_faces f
+        """SELECT DISTINCT f.image_id,p.id,p.name FROM face_visible_people f
            JOIN face_people p ON p.id=f.person_id
            WHERE f.image_id IN (SELECT value FROM json_each(?))
-           ORDER BY p.name COLLATE NOCASE,p.name""", (json.dumps(tuple(image_ids)),),
+           ORDER BY p.name COLLATE NOCASE,p.name,p.id""", (json.dumps(tuple(image_ids)),),
     ):
-        names[row["image_id"]].append(row["name"])
+        names[row["image_id"]].append((row["id"], row["name"]))
     return {image_id: tuple(values) for image_id, values in names.items()}
+
+
+def confirmed_names(conn, image_ids) -> dict[int, tuple[str, ...]]:
+    return {image_id: tuple(dict.fromkeys(name for _, name in people))
+            for image_id, people in people_for_images(conn, image_ids).items()}

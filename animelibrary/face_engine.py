@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from math import hypot, isfinite
 from struct import iter_unpack, pack
+from time import perf_counter
 from typing import Callable, Iterable
 
 
@@ -17,6 +18,7 @@ class Face:
     box: tuple[float, float, float, float]
     confidence: float
     embedding: bytes
+    pixels: float | None = None
 
 
 def encode_embedding(values: Iterable[float]) -> bytes:
@@ -42,11 +44,17 @@ class FaceEngine:
     embed: Callable[[object, Detection], Iterable[float]]
     prepare: Callable[[object], object] = lambda image: image
 
-    def analyze(self, image, check_cancel=lambda: None) -> tuple[Face, ...]:
+    def analyze(self, image, check_cancel=lambda: None, *, timings=None) -> tuple[Face, ...]:
         check_cancel()
+        start = perf_counter()
         frame = self.prepare(image)
+        detections = tuple(self.detect(frame))
+        if timings is not None:
+            timings["detection_ms"] = (perf_counter() - start) * 1000
+        start = perf_counter()
+        width, height = image.size
         faces = []
-        for detection in self.detect(frame):
+        for detection in detections:
             check_cancel()
             x0, y0, x1, y1 = detection.box
             if not all(map(isfinite, detection.box)):
@@ -58,5 +66,8 @@ class FaceEngine:
             if not 0 <= confidence <= 1:
                 raise ValueError("El detector devolvió una puntuación inválida.")
             embedding = encode_embedding(self.embed(frame, detection))
-            faces.append(Face((x0, y0, x1, y1), confidence, embedding))
+            pixels = min((x1 - x0) * width, (y1 - y0) * height)
+            faces.append(Face((x0, y0, x1, y1), confidence, embedding, pixels))
+        if timings is not None:
+            timings["extraction_ms"] = (perf_counter() - start) * 1000
         return tuple(faces)

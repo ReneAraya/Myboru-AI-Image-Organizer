@@ -127,6 +127,8 @@ class MainWindow(QMainWindow):
         self.faces = FacePane(paths, self._can_classify_types, self._maintenance_selection,
                               self.ai_settings.notify_completion)
         self.faces.idle.connect(self._close_when_idle)
+        self.faces.changed.connect(self._refresh_people)
+        self.faces.person_requested.connect(self._show_person_photos)
         self.tags.analysis_tabs.insertTab(1, self.faces, "Rostros")
         self.profile_settings = ProfilePane(
             paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
@@ -286,6 +288,16 @@ class MainWindow(QMainWindow):
         if self.analysis.launch_selection(entries, force=force):
             self.tags.analysis_tabs.setCurrentWidget(self.analysis)
             self.tabs.setCurrentWidget(self.tags)
+
+    def _refresh_people(self):
+        self.library.people_filter.show_filter(self.library.query.person_id)
+        self.organization.people_filter.show_filter(self.organization.person_id)
+        self._refresh_labels()
+
+    def _show_person_photos(self, person_id):
+        self.library.show_person_photos(person_id)
+        self.organization.filter_person(person_id)
+        self.tabs.setCurrentWidget(self.library)
 
     def _refresh_labels(self):
         self.library.modified()
@@ -676,7 +688,7 @@ class MainWindow(QMainWindow):
 
     def _close_when_idle(self) -> None:
         if self._closing and not self._busy():
-            QTimer.singleShot(0, self.close)
+            QTimer.singleShot(0, self, self.close)
 
     def closeEvent(self, event) -> None:
         if self._maintenance_active:
@@ -696,6 +708,6 @@ class MainWindow(QMainWindow):
             self._sync_buttons()
         if self._busy():
             event.ignore()
-            QTimer.singleShot(80, self.close)
+            QTimer.singleShot(80, self, self.close)
             return
         super().closeEvent(event)

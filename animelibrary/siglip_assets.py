@@ -2,11 +2,12 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
-from .files import quick_record, require_plain_directory, signature
+from .files import open_original, quick_record, require_plain_directory, signature
 
 
 MODEL_ID = "google/siglip2-base-patch16-224"
@@ -45,7 +46,19 @@ def installed_siglip(paths):
     return folder
 
 
-def install_siglip(paths, progress=lambda _received, _total: None):
+@contextmanager
+def _model_file(name, source):
+    if source is not None:
+        with open_original(source / name, locked=True) as (stream, _):
+            yield stream
+    else:
+        url = f"https://huggingface.co/{MODEL_ID}/resolve/{MODEL_REVISION}/{name}?download=true"
+        request = Request(url, headers={"User-Agent": "Myboru/SigLIP2"})
+        with urlopen(request, timeout=45) as response:
+            yield response
+
+
+def install_siglip(paths, progress=lambda _received, _total: None, *, source=None):
     existing = installed_siglip(paths)
     if existing is not None:
         return existing
@@ -58,13 +71,11 @@ def install_siglip(paths, progress=lambda _received, _total: None):
         folder = Path(directory) / MODEL_FOLDER
         folder.mkdir()
         for name, (size, expected) in FILES.items():
-            url = f"https://huggingface.co/{MODEL_ID}/resolve/{MODEL_REVISION}/{name}?download=true"
             digest = hashlib.sha256() if len(expected) == 64 else hashlib.sha1(usedforsecurity=False)
             if len(expected) == 40:
                 digest.update(f"blob {size}\0".encode("ascii"))
             written = 0
-            request = Request(url, headers={"User-Agent": "Myboru/SigLIP2"})
-            with urlopen(request, timeout=45) as response, (folder / name).open("xb") as output:
+            with _model_file(name, source) as response, (folder / name).open("xb") as output:
                 while block := response.read(1024 * 1024):
                     written += len(block)
                     if written > size:

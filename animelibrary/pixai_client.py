@@ -21,15 +21,19 @@ class PixaiModel:
         self.diagnostics = TemporaryFile(dir=bundle.path)
         self.last_peak_vram = None
         self.last_elapsed_ms = None
-        python = Path(sys.executable)
-        if os.name == "nt":
-            python = python.with_name("python.exe")
+        executable = Path(sys.executable)
+        if getattr(sys, "frozen", False):
+            command = [str(executable), "--pixai-worker"]
+        else:
+            if os.name == "nt":
+                executable = executable.with_name("python.exe")
+            command = [str(executable), "-B", "-u", "-m", "animelibrary.pixai_worker"]
         environment = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                            HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1",
                            HF_HOME=str(bundle.path.parent / "hf-cache"))
         try:
             self.process = subprocess.Popen(
-                [str(python), "-B", "-u", "-m", "animelibrary.pixai_worker"],
+                command,
                 cwd=PROJECT_ROOT, env=environment, text=True, encoding="utf-8",
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.diagnostics,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,

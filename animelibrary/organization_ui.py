@@ -14,6 +14,7 @@ from . import locations as storage
 from . import organization as org
 from .background import TaskPool, submit
 from .database import connect
+from .face_review_ui import PersonFilter
 from .groups_ui import GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import PROFILES
@@ -288,6 +289,7 @@ class OrganizationPane(QWidget):
         self.counts = None
         self.active_tag = None
         self.content_tag = None
+        self.person_id = None
         self.current = None
         self._analyzing = self._querying = False
         self._dots = 0
@@ -364,6 +366,9 @@ class OrganizationPane(QWidget):
         self.content_filter_button.clicked.connect(lambda: self._set_content_tag(None))
         self.content_filter_button.hide()
         system_row.addWidget(self.content_filter_button)
+        self.people_filter = PersonFilter(self.paths.database)
+        self.people_filter.requested.connect(self.filter_person)
+        system_row.addWidget(self.people_filter)
         system_row.addStretch()
         outer.addLayout(system_row)
         self.profile_note = plain_label()
@@ -380,6 +385,7 @@ class OrganizationPane(QWidget):
         self.viewer.move.connect(self._navigate)
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
         self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
+        self.viewer.label_bar.person_requested.connect(self.show_person_photos)
         self.viewer.label_bar.assignment_requested.connect(self._queue_label_assignment)
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
@@ -520,6 +526,7 @@ class OrganizationPane(QWidget):
         grid_column.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.filter_requested.connect(self._set_content_tag)
+        self.label_bar.person_requested.connect(self.filter_person)
         self.label_bar.assignment_requested.connect(self._queue_label_assignment)
         grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
@@ -654,7 +661,8 @@ class OrganizationPane(QWidget):
         self.active_tag_button.setAccessibleName(f"Etiqueta activa · {title}")
         self.active_tag_button.setToolTip(f"Ver o cambiar la etiqueta activa · {title}")
         self.active_tag_button.setText(title if len(title) <= 26 else title[:25] + "…")
-        self.clear_active_tag.setEnabled(series is not None or self.content_tag is not None)
+        self.clear_active_tag.setEnabled(series is not None or self.content_tag is not None or self.person_id is not None)
+        self.people_filter.show_filter(self.person_id)
         if self.content_tag:
             title = self.content_tag.replace("_", " ")
             short = title if len(title) <= 28 else title[:26] + "…"
@@ -663,7 +671,7 @@ class OrganizationPane(QWidget):
         self.content_filter_button.setVisible(bool(self.content_tag))
 
     def _clear_tag_filters(self):
-        self.active_tag = self.content_tag = None
+        self.active_tag = self.content_tag = self.person_id = None
         self._sync_tag_filters()
         self._refresh_filters()
 
@@ -680,6 +688,17 @@ class OrganizationPane(QWidget):
         self.content_tag = tag
         self._sync_tag_filters()
         self._refresh_filters(first_page=True)
+
+    def show_person_photos(self, person_id):
+        if self.stack.currentWidget() is self.viewer:
+            self._back()
+        self.filter_person(person_id)
+
+    def filter_person(self, person_id):
+        if not self.closed and person_id != self.person_id:
+            self.person_id = person_id
+            self._sync_tag_filters()
+            self._refresh_filters(first_page=True)
 
     def _refresh_filters(self, *, first_page=False):
         if self.recycling_view:
@@ -786,6 +805,7 @@ class OrganizationPane(QWidget):
             "active_tag": self.active_tag.id if self.anime_enabled and self.active_tag else None,
             "content_tag": self.content_tag,
             "image_types": self.image_types,
+            "person_id": self.person_id,
         }
 
     def _resize_page(self, capacity):
@@ -831,7 +851,7 @@ class OrganizationPane(QWidget):
             totals = counts
             if totals is None or changed:
                 totals = org.view_totals(conn, active_tag=filters["active_tag"], content_tag=filters["content_tag"],
-                                         image_types=filters["image_types"])
+                                         image_types=filters["image_types"], person_id=filters["person_id"])
             invalid = set(picked) - org.selection_in_filter(conn, picked, **filters)
             return (rows, total, position), totals, current, changed, invalid
 

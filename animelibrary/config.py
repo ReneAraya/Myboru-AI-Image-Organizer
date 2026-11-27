@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,9 +15,11 @@ PROJECT_ROOT = Path(__file__).absolute().parent.parent
 
 
 class AppPaths:
-    def __init__(self, project_root: Path = PROJECT_ROOT):
-        self.project_root = project_root
-        self.data = project_root / "data"
+    def __init__(self, project_root: Path | None = None):
+        self.distributed = project_root is None and bool(getattr(sys, "frozen", False))
+        self.project_root = PROJECT_ROOT if project_root is None else project_root
+        self.data = (Path(os.environ["LOCALAPPDATA"]) / "Myboru" if self.distributed
+                     else self.project_root / "data")
         self.database = self.data / "library.sqlite3"
         self.settings = self.data / "settings.json"
         self.lock = self.data / "app.lock"
@@ -32,7 +35,7 @@ class AppPaths:
         self.backups = self.data / "backups"
 
     def prepare(self) -> None:
-        require_plain_directory(self.project_root)
+        require_plain_directory(self.data.parent)
         self.data.mkdir(exist_ok=True)
         require_plain_directory(self.data)
         for path in (
@@ -62,9 +65,9 @@ class AppPaths:
         self._save_json(self.profile_settings, asdict(preferences))
 
     def is_existing_installation(self) -> bool:
-        return any(path.exists() for path in (
+        return (not self.distributed and self.models.exists()) or any(path.exists() for path in (
             self.database, self.settings, self.ai_settings, self.view_settings, self.notification_settings,
-            self.move_settings, self.source_picker_settings, self.models,
+            self.move_settings, self.source_picker_settings,
         ))
 
     def load_roots(self) -> list[Path]:

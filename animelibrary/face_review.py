@@ -1,0 +1,239 @@
+"""Explicit local review, correction and privacy operations."""
+import json
+
+from .face_store import _face, _new_group, _person, _person_name, _write
+
+
+PAGE_SIZE = 50
+
+
+def list_people(conn, text="", offset=0):
+    return conn.execute(
+        """SELECT p.id,p.name,p.auto_enabled,
+               (SELECT count(DISTINCT image_id) FROM face_visible_people v WHERE v.person_id=p.id) AS photos
+           FROM face_people p WHERE instr(normalized_tag(p.name),normalized_tag(?))>0 OR ?=''
+           ORDER BY p.name COLLATE NOCASE,p.id LIMIT ? OFFSET ?""", (text, text, PAGE_SIZE + 1, offset),
+    ).fetchall()
+
+
+def list_groups(conn, offset=0):
+    return conn.execute(
+        """SELECT group_id AS id,count(*) AS faces,count(*) FILTER(WHERE person_id IS NULL) AS pending
+           FROM current_faces WHERE group_id IS NOT NULL GROUP BY group_id
+           ORDER BY group_id DESC LIMIT ? OFFSET ?""", (PAGE_SIZE + 1, offset),
+    ).fetchall()
+
+
+def list_faces(conn, mode, subject=None, offset=0):
+    where = {
+        "person": "v.person_id=?",
+        "group": "f.group_id=?",
+        "pending": "f.person_id IS NULL AND f.group_id IS NULL AND coalesce(m.state,'')!='auto'",
+    }[mode]
+    args = () if mode == "pending" else (subject,)
+    return conn.execute(
+        f"""SELECT f.id,f.image_id,f.ordinal,f.x0,f.y0,f.x1,f.y1,f.group_id,i.name,i.path,
+                   p.name AS person,m.state,q.name AS candidate,v.automatic,m.person_id AS candidate_id
+            FROM current_faces f JOIN images i ON i.id=f.image_id
+            LEFT JOIN face_visible_people v ON v.face_id=f.id
+            LEFT JOIN face_people p ON p.id=v.person_id
+            LEFT JOIN face_matches m ON m.face_id=f.id
+            LEFT JOIN face_people q ON q.id=m.person_id
+            WHERE {where} ORDER BY f.id DESC LIMIT ? OFFSET ?""", (*args, PAGE_SIZE + 1, offset),
+    ).fetchall()
+
+
+def diagnostics(conn, face_id):
+    return conn.execute(
+        """SELECT f.confidence,f.pixels,r.model,r.model_version,r.device,
+                  r.detection_ms,r.extraction_ms,r.comparison_ms,r.elapsed_ms,
+                  m.state,m.similarity,m.supporting,m.rival,m.policy
+           FROM current_faces f JOIN face_runs r ON r.id=f.run_id
+           LEFT JOIN face_matches m ON m.face_id=f.id WHERE f.id=?""", (face_id,),
+    ).fetchone()
+
+
+def _snapshot(conn, face_id):
+    face = _face(conn, face_id)
+    match = conn.execute("SELECT state FROM face_matches WHERE face_id=?", (face_id,)).fetchone()
+    return [face["person_id"], face["group_id"], match["state"] if match else None]
+
+
+def _update(conn, face_id, before, after):
+    person, group, state = after
+    old_person, old_group, old_state = before
+    review = "confirmed" if person is not None else ("proposed" if group is not None else "pending")
+    conn.execute("UPDATE face_instances SET person_id=?,group_id=?,review=? WHERE id=?",
+                 (person, group, review, face_id))
+    if old_state != state and state is not None:
+        conn.execute("UPDATE face_matches SET state=? WHERE face_id=?", (state, face_id))
+    if old_person != person:
+        old_name = _person(conn, old_person) if old_person is not None else None
+        name = _person(conn, person) if person is not None else None
+        conn.execute(
+            """INSERT INTO face_history(action,face_id,person_before,person_after,name_before,name_after)
+               VALUES ('assign_person',?,?,?,?,?)""", (face_id, old_person, person, old_name, name),
+        )
+    if old_group != group:
+        conn.execute(
+            """INSERT INTO face_history(action,face_id,group_before,group_after)
+               VALUES ('move_face',?,?,?)""", (face_id, old_group, group),
+        )
+
+
+def _record(conn, title, changes):
+    if changes:
+        conn.execute("INSERT INTO face_undo(title,changes) VALUES (?,?)", (title, json.dumps(changes)))
+
+
+def _change(conn, changes, face_id, after):
+    before = _snapshot(conn, face_id)
+    if before != after:
+        _update(conn, face_id, before, after)
+        changes.append(["face", face_id, before, after])
+
+
+def confirm_faces(conn, face_ids=(), *, group_id=None, person_id=None, name=""):
+    """Create or choose a person and make explicit reference samples in one transaction."""
+    with _write(conn):
+        if group_id is not None:
+            if face_ids:
+                raise ValueError("Elige un grupo o rostros individuales.")
+            face_ids = tuple(row["id"] for row in conn.execute(
+                "SELECT id FROM current_faces WHERE group_id=? ORDER BY id", (group_id,),
+            ))
+        face_ids = tuple(dict.fromkeys(face_ids))
+        if not face_ids:
+            raise ValueError("Ya no hay rostros en esa selección.")
+        snapshots = {identifier: _snapshot(conn, identifier) for identifier in face_ids}
+        if group_id is not None and any(s[0] not in (None, person_id) for s in snapshots.values()):
+            raise ValueError("El grupo contiene otra persona confirmada. Corrige primero sus rostros.")
+        changes = []
+        if person_id is None:
+            name = _person_name(name)
+            person_id = conn.execute("INSERT INTO face_people(name) VALUES (?)", (name,)).lastrowid
+            conn.execute(
+                "INSERT INTO face_history(action,person_after,name_after) VALUES ('create_person',?,?)",
+                (person_id, name),
+            )
+        else:
+            _person(conn, person_id)
+        for face_id, (_, group, match) in snapshots.items():
+            _change(conn, changes, face_id, [person_id, group, "rejected" if match else None])
+        _record(conn, "Confirmar persona", changes)
+    return person_id
+
+
+def remove_association(conn, face_id):
+    with _write(conn):
+        _, group, match = _snapshot(conn, face_id)
+        changes = []
+        _change(conn, changes, face_id, [None, group, "rejected" if match else None])
+        _record(conn, "Quitar asociación", changes)
+
+
+def split_face(conn, face_id):
+    with _write(conn):
+        face = _face(conn, face_id)
+        person, _, state = _snapshot(conn, face_id)
+        group = _new_group(conn, face["model"], face["model_version"])
+        changes = []
+        _change(conn, changes, face_id, [person, group, state])
+        _record(conn, "Separar rostro del grupo", changes)
+
+
+def merge_groups(conn, source, destination):
+    if source == destination:
+        raise ValueError("Elige dos grupos distintos.")
+    with _write(conn):
+        groups = conn.execute("SELECT model,model_version FROM face_groups WHERE id IN (?,?)",
+                              (source, destination)).fetchall()
+        if len(groups) != 2 or groups[0] != groups[1]:
+            raise ValueError("Los grupos deben utilizar los mismos modelos faciales.")
+        members = conn.execute(
+            "SELECT id,image_id,group_id,person_id FROM current_faces WHERE group_id IN (?,?)",
+            (source, destination),
+        ).fetchall()
+        if {row["group_id"] for row in members} != {source, destination}:
+            raise ValueError("Los dos grupos deben tener rostros activos.")
+        people = {row["person_id"] for row in members if row["person_id"] is not None}
+        if len(people) > 1 or len({row["image_id"] for row in members}) != len(members):
+            raise ValueError("Los grupos tienen personas confirmadas distintas o rostros de una misma foto.")
+        changes = []
+        for row in members:
+            if row["group_id"] == source:
+                person, _, match = _snapshot(conn, row["id"])
+                _change(conn, changes, row["id"], [person, destination, match])
+        _record(conn, "Fusionar grupos", changes)
+
+
+def change_person(conn, person_id, *, name=None, auto_enabled=None):
+    with _write(conn):
+        person = conn.execute("SELECT name,auto_enabled FROM face_people WHERE id=?", (person_id,)).fetchone()
+        if person is None:
+            raise ValueError("La persona ya no existe.")
+        before = list(person)
+        after = [_person_name(name) if name is not None else before[0],
+                 int(auto_enabled) if auto_enabled is not None else before[1]]
+        if before != after:
+            _update_person(conn, person_id, before, after)
+            _record(conn, "Editar persona", [["person", person_id, before, after]])
+
+
+def _update_person(conn, person_id, before, after):
+    conn.execute("UPDATE face_people SET name=?,auto_enabled=? WHERE id=?", (*after, person_id))
+    if before[0] != after[0]:
+        conn.execute(
+            """INSERT INTO face_history(action,person_before,person_after,name_before,name_after)
+               VALUES ('rename_person',?,?,?,?)""", (person_id, person_id, before[0], after[0]),
+        )
+
+
+def undo_latest(conn):
+    with _write(conn):
+        row = conn.execute("SELECT * FROM face_undo WHERE restored_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            raise ValueError("No hay cambios de revisión para deshacer.")
+        for kind, identifier, before, after in reversed(json.loads(row["changes"])):
+            if kind == "face":
+                if _snapshot(conn, identifier) != after:
+                    raise ValueError("Un rostro cambió después de la operación.")
+                _update(conn, identifier, after, before)
+            else:
+                person = conn.execute(
+                    "SELECT name,auto_enabled FROM face_people WHERE id=?", (identifier,),
+                ).fetchone()
+                if person is None or list(person) != after:
+                    raise ValueError("La persona cambió después de la operación.")
+                _update_person(conn, identifier, after, before)
+        conn.execute("UPDATE face_undo SET restored_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
+    return row["title"]
+
+
+def erase_person(conn, person_id):
+    """Remove current and historical associated face data. Backups are separate files."""
+    conn.execute("PRAGMA secure_delete=ON")
+    with _write(conn):
+        _person(conn, person_id)
+        # Preserve a face explicitly reassigned to a different person.
+        associated = """
+            SELECT f.id FROM face_instances f LEFT JOIN face_matches m ON m.face_id=f.id
+            WHERE f.person_id=:person OR (f.person_id IS NULL AND
+                ((m.person_id=:person AND m.original_state='auto')
+                OR (coalesce(m.state,'')!='auto' AND EXISTS (
+                    SELECT 1 FROM face_history h WHERE h.face_id=f.id
+                      AND (h.person_before=:person OR h.person_after=:person)
+                ))))
+        """
+        args = {"person": person_id}
+        conn.execute(
+            f"""DELETE FROM face_group_evidence WHERE group_id IN (
+                 SELECT group_id FROM face_instances WHERE id IN ({associated}))""", args,
+        )
+        removed = conn.execute(f"DELETE FROM face_instances WHERE id IN ({associated})", args).rowcount
+        conn.execute("DELETE FROM face_history WHERE person_before=? OR person_after=?", (person_id, person_id))
+        conn.execute("DELETE FROM face_undo")
+        conn.execute("DELETE FROM face_people WHERE id=?", (person_id,))
+        conn.execute("INSERT INTO face_erasure_log(faces_removed) VALUES (?)", (removed,))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return removed

@@ -72,6 +72,7 @@ class AnimeLabelButton(QPushButton):
 
 class ImageLabelBar(QScrollArea):
     filter_requested = Signal(str)
+    person_requested = Signal(int)
     assignment_requested = Signal(object, int)
 
     def __init__(self, *, reserve_space=False, anime_assignment=False):
@@ -92,7 +93,7 @@ class ImageLabelBar(QScrollArea):
         self.row.setSpacing(6)
         self.setWidget(self.content)
         self.anime_assignment = anime_assignment
-        self._presentation = (None, (), 0, (), "")
+        self._presentation = (None, (), 0, (), (), "")
         self.hide()
 
     def set_entry(self, entry):
@@ -102,7 +103,8 @@ class ImageLabelBar(QScrollArea):
         anime_ids = {normalized_tag(name): tag_id for name, tag_id in anime}
         stamp = (entry.id, entry.digest) if entry is not None else None
         detail = entry.type_detail if entry is not None else ""
-        presentation = (stamp, labels, person_count, anime, detail)
+        people = entry.people if entry is not None else ()
+        presentation = (stamp, labels, person_count, people, anime, detail)
         if presentation == self._presentation:
             return
         self._presentation = presentation
@@ -118,15 +120,23 @@ class ImageLabelBar(QScrollArea):
         seen = set()
         for position, label in enumerate(labels):
             key = normalized_tag(label)
-            if key in seen:
-                continue
-            seen.add(key)
-            if position <= person_count:
+            if position > person_count:
+                if key in seen:
+                    continue
+                seen.add(key)
+            if position == 0 or (position <= person_count and not people):
                 widget = QLabel(label)
                 widget.setTextFormat(Qt.TextFormat.PlainText)
                 widget.setObjectName("imageTypeBadge" if position == 0 else "confirmedPersonLabel")
                 if position == 0:
                     widget.setToolTip(detail)
+            elif position <= person_count:
+                widget = tag_button(label)
+                widget.setAccessibleName(f"Filtrar por persona {label}")
+                person_id = people[position - 1][0]
+                widget.clicked.connect(
+                    lambda _, value=person_id: QTimer.singleShot(0, self, lambda: self.person_requested.emit(value))
+                )
             else:
                 title = label.replace("_", " ")
                 if key in anime_ids:
