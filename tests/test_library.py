@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from animelibrary.config import AppPaths
 from animelibrary.content_rating import Rating, rating_for, set_rating
 from animelibrary.database import SCHEMA_VERSION, connect, initialize
+from animelibrary.image_types import REAL_LIFE
 from animelibrary.library import Query, neighbor, page, suggestions
 from animelibrary.tag_store import (
     AI_SOURCE, PIXAI_SOURCE, add_aliases, confirm_label, edit_label, labels_for, needs_review,
@@ -152,6 +153,33 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(found("sfw"), ["a.png", "b.png"])
         self.assertEqual(len(labels_for(conn, ids["a"])), 2)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM tag_provenance").fetchone()[0], 7)
+
+        with conn:
+            conn.execute("UPDATE images SET image_type=? WHERE id IN (?,?)", (REAL_LIFE, ids["a"], ids["d"]))
+        edit_label(conn, ids["a"], "visual", "rating:legacy")
+        self.assertEqual(found("sfw"), ["b.png"])
+        self.assertEqual(found("nsfw"), ["c.png"])
+        self.assertEqual(found("unclassified"), ["a.png", "d.png", "e.png", "f.png"])
+        self.assertIsNone(rating_for(conn, ids["a"]))
+        self.assertIsNone(rating_for(conn, ids["d"]))
+        self.assertEqual(page(conn, Query(image_types=(REAL_LIFE,)), 0).rows[0].display_labels,
+                         ("Vida real", "blue_eyes"))
+        archived = {label.name: label for label in labels_for(conn, ids["a"])}
+        self.assertEqual(archived["rating:g"].origins[0][:3], (PIXAI_SOURCE, "v1.0", .83))
+        self.assertIn("rating:legacy", archived)
+        with conn:
+            conn.execute("""INSERT INTO pixai_inference
+                            SELECT id,sha256,'historial','done',1,NULL FROM images WHERE id IN (?,?)""",
+                         (ids["a"], ids["b"]))
+        review = Query(review_only=True)
+        self.assertEqual([entry.name for entry in page(conn, review, 0).rows], ["b.png"])
+        set_review(conn, ids["a"], digest, False)
+        self.assertEqual([entry.name for entry in page(conn, review, 0).rows], ["a.png", "b.png"])
+        set_rating(conn, ids["a"], digest, "e")
+        self.assertEqual(found("nsfw"), ["a.png", "c.png"])
+        self.assertEqual(rating_for(conn, ids["a"]), Rating("e", "manual", None))
+        set_rating(conn, ids["a"], digest, None)
+        self.assertIsNone(rating_for(conn, ids["a"]))
 
     def test_manual_confirmation_edit_removal_and_uncertainty(self):
         conn = self.catalog()

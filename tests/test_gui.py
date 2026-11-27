@@ -36,7 +36,8 @@ from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
-from animelibrary.siglip import ImageTypeDecision
+from animelibrary.siglip import ImageTypeDecision, METHOD
+from animelibrary.type_jobs import save_type_result
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
 from animelibrary.library_widgets import AnimeLabelButton, SELECTED_ROLE
@@ -1023,7 +1024,8 @@ class GuiTests(unittest.TestCase):
                 if kind != UNCLASSIFIED:
                     set_image_type(conn, (ids[name],), kind)
             series, = org.search_series(conn, "naruto", exact=True)
-            org.assign(conn, tuple(item.entry for item in org.page(conn, 0, target)[0]), series)
+            org.assign(conn, tuple(item.entry for item in org.page(conn, 0, target)[0]
+                                   if item.entry.image_type != REAL_LIFE), series)
             self.assertEqual({row["image_id"] for row in org.approved_targets(conn, target, 100)},
                              {ids["arte.png"], ids["pendiente.png"]})
 
@@ -1041,7 +1043,15 @@ class GuiTests(unittest.TestCase):
         expect({"arte.png"})
         self.assertTrue(organizer.assign_anime.isVisible())
         self.assertTrue(organizer.approve.isEnabled())
-        profile.setCurrentIndex(profile.findData("real"))
+        selector = organizer.profile_selector
+        self.assertTrue(selector.isVisible())
+        self.assertEqual(selector.currentData(), "art")
+        with patch("animelibrary.analysis_ui.AnalysisWorker") as model:
+            selector.setCurrentIndex(selector.findData("real"))
+            model.assert_not_called()
+        self.assertEqual((profile.currentData(), window.library.profile_selector.currentData()), ("real", "real"))
+        self.assertEqual(self.paths.load_preferences().profile, "real")
+        self.assertEqual(self.app.property("myboruTheme"), "real")
         expect({"foto.png"})
         self.assertTrue(organizer.assign_anime.isHidden())
         self.assertTrue(organizer.approve.isHidden())
@@ -1059,7 +1069,11 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.app.property("myboruTheme"), theme)
         organizer.pending_types.setChecked(False)
         expect({"foto.png"})
-        profile.setCurrentIndex(profile.findData("both"))
+        browser_profile = window.library.profile_selector
+        browser_profile.setCurrentIndex(browser_profile.findData("both"))
+        self.assertEqual((selector.currentData(), profile.currentData()), ("both", "both"))
+        self.assertEqual(self.paths.load_preferences().profile, "both")
+        self.assertEqual(self.app.property("myboruTheme"), "both")
         expect({"arte.png", "foto.png"})
         self.assertTrue(organizer.assign_anime.isVisible())
         self.assertTrue(organizer.system_selector.isVisible())
@@ -1231,6 +1245,46 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.grid.item(0).text(), "b.png")
         self.assertEqual(library.search.text(), "blue_eyes")
         self.assertEqual({path.name: path.read_bytes() for path in self.source.glob("*.png")}, before)
+
+    def test_real_viewer_separates_rating_and_type_diagnostics(self):
+        path = self.source / "foto.png"
+        with Image.new("RGB", (20, 20), "blue") as image:
+            image.save(path)
+        original = path.read_bytes()
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            row = conn.execute("SELECT * FROM images").fetchone()
+            prediction = ImageTypeDecision(REAL_LIFE, "photo", {"photo": (-6, -7), "anime": (-11, -12)}, -6.5, 5)
+            save_type_result(conn, row, prediction, None, "CPU")
+            with conn:
+                rating = ensure_tag(conn, "rating", "rating:e")
+                conn.execute("INSERT INTO image_tags VALUES (?,?,?,.91)", (row["id"], rating, PIXAI_SOURCE))
+            edit_label(conn, row["id"], "visual", "rating:g")
+            edit_label(conn, row["id"], "visual", "retrato")
+        window = MainWindow(self.paths, None, preferences=Preferences(profile="real"))
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library = window.library
+        self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
+        library.grid.select_page()
+        self.assertEqual(library.grid.item(0).data(Qt.ItemDataRole.AccessibleDescriptionRole), "Vida real · retrato")
+        library._open_item(library.grid.item(0))
+        viewer = library.viewer
+        self.assertEqual([label.name for label, _ in viewer.editor.buttons], ["retrato"])
+        self.assertEqual(viewer.editor.rating_label.text(), "Sin clasificar")
+        self.assertIn("Análisis general pendiente", viewer.label_bar.row.itemAt(0).widget().toolTip())
+        self.assertTrue(viewer.editor.diagnostic_button.isVisible())
+
+        def inspect(dialog):
+            self.assertIn(METHOD, dialog.text())
+            self.assertIn("Vida real menos Arte digital +5.00", dialog.informativeText())
+            self.assertIn("photo  -6.00 / -7.00", dialog.detailedText())
+            return QMessageBox.StandardButton.Ok
+
+        with patch.object(QMessageBox, "exec", new=inspect):
+            viewer.editor.diagnostic_button.click()
+        self.assertEqual(path.read_bytes(), original)
 
     def test_library_opens_thumbnails_and_keyboard_crosses_a_filtered_page_boundary(self):
         for name in ("a.png", "b.png", "c.png", "d.png"):
@@ -2764,8 +2818,20 @@ class StartupWindow(MainWindow):
         assert not hasattr(self, "voice_settings")
         assert all(shortcut.key().toString() != "F9" for shortcut in self.findChildren(QShortcut))
         assert all("voz" not in button.text().casefold() for button in self.findChildren(QPushButton))
-        print("Ventana creada", flush=True)
-        QTimer.singleShot(100, self.close)
+        QTimer.singleShot(100, self.verify_window)
+
+    def verify_window(self):
+        try:
+            assert self.isMaximized()
+            assert not self.isFullScreen()
+            self.showNormal()
+            assert not self.isMaximized()
+            width, height = self.width() + 40, self.height() + 30
+            self.resize(width, height)
+            assert (self.width(), self.height()) == (width, height)
+            print("Ventana maximizada, restaurada y redimensionada", flush=True)
+        finally:
+            self.close()
 
 entry.AppPaths = lambda: AppPaths(Path(sys.argv[1]))
 entry.MainWindow = StartupWindow
@@ -2776,7 +2842,7 @@ raise SystemExit(entry.main())
             cwd=PROJECT_ROOT, capture_output=True, timeout=20,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(b"Ventana creada", result.stdout)
+        self.assertIn(b"Ventana maximizada, restaurada y redimensionada", result.stdout)
         self.assertFalse(self.paths.lock.exists())
 
 

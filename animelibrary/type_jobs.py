@@ -8,7 +8,7 @@ from .database import IDENTITY_FIELDS
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanCancelled
 from .locations import ACTIVE_IMAGES
-from .siglip import CATEGORY_TITLES, METHOD, review_diagnostic
+from .siglip import CATEGORY_TITLES, METHOD, review_diagnostic, review_summary
 from .siglip_assets import MODEL_ID, MODEL_REVISION
 
 
@@ -64,7 +64,7 @@ def save_type_result(conn, row, decision, error, device):
                  decision.category if decision else None,
                  json.dumps(decision.scores, allow_nan=False) if decision else None,
                  decision.score if decision else None, decision.margin if decision else None,
-                 device, status, error or (review_diagnostic(decision) if status == "review" else None)),
+                 device, status, error or (review_summary(decision) if status == "review" else None)),
             )
         if not error:
             conn.execute("UPDATE images SET image_type=?, image_type_source=NULL WHERE id=?", (kind, row["id"]))
@@ -133,7 +133,9 @@ class TypeJob:
                     kind = decision.image_type if not error else None
                     if error:
                         self.log(f'{row["name"]} · {error}')
-                    elif kind != UNCLASSIFIED:
+                    elif kind == UNCLASSIFIED:
+                        self.log(f'{row["name"]} · {review_diagnostic(decision)}')
+                    else:
                         categories[decision.category] += 1
                     progress = replace(
                         progress, processed=progress.processed + 1, device=model.device,

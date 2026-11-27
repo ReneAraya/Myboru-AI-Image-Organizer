@@ -9,8 +9,7 @@ from pathlib import Path, PureWindowsPath
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
-from .analysis_store import GENERAL_KEY
-from .general_labels import SOURCE as GENERAL_SOURCE
+from .analysis_store import GENERAL_LABEL_COUNT, VISUAL_REVIEW_NEEDED
 from .image_types import ANIME_TYPES, REAL_LIFE, type_filter
 from .siglip_assets import MODEL_ID, MODEL_REVISION
 from .tag_store import AI_SOURCE, PIXAI_SOURCE, _assign_manual, display_labels_for_images, ensure_tag
@@ -387,19 +386,14 @@ def totals(conn, image_types=()):
 ANIME_STATE = "coalesce(r.state,2)"
 VIEW_STATE = f"""CASE
     WHEN i.image_type='digital_art' THEN {ANIME_STATE}
-    WHEN EXISTS (SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=0)
-        THEN 1
-    WHEN i.image_type_source IS NOT 'manual' AND EXISTS (
-        SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
-            AND p.model='{MODEL_ID}' AND p.revision='{MODEL_REVISION}' AND p.status='review'
-        ) THEN 1
-    WHEN i.image_type='real_life' THEN coalesce((
-        SELECT CASE WHEN json_array_length(g.labels)>0 OR EXISTS (
-            SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=1
-        ) THEN 0 ELSE 1 END FROM analysis_label_runs g
-        WHERE g.image_id=i.id AND g.digest=i.sha256 AND g.source='{GENERAL_SOURCE}' AND g.model_key='{GENERAL_KEY}'
-            AND g.scores IS NOT NULL ORDER BY g.id DESC LIMIT 1
-        ),2)
+    WHEN {VISUAL_REVIEW_NEEDED} THEN 1
+    WHEN i.image_type='real_life' AND {GENERAL_LABEL_COUNT} IS NOT NULL AND (
+        i.image_type_source='manual' OR EXISTS (
+            SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
+                AND p.model='{MODEL_ID}' AND p.revision='{MODEL_REVISION}' AND p.status='classified'
+                AND p.image_type='real_life' AND p.scores IS NOT NULL
+        )
+    ) THEN 0
     ELSE 2 END"""
 REVIEW_JOIN = """LEFT JOIN organization_review r ON r.image_id=i.id AND r.digest=i.sha256
     AND i.image_type!='real_life'"""

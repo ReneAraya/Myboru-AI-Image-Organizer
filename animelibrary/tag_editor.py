@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 from dataclasses import replace
 from sqlite3 import Error as SqlError
@@ -9,13 +10,14 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget,
 )
 
+from .analysis_store import GENERAL_LABEL_COUNT
 from .content_rating import LEVELS, rating_for, set_rating
 from .database import connect
 from .general_labels import SOURCE as GENERAL_SOURCE
-from .image_types import REAL_LIFE, TYPE_TAG_KEYS, image_label_names
+from .image_types import REAL_LIFE, TYPE_TAG_KEYS, UNCLASSIFIED, image_label_names
 from .organization import REVIEW, visual_identification_state
 from .library_widgets import tag_button
-from .siglip import CATEGORY_TITLES
+from .siglip import CATEGORY_TITLES, score_comparison
 from .tagging import normalized_tag
 from .tag_store import (
     KIND_NAMES, MODEL_NAMES, confirm_label, edit_label, labels_for, needs_review, remove_label, set_review,
@@ -57,6 +59,7 @@ class TagEditor(QWidget):
         self.content_rating = content_rating
         self.entry = None
         self.pending = False
+        self.diagnostic = None
         self.active_tags = set()
         self.buttons = []
         layout = QVBoxLayout(self)
@@ -66,15 +69,15 @@ class TagEditor(QWidget):
             self.rating_label.setWordWrap(True)
             layout.addWidget(self.rating_label)
             self.rating_button = QPushButton("Cambiar clasificación…")
-            self.rating_button.setToolTip("Elige una clasificación manual o recupera la predicción guardada de PixAI.")
+            self.rating_button.setToolTip("Elige una clasificación de contenido para la imagen.")
             menu = QMenu(self.rating_button)
             menu.setToolTipsVisible(True)
             for code, label in LEVELS.items():
                 action = menu.addAction(label)
                 action.triggered.connect(lambda _, level=code: self._set_rating(level))
             menu.addSeparator()
-            self.reset_rating = menu.addAction("Restablecer automática")
-            self.reset_rating.setToolTip("Quita la corrección manual y vuelve a usar la predicción de PixAI.")
+            self.reset_rating = menu.addAction("Quitar corrección manual")
+            self.reset_rating.setToolTip("Recupera la clasificación automática cuando corresponda.")
             self.reset_rating.triggered.connect(lambda: self._set_rating(None))
             self.rating_button.setMenu(menu)
             layout.addWidget(self.rating_button)
@@ -100,6 +103,10 @@ class TagEditor(QWidget):
         self.review.setToolTip("Cambia el estado de revisión de las etiquetas de esta imagen.")
         self.review.clicked.connect(self._toggle_review)
         layout.addWidget(self.review)
+        self.diagnostic_button = QPushButton("Diagnóstico de tipo…")
+        self.diagnostic_button.clicked.connect(self._show_type_diagnostic)
+        self.diagnostic_button.hide()
+        layout.addWidget(self.diagnostic_button)
         self._sync()
 
     def set_active_tags(self, active):
@@ -142,28 +149,72 @@ class TagEditor(QWidget):
         self.labels.addItem(item)
         self.labels.setItemWidget(item, badge)
 
+    def _show_type_diagnostic(self):
+        if self.diagnostic is None:
+            return
+        method, score, margin, raw = self.diagnostic
+        scores = json.loads(raw)
+        comparison = score_comparison(scores)
+        preserved = score_comparison({name.removeprefix("aspect:"): pair for name, pair in scores.items()
+                                      if name.startswith("aspect:")})
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Diagnóstico de tipo visual")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Criterio {method}")
+        summary = f"Logit medio {score:+.2f} · Margen sobre el siguiente tipo o medio {margin:.2f}"
+        if comparison:
+            summary += f"\nEncuadre original · {comparison}"
+        if preserved:
+            summary += f"\nEncuadre sin estirar · {preserved}"
+        dialog.setInformativeText(summary)
+        dialog.setDetailedText("\n".join(
+            f"{name}  {pair[0]:+.2f} / {pair[1]:+.2f}" for name, pair in scores.items()
+        ))
+        dialog.exec()
+
     def _refresh(self):
         self.labels.clear()
         self.buttons.clear()
         self.pending = False
+        self.diagnostic = None
         rating = None
         presentation = self.entry
         if self.entry is not None:
             try:
                 with closing(connect(self.database)) as conn:
                     image_type = conn.execute(
-                        """SELECT i.image_type,p.category,p.message FROM images i LEFT JOIN image_type_predictions p
-                           ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
-                              AND p.status IN ('classified','review') AND i.image_type_source IS NOT 'manual'
-                           WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
+                        f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,p.scores,
+                                   CASE WHEN i.image_type='real_life' THEN {GENERAL_LABEL_COUNT} END AS general_count
+                            FROM images i LEFT JOIN image_type_predictions p
+                            ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
+                                AND p.status IN ('classified','review') AND i.image_type_source IS NOT 'manual'
+                            WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
                     ).fetchone()
-                    kind, category, message = image_type if image_type is not None else (self.entry.image_type, None, None)
-                    entries = labels_for(conn, self.entry.id)
-                    self.pending = (visual_identification_state(conn, self.entry.id) == REVIEW
-                                    if kind == REAL_LIFE else needs_review(conn, self.entry.id))
+                    kind = image_type["image_type"] if image_type is not None else self.entry.image_type
+                    entries = labels_for(conn, self.entry.id, descriptive=True)
+                    self.pending = kind in (REAL_LIFE, UNCLASSIFIED) and visual_identification_state(
+                        conn, self.entry.id
+                    ) == REVIEW
+                    if kind != REAL_LIFE and not self.pending:
+                        self.pending = needs_review(conn, self.entry.id)
                     if self.content_rating:
                         rating = rating_for(conn, self.entry.id)
-                detail = message or CATEGORY_TITLES.get(category, "")
+                detail = ""
+                if image_type is not None:
+                    message = image_type["message"]
+                    detail = message.split(" Candidata ", 1)[0] if message else CATEGORY_TITLES.get(image_type["category"], "")
+                    if detail.startswith("La puntuación de la categoría es insuficiente."):
+                        detail = "No hay evidencia suficiente para decidir el tipo visual."
+                    if image_type["scores"] is not None and image_type["score"] is not None and image_type["margin"] is not None:
+                        self.diagnostic = tuple(image_type[key] for key in ("method", "score", "margin", "scores"))
+                    if image_type["image_type_source"] == "manual":
+                        detail = "Tipo visual confirmado manualmente."
+                    if kind == REAL_LIFE:
+                        count = image_type["general_count"]
+                        general = ("Análisis general pendiente." if count is None else
+                                   "Análisis general completado sin etiquetas descriptivas suficientes." if count == 0 else
+                                   f"Análisis general completado · {count} etiquetas.")
+                        detail = "\n".join(part for part in (detail, general) if part)
                 presentation = replace(self.entry, image_type=kind, type_detail=detail).with_labels(
                     (label.name, label.id if label.kind == "anime" else None) for label in entries
                 )
@@ -210,6 +261,7 @@ class TagEditor(QWidget):
             else:
                 source = "Manual" if manual else MODEL_NAMES[rating.source]
                 self.rating_label.setText(f"{LEVELS[rating.code]} · {source}")
+        self.diagnostic_button.setVisible(self.diagnostic is not None)
         self.review.setText("Marcar como revisada" if self.pending else "Marcar para revisión")
         self._sync()
         self.presentation_changed.emit(presentation)

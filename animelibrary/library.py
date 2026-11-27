@@ -2,11 +2,12 @@ import sqlite3
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .analysis_store import VISUAL_REVIEW_NEEDED
 from .content_rating import CONTENT_PREDICATES
 from .image_types import UNCLASSIFIED, image_label_names, type_filter
 from .locations import ACTIVE_IMAGES
 from .tagging import normalized_tag
-from .tag_store import KIND_TERMS, REVIEW_NEEDED, display_labels_for_images
+from .tag_store import DESCRIPTIVE_TAG, KIND_TERMS, REVIEW_NEEDED, display_labels_for_images
 
 
 PAGE_SIZE = 72
@@ -133,7 +134,7 @@ def _filters(query: Query) -> tuple[str, list]:
         clauses.append("i.format = ?")
         values.append(query.format)
     if query.review_only:
-        clauses.append(REVIEW_NEEDED)
+        clauses.append(f"({VISUAL_REVIEW_NEEDED} OR (i.image_type!='real_life' AND {REVIEW_NEEDED}))")
     if query.content:
         clauses.append(CONTENT_PREDICATES[query.content])
     tokens = search_tokens(query.text)
@@ -227,7 +228,7 @@ def popular_labels(conn: sqlite3.Connection, limit: int = 18, *, image_types=())
         f"""SELECT t.name FROM visible_tags v JOIN tag_catalog t ON t.id = v.tag_id
             JOIN images i ON i.id = v.image_id
             WHERE {ACTIVE_IMAGES} AND i.location_id IN (SELECT id FROM locations WHERE role='destination')
-              AND {kind}
+              AND {kind} AND {DESCRIPTIVE_TAG}
             GROUP BY t.id ORDER BY COUNT(DISTINCT v.image_id) DESC, t.name LIMIT ?""",
         (*args, limit),
     ))

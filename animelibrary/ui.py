@@ -126,7 +126,7 @@ class MainWindow(QMainWindow):
             paths, self.preferences, self._can_change_analysis, self.ai_settings, self.type_classification,
         )
         self.profile_settings.changed.connect(self._preferences_changed)
-        self.library.profile_requested.connect(self._set_library_profile)
+        self.library.profile_requested.connect(self._request_profile)
         self.file_actions = FileActions(
             self, paths, lambda: tuple(row.path for row in self.locations.sources),
             lambda: not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
             paths, self.library.cache, self.library.sizes, self.file_actions, self._can_organize, self.library._build_context_menu,
             open_locations=self._open_locations, profile=self.preferences.profile,
         )
+        self.organization.profile_requested.connect(self._request_profile)
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)
         self.locations.changed.connect(self._locations_changed)
@@ -205,11 +206,12 @@ class MainWindow(QMainWindow):
     def _can_change_analysis(self):
         return not (self.tags.worker or self.ai_settings.testing)
 
-    def _set_library_profile(self, profile):
+    def _request_profile(self, profile):
         selector = self.profile_settings.profile
         selector.setCurrentIndex(selector.findData(profile))
-        self.library.set_profile(self.preferences.profile)
         if profile != self.preferences.profile:
+            self.library.set_profile(self.preferences.profile)
+            self.organization.set_profile(self.preferences.profile)
             self.statusBar().showMessage(self.profile_settings.notice.text(), 6000)
 
     def _preferences_changed(self, preferences):

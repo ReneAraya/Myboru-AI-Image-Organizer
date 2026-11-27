@@ -9,6 +9,20 @@ from .tag_store import resolve_tag
 
 
 GENERAL_KEY = f"{MODEL_ID}@{MODEL_REVISION}:{METHOD}"
+GENERAL_LABEL_COUNT = f"""(
+    SELECT json_array_length(g.labels) FROM analysis_label_runs g
+    WHERE g.image_id=i.id AND g.digest=i.sha256 AND g.source='{SOURCE}' AND g.model_key='{GENERAL_KEY}'
+        AND g.scores IS NOT NULL ORDER BY g.id DESC LIMIT 1
+)"""
+VISUAL_REVIEW_NEEDED = f"""(
+    EXISTS (SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=0)
+    OR (i.image_type_source IS NOT 'manual' AND EXISTS (
+        SELECT 1 FROM image_type_predictions p WHERE p.image_id=i.id AND p.digest=i.sha256
+            AND p.model='{MODEL_ID}' AND p.revision='{MODEL_REVISION}' AND p.status='review'
+    ) AND NOT EXISTS (
+        SELECT 1 FROM tag_reviews t WHERE t.image_id=i.id AND t.digest=i.sha256 AND t.reviewed=1
+    ))
+)"""
 
 
 def record_labels(conn, row, source, key, device, labels, scores=None):

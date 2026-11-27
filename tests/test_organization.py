@@ -14,8 +14,10 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
 from animelibrary.analysis_store import GENERAL_KEY, record_labels
 from animelibrary.general_labels import SOURCE as GENERAL_SOURCE
-from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, set_image_type
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.siglip import ImageTypeDecision
+from animelibrary.type_jobs import save_type_result
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for, set_review
 from animelibrary.win_actions import rename_unique
 
@@ -61,11 +63,16 @@ class OrganizationTests(unittest.TestCase):
         names = ("identificada", "revision", "pendiente", "arte", "sin-tipo")
         paths = [self.image(self.source, f"{name}.png", (i * 45, 0, 0)) for i, name in enumerate(names)]
         rows = self.index()
-        photo, review, unknown, art, _ = (rows[path] for path in paths)
-        set_image_type(self.conn, (photo["id"], review["id"], unknown["id"]), REAL_LIFE)
+        photo, review, unknown, art, ambiguous = (rows[path] for path in paths)
+        save_type_result(self.conn, photo, ImageTypeDecision(REAL_LIFE, "photo", {"photo": (-6, -7)}, -6.5, 4),
+                         None, "CPU")
+        save_type_result(self.conn, ambiguous, ImageTypeDecision(UNCLASSIFIED, "photo", {}, -6, .7, "close_types"),
+                         None, "CPU")
+        set_image_type(self.conn, (review["id"], unknown["id"]), REAL_LIFE)
+        set_review(self.conn, review["id"], review["sha256"], False)
         set_image_type(self.conn, (art["id"],), DIGITAL_ART)
         with self.conn:
-            record_labels(self.conn, photo, GENERAL_SOURCE, GENERAL_KEY, "CPU", ("paisaje",), {"paisaje": (-2, -3)})
+            record_labels(self.conn, photo, GENERAL_SOURCE, GENERAL_KEY, "CPU", (), {"paisaje": (-13, -12)})
             record_labels(self.conn, review, GENERAL_SOURCE, GENERAL_KEY, "CPU", (), {"paisaje": (-12, -12)})
             record_labels(self.conn, unknown, GENERAL_SOURCE, "obsoleto", "CPU", ("persona",), {"persona": (-1, -1)})
         edit_label(self.conn, art["id"], "anime", "naruto")
@@ -87,6 +94,11 @@ class OrganizationTests(unittest.TestCase):
                                                  **photography), {photo["id"]})
         set_review(self.conn, review["id"], review["sha256"], True)
         self.assertEqual(org.visual_identification_state(self.conn, review["id"]), org.IDENTIFIED)
+        self.assertEqual(org.visual_identification_state(self.conn, ambiguous["id"]), org.REVIEW)
+        set_review(self.conn, ambiguous["id"], ambiguous["sha256"], True)
+        self.assertEqual(org.visual_identification_state(self.conn, ambiguous["id"]), org.UNKNOWN)
+        self.assertEqual(self.conn.execute("SELECT image_type FROM images WHERE id=?", (ambiguous["id"],)).fetchone()[0],
+                         UNCLASSIFIED)
 
     def test_guarded_label_assignment_validates_types_confirmation_and_history(self):
         files = [self.image(self.source, f"{n}.png", (n * 60, 0, 0)) for n in range(3)]

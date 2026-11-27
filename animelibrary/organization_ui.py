@@ -16,6 +16,7 @@ from .background import TaskPool, submit
 from .database import connect
 from .groups_ui import GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
+from .profiles import PROFILES
 from .library_widgets import ImageLabelBar, TileGrid, grid_footer
 from .file_ui import ORGANIZATION_BATCH
 from .viewer import Viewer
@@ -210,6 +211,7 @@ class CandidateButton(QPushButton):
 
 
 class OrganizationPane(QWidget):
+    profile_requested = Signal(str)
     labels_changed = Signal()
     idle = Signal()
     availability_changed = Signal(bool)
@@ -283,6 +285,18 @@ class OrganizationPane(QWidget):
         self.system_selector.setToolTip("Elige qué sistema y qué imágenes quieres ver en Organización.")
         self.system_selector.currentIndexChanged.connect(self._switch_system)
         system_row = QHBoxLayout()
+        profile_label = QLabel("Perfil")
+        self.profile_selector = QComboBox()
+        self.profile_selector.setAccessibleName("Perfil")
+        self.profile_selector.setToolTip("Cambia el perfil activo y su tema.")
+        for key, (title, _) in PROFILES.items():
+            self.profile_selector.addItem(title, key)
+        self.profile_selector.setCurrentIndex(self.profile_selector.findData(profile))
+        self.profile_selector.currentIndexChanged.connect(
+            lambda: self.profile_requested.emit(self.profile_selector.currentData()))
+        profile_label.setBuddy(self.profile_selector)
+        system_row.addWidget(profile_label)
+        system_row.addWidget(self.profile_selector)
         system_row.addWidget(self.system_selector)
         self.pending_types = QCheckBox("Ver imágenes sin clasificar")
         self.pending_types.setToolTip("Consulta los tipos pendientes en las ubicaciones de origen.")
@@ -364,6 +378,8 @@ class OrganizationPane(QWidget):
         self.detail.setPlaceholderText("Selecciona una imagen para consultar sus datos.")
 
     def set_profile(self, profile):
+        with QSignalBlocker(self.profile_selector):
+            self.profile_selector.setCurrentIndex(self.profile_selector.findData(profile))
         if self.profile == profile:
             return
         self.profile = profile

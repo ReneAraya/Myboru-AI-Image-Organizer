@@ -16,9 +16,10 @@ _RATING_IDS = f"""SELECT tag_id FROM extended_tag_kinds
 # Existing primary key (image_id, tag_id, source) finds at most two rows per rating tag.
 # Manual choices come first, then highest confidence. Ties favor the more restrictive rating.
 _CANDIDATES = f"""FROM image_tags x JOIN extended_tag_kinds k ON k.tag_id=x.tag_id
+    JOIN images rated ON rated.id=x.image_id
     WHERE x.image_id={{image_id}} AND x.tag_id IN ({_RATING_IDS})
       AND x.source IN ('manual', '{PIXAI_SOURCE}')
-      AND (x.source='manual' OR (x.confidence > 0 AND x.confidence <= 1))
+      AND (x.source='manual' OR (rated.image_type!='real_life' AND x.confidence > 0 AND x.confidence <= 1))
     ORDER BY (x.source='manual') DESC, x.confidence DESC,
         CASE substr(k.name,-1) WHEN 'e' THEN 3 WHEN 'q' THEN 2 WHEN 's' THEN 1 ELSE 0 END DESC
     LIMIT 1"""

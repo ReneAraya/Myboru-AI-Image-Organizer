@@ -172,6 +172,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(calls.count("siglip abierto"), 1)
         analyzed = [call[1] for call in calls if isinstance(call, tuple) and call[0] == "siglip"]
         self.assertCountEqual(analyzed, ("anime.png", "dudosa.png", "foto.png", "dudosa2.png"))
+        self.assertEqual({row[0] for row in self.conn.execute("SELECT DISTINCT method FROM image_type_predictions")},
+                         {METHOD})
         self.assertEqual(self.conn.execute(
             "SELECT present FROM images WHERE name='ausente.png'"
         ).fetchone()[0], 1)

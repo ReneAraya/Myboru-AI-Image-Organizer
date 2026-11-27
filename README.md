@@ -7,7 +7,7 @@ Indexador local de imágenes para Windows 10 (1809 o posterior) y Windows 11 de 
 ## Abrir la aplicación
 
 1. Abre esta carpeta en el Explorador.
-2. Haz doble clic en **Myboru.bat**. El lanzador **AnimeLibrary.bat** también abre Myboru.
+2. Haz doble clic en **Myboru.bat** o **AnimeLibrary.bat**. La ventana principal se abre maximizada y puedes restaurarla o redimensionarla.
 3. En **Ubicaciones**, añade una o varias carpetas de origen y selecciona la carpeta raíz de destino. Para los orígenes, usa **Elegir carpetas…**. La aplicación avisa si dos raíces de origen se solapan.
 4. En **Ubicaciones → Indexación**, pulsa **Iniciar escaneo**. Desde esa sección puedes ver el avance, pausar, cancelar y reanudar. Para incorporar imágenes que ya están en el destino, marca **Incluir la carpeta de destino** o usa **Indexar carpetas existentes**.
 5. Abre **Biblioteca** para buscar imágenes del destino. Abre **Organización** para clasificar y mover imágenes de las carpetas de origen. Cada vista tiene su propio contador.
@@ -61,7 +61,7 @@ SigLIP 2 compara dos descripciones por categoría y agrupa la evidencia por tipo
 
 ### Comparación de la regla vigente
 
-La versión `myboru-siglip2-prompts-v3` añade descripciones para retratos formales, escenas deportivas y fotos editadas. Cuando el resultado original ya favorece una fotografía y solo falla por señal débil, SigLIP 2 puede verificarla con una segunda vista sin estirar las proporciones. Los dos encuadres usan los mismos umbrales. [Comparación v2 y v3 con puntajes y resultados](docs/validacion-siglip-3.3.1.5.md), [comparación histórica v1 y v2](docs/validacion-siglip-3.3.1.4.md).
+La versión `myboru-siglip2-prompts-v4` conserva el umbral habitual y acepta ciertos resultados más débiles cuando las dos descripciones de la categoría ganadora se separan claramente de todas las alternativas. Las descripciones de medios mixtos ayudan a detectar collages. Cuando el resultado original favorece una fotografía y la evidencia sigue siendo débil, SigLIP 2 puede verificarla en un segundo encuadre sin estirar. El visor explica el motivo de revisión y **Diagnóstico de tipo…** muestra los logits, los márgenes y la versión de criterios. [Comparación v3 y v4](docs/validacion-siglip-3.3.1.7.md), [comparación v2 y v3](docs/validacion-siglip-3.3.1.5.md).
 
 En **Etiquetas**, **Reanalizar todas las imágenes sin clasificar** prepara una lista de archivos disponibles de origen y destino, muestra el total y pide confirmación. SigLIP 2 recorre la lista en lotes de hasta 500 con una sola carga del modelo. El progreso muestra el total y el lote actual. Las imágenes ambiguas conservan el motivo y solo vuelven a evaluarse en una nueva ejecución solicitada por el usuario.
 
@@ -102,7 +102,7 @@ Selecciona orígenes con **Ctrl** o **Mayús** y usa **Quitar seleccionadas** pa
 
 En **Biblioteca**, usa **Contenido** para elegir **Todas**, **SFW**, **NSFW** o **Sin clasificar**. El filtro se combina con la búsqueda por etiquetas y también limita el recorrido del visor. **Escape** vuelve a la cuadrícula con el filtro activo. La elección dura durante la sesión.
 
-**SFW** reúne General y Sensitive, y **NSFW** reúne Questionable y Explicit. Se reutilizan las etiquetas `rating:g`, `rating:s`, `rating:q` y `rating:e` que PixAI guardó al superar su umbral. Cuando hay varias predicciones, se toma la de mayor confianza y, en caso de empate, la más restrictiva. La clasificación es una estimación.
+**SFW** reúne General y Sensitive, y **NSFW** reúne Questionable y Explicit. Las predicciones `rating:*` de PixAI se conservan como metadatos. Las barras inferiores y las etiquetas descriptivas del visor muestran el tipo visual, los nombres confirmados y las etiquetas de contenido visual. Para arte se conserva el criterio de PixAI con mayor confianza y, en caso de empate, la clasificación más restrictiva. En Vida real se aplica la clasificación de contenido confirmada manualmente, si existe.
 
 En el visor, **Cambiar clasificación…** permite elegir uno de los cuatro niveles. La corrección manual tiene prioridad sobre PixAI. **Restablecer automática** recupera la predicción guardada. Puedes seguir revisando la imagen abierta y luego continuar con las flechas o volver a la cuadrícula.
 
@@ -174,7 +174,7 @@ El recurso `animelibrary/assets/AnimeLibrary.ico` contiene tamaños de 16 a 256 
 
 ## Organización por anime
 
-En Ambos, el selector de Organización cambia entre las vistas de Arte digital y Vida real. La vista de anime muestra fuentes de arte y de tipo pendiente. Las acciones de la esquina inferior derecha son **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**, en ese orden. Vida real muestra fuentes de vida real y pendientes, con herramientas generales de consulta y movimiento.
+El desplegable **Perfil** de Organización comparte la preferencia y el tema con Biblioteca y Configuración. En Ambos, el selector de vista de Organización permite acotar a Arte digital o Vida real. Las acciones de anime incluyen **Detalles**, **Asignar anime…**, **Mover** y **Aprobar propuestas**. Vida real conserva las herramientas generales de consulta y movimiento.
 
 1. Configura la carpeta raíz en **Ubicaciones**. En **Organización** aparece el destino guardado. Si elegiste una carpeta nueva por ruta, se crea al aplicar el primer movimiento autorizado.
 2. Pulsa **Analizar etiquetas** para recalcular las propuestas a partir de las etiquetas guardadas. Se priorizan las confirmaciones manuales y después las predicciones válidas de PixAI. Una etiqueta explícita de anime de WD puede aportar un candidato cuando falta evidencia de PixAI. Para cambiar los criterios de confianza, abre **Herramientas → Umbrales de identificación…**. Una predicción de franquicia suficientemente fuerte y sin ambigüedad queda identificada. Las alternativas, los crossovers y las predicciones inciertas requieren revisión. Una etiqueta de personaje por sí sola no identifica la serie.
@@ -192,7 +192,7 @@ El clic izquierdo en un candidato clasifica. El clic derecho activa su filtro di
 
 En Organización, **Arte digital** y **Vida real** muestran su tipo clasificado. **Ambos** combina los dos y permite acotar a uno. **Ver imágenes sin clasificar** abre temporalmente los pendientes y mantiene el perfil y su tema. Los filtros conservan las selecciones que siguen coincidiendo, incluso en otras páginas.
 
-El filtro de estado se aplica al análisis correspondiente. En Vida real, **Identificadas** muestra el análisis general vigente con etiquetas aceptadas o validación manual. **Requiere confirmación** reúne los resultados inciertos, las revisiones manuales pendientes y los análisis sin etiquetas aceptadas. **Sin identificar** muestra las imágenes que aún carecen de análisis general suficiente. El tipo visual y SFW/NSFW se consultan por separado.
+En Vida real, **Identificadas** reúne las imágenes con tipo respaldado por SigLIP 2 o confirmado manualmente y con análisis general completado. El análisis puede terminar con cero etiquetas descriptivas aceptadas. **Requiere confirmación** reúne los resultados ambiguos y las revisiones explícitas pendientes. **Sin identificar** muestra las imágenes sin evidencia suficiente del tipo o sin análisis general válido. El tipo visual y SFW/NSFW se consultan por separado.
 
 ### Procedencia y prioridad de los modelos
 

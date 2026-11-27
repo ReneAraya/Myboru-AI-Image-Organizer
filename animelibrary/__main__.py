@@ -94,7 +94,7 @@ def main() -> int:
                     error_text(row) for row in catalog.recent_errors(latest.id, 0)
                 ) if latest is not None else ()
             window = MainWindow(paths, latest, initial_errors=recent, preferences=preferences)
-            window.show()
+            window.showMaximized()
             return app.exec()
         finally:
             lock.unlock()

@@ -16,7 +16,7 @@ from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
-from animelibrary.siglip import ImageTypeDecision, METHOD, PROMPTS, SiglipModel, image_type_decision
+from animelibrary.siglip import ImageTypeDecision, METHOD, PROMPTS, SiglipModel, image_type_decision, score_comparison
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label
 from animelibrary.type_jobs import TypeJob, count_candidates
 
@@ -27,7 +27,7 @@ class TypeDecisionTests(unittest.TestCase):
         for changes, expected in (
             ({"photo": (-7.0, -7.2)}, REAL_LIFE),
             ({"anime": (-5.0, -5.5)}, DIGITAL_ART),
-            ({"photo": (-8.5, -8.5)}, UNCLASSIFIED),
+            ({"photo": (-8.5, -8.5), "other": (-10.8, -10.8)}, UNCLASSIFIED),
             ({"photo": (-2.0, -9.0), "render": (-15.0, -7.0)}, UNCLASSIFIED),
             ({"anime": (-4.0, -5.1), "drawing": (-5.1, -4.0)}, DIGITAL_ART),
             ({"photo_people": (-4.0, -4.8), "photo_group": (-4.8, -4.0)}, REAL_LIFE),
@@ -42,9 +42,30 @@ class TypeDecisionTests(unittest.TestCase):
                 self.assertEqual(image_type_decision({**scores, **changes}).image_type, expected)
 
 
+    def test_comparative_evidence_requires_both_descriptions_and_separates_margin_from_type_difference(self):
+        base = dict.fromkeys(PROMPTS, (-19.0, -19.0))
+        scores = base | {"anime": (-8.40, -8.90), "photo": (-15.03, -15.03), "other": (-14.69, -14.69)}
+        decision = image_type_decision(scores)
+        self.assertEqual(decision.image_type, DIGITAL_ART)
+        self.assertAlmostEqual(decision.score, -8.65)
+        self.assertAlmostEqual(decision.margin, 6.04)
+        self.assertIn("Vida real menos Arte digital -6.38", score_comparison(scores))
+        photo = image_type_decision(base | {"photo": (-8.80, -9.00), "anime": (-14.25, -16.00)})
+        self.assertEqual(photo.image_type, REAL_LIFE)
+        self.assertAlmostEqual(photo.margin, 6.225)
+        self.assertIn("Vida real menos Arte digital +6.23",
+                      score_comparison(base | {"photo": (-8.80, -9.00), "anime": (-14.25, -16.01)}))
+        for scores_needing_review in (
+            scores | {"anime": (-5.0, -12.30), "photo": (-11.50, -18.56)},
+            scores | {"anime": (-11.0, -11.0)},
+            scores | {"anime": (-8.65, -8.65), "drawing": (-8.70, -8.70), "photo": (-10.7, -10.7)},
+            scores | {"mixed": (-12.0, -8.0)},
+        ):
+            self.assertEqual(image_type_decision(scores_needing_review).image_type, UNCLASSIFIED)
+
     def test_only_weak_photographs_can_be_corroborated_without_stretching(self):
         base = dict.fromkeys(PROMPTS, (-12.0, -12.0))
-        weak = image_type_decision(base | {"photo": (-8.2, -8.3)})
+        weak = image_type_decision(base | {"photo": (-8.2, -8.3), "screen": (-9.2, -16.0)})
         ambiguous_render = image_type_decision(base | {"render_realistic": (-4.0, -4.0), "photo": (-5.8, -5.8)})
         model = object.__new__(SiglipModel)
         model.device = "CPU"

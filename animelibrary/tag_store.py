@@ -92,13 +92,17 @@ def catalog_entries(conn: sqlite3.Connection, kind: str, prefix: str) -> list[tu
     ).fetchall()
 
 
-def labels_for(conn: sqlite3.Connection, image_id: int) -> list[Label]:
+DESCRIPTIVE_TAG = "t.kind!='rating' AND substr(t.name,1,7)!='rating:'"
+
+
+def labels_for(conn: sqlite3.Connection, image_id: int, *, descriptive=False) -> list[Label]:
+    scope = f"AND {DESCRIPTIVE_TAG}" if descriptive else ""
     rows = conn.execute(
-        """SELECT t.id, t.kind, t.name, v.source, v.confidence, p.model_version, p.generated_at
-           FROM visible_tags v JOIN tag_catalog t ON t.id = v.tag_id
-           LEFT JOIN tag_provenance p
-             ON p.image_id = v.image_id AND p.tag_id = v.tag_id AND p.source = v.source
-           WHERE v.image_id = ? ORDER BY t.kind, t.name, v.source""",
+        f"""SELECT t.id, t.kind, t.name, v.source, v.confidence, p.model_version, p.generated_at
+            FROM visible_tags v JOIN tag_catalog t ON t.id = v.tag_id
+            LEFT JOIN tag_provenance p
+              ON p.image_id = v.image_id AND p.tag_id = v.tag_id AND p.source = v.source
+            WHERE v.image_id = ? {scope} ORDER BY t.kind, t.name, v.source""",
         (image_id,),
     )
     groups: dict[int, list[sqlite3.Row]] = {}
@@ -120,10 +124,10 @@ def display_labels_for_images(conn, image_ids):
     if not image_ids:
         return {}
     rows = conn.execute(
-        """SELECT v.image_id,t.name,CASE WHEN t.kind='anime' THEN t.id END AS anime_id
-           FROM visible_tags v JOIN tag_catalog t ON t.id=v.tag_id
-           WHERE v.image_id IN (SELECT value FROM json_each(?))
-           GROUP BY v.image_id,t.id ORDER BY v.image_id,max(v.source='manual') DESC,t.kind,t.name""",
+        f"""SELECT v.image_id,t.name,CASE WHEN t.kind='anime' THEN t.id END AS anime_id
+            FROM visible_tags v JOIN tag_catalog t ON t.id=v.tag_id
+            WHERE v.image_id IN (SELECT value FROM json_each(?)) AND {DESCRIPTIVE_TAG}
+            GROUP BY v.image_id,t.id ORDER BY v.image_id,max(v.source='manual') DESC,t.kind,t.name""",
         (json.dumps(image_ids),),
     )
     names = {}

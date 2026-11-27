@@ -45,6 +45,8 @@ PROMPTS = {
                "a screenshot of a user interface, digital PDF page or on-screen content"),
     "other": ("an ambiguous mixed-media image, collage, pattern, or blank image",
               "an abstract image without a clear photographic or illustrated medium"),
+    "mixed": ("a side-by-side collage containing a real photograph and a cartoon illustration",
+              "a composite image with a photographic panel next to a hand-drawn or digital artwork panel"),
 }
 CATEGORY = {
     "photo": "photo", "photo_people": "photo", "photo_formal": "photo", "photo_group": "photo",
@@ -52,7 +54,7 @@ CATEGORY = {
     "photo_reportage": "photo", "photo_sport": "photo", "photo_environment": "photo", "photo_edited": "photo",
     "document": "document", "anime": "anime", "drawing": "drawing",
     "render": "render", "render_character": "render", "render_realistic": "render",
-    "screen": "screen", "other": "other",
+    "screen": "screen", "other": "other", "mixed": "other",
 }
 CATEGORY_TYPE = {
     "photo": REAL_LIFE, "anime": DIGITAL_ART, "drawing": DIGITAL_ART,
@@ -67,19 +69,20 @@ DRAWING_PROMPTS = {
     "illustration": ("a finished color illustration", "a polished illustration with painted color and shading"),
     "sketch": ("a sketch or monochrome line drawing", "a pencil sketch or ink drawing made mostly of lines"),
 }
-METHOD = "myboru-siglip2-prompts-v3"
-PRIOR_METHODS = ("myboru-siglip2-prompts-v1", "myboru-siglip2-prompts-v2")
-# Keep the v1 strength and margin requirements. Similar media need more separation.
+METHOD = "myboru-siglip2-prompts-v4"
+PRIOR_METHODS = ("myboru-siglip2-prompts-v1", "myboru-siglip2-prompts-v2", "myboru-siglip2-prompts-v3")
 MIN_MEAN_LOGIT = -8.0
 MIN_MARGIN = 1.25
 LOOKALIKE_MARGIN = 2.5
+# Weaker evidence needs independent separation in both descriptions of the same category.
+MIN_COMPARATIVE_LOGIT = -10.0
 REVIEW_REASONS = {
-    "unsupported_medium": "La evidencia favorece una captura, un medio mixto o una imagen ambigua.",
-    "type_disagreement": "Las dos descripciones favorecen tipos distintos.",
-    "weak_evidence": "La puntuación de la categoría es insuficiente.",
-    "close_types": "La ventaja sobre el tipo alternativo es insuficiente.",
-    "document_screen": "El documento físico está demasiado cerca de una captura o página digital.",
-    "render_photo": "El render fotorrealista está demasiado cerca de una fotografía.",
+    "unsupported_medium": "Tipo visual ambiguo. Podría ser una captura, un medio mixto u otro tipo de imagen.",
+    "type_disagreement": "Las descripciones favorecen tipos visuales distintos. La imagen necesita revisión.",
+    "weak_evidence": "No hay evidencia suficiente para decidir el tipo visual.",
+    "close_types": "La imagen podría corresponder a más de un tipo visual.",
+    "document_screen": "La imagen podría ser un documento físico o una página digital.",
+    "render_photo": "La imagen podría ser un render fotorrealista o una fotografía.",
 }
 
 
@@ -93,23 +96,29 @@ class ImageTypeDecision:
     reason: str | None = None
 
 
+def review_summary(decision):
+    return REVIEW_REASONS.get(decision.reason, "La imagen necesita revisión manual.")
+
+
+def score_comparison(scores):
+    groups = {}
+    for key, pair in scores.items():
+        if key in PROMPT_TYPE:
+            kind = PROMPT_TYPE[key]
+            groups[kind] = max(groups.get(kind, float("-inf")), sum(pair) / 2)
+    if DIGITAL_ART not in groups or REAL_LIFE not in groups:
+        return ""
+    real, art = groups[REAL_LIFE], groups[DIGITAL_ART]
+    return f"Vida real {real:+.2f} · Arte digital {art:+.2f} · Vida real menos Arte digital {real - art:+.2f} logits."
+
+
 def review_diagnostic(decision):
-    rationale = REVIEW_REASONS.get(decision.reason, "La evidencia fue insuficiente.")
+    rationale = review_summary(decision)
     if "aspect:photo" in decision.scores:
         rationale += " La vista con proporciones conservadas tampoco confirmó la fotografía."
-    groups = {}
-    for key, pair in decision.scores.items():
-        if key not in PROMPT_TYPE:
-            continue
-        kind = PROMPT_TYPE[key]
-        groups[kind] = max(groups.get(kind, float("-inf")), sum(pair) / 2)
-    if DIGITAL_ART not in groups or REAL_LIFE not in groups:
-        return rationale
-    difference = groups[REAL_LIFE] - groups[DIGITAL_ART]
-    return (f"{rationale} Candidata {CATEGORY_TITLES.get(decision.category, decision.category)} "
-            f"({decision.score:+.2f}) · Margen {decision.margin:.2f} · "
-            f"Vida real {groups[REAL_LIFE]:+.2f} · Arte digital {groups[DIGITAL_ART]:+.2f} · "
-            f"Diferencia {difference:+.2f} logits.")
+    candidate = CATEGORY_TITLES.get(decision.category, decision.category)
+    comparison = score_comparison(decision.scores)
+    return f"{rationale} Candidata {candidate} ({decision.score:+.2f}) · Margen {decision.margin:.2f}. {comparison}".strip()
 
 
 def image_type_decision(scores):
@@ -131,14 +140,21 @@ def image_type_decision(scores):
         reason = "unsupported_medium"
     elif not agreement:
         reason = "type_disagreement"
-    elif score < MIN_MEAN_LOGIT:
-        reason = "weak_evidence"
     elif margin < MIN_MARGIN:
         reason = "close_types"
     elif category == "document" and score - averages["screen"] < LOOKALIKE_MARGIN:
         reason = "document_screen"
     elif top == "render_realistic" and score - averages[best_by_type[REAL_LIFE]] < LOOKALIKE_MARGIN:
         reason = "render_photo"
+    elif score < MIN_MEAN_LOGIT:
+        alternative_peak = max(max(pair) for key, pair in scores.items() if PROMPT_TYPE[key] != kind)
+        corroborated = (
+            category != "document" and top != "render_realistic"
+            and score >= MIN_COMPARATIVE_LOGIT and margin >= LOOKALIKE_MARGIN
+            and min(scores[top]) - alternative_peak >= MIN_MARGIN
+        )
+        if not corroborated:
+            reason = "weak_evidence"
     return ImageTypeDecision(UNCLASSIFIED if reason else kind, category, scores, score, margin, reason)
 
 
