@@ -33,4 +33,4 @@ Los originales se abren en modo lectura. Las vistas previas y los recortes se us
 
 ## Estado de validación
 
-La detección y el reconocimiento de extremo a extremo se verificaron con modelos sintéticos y catálogos temporales. Quedan pendientes la inferencia con YuNet y SFace, las mediciones de precisión con fotos autorizadas y la validación en Windows 10 y 11 de un paquete construido. Consulta la [preparación del instalador](distribucion-windows.md).
+La etapa 3.4.2 ejecutó YuNet y SFace oficiales en CPU sin conexión sobre retratos ficticios y un catálogo temporal. Consulta los [resultados de la validación facial](validacion-facial.md) y la [preparación del instalador](distribucion-windows.md).
