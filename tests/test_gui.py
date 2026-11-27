@@ -38,7 +38,7 @@ from animelibrary.file_ui import PreviewDialog
 from animelibrary.organization_ui import DescriptiveTagDialog
 from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
-from animelibrary.siglip import ImageTypeDecision, METHOD
+from animelibrary.siglip import ImageTypeDecision, METHOD, PRIOR_METHODS
 from animelibrary.type_jobs import save_type_result
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
@@ -1408,6 +1408,103 @@ class GuiTests(unittest.TestCase):
         with patch.object(QMessageBox, "exec", new=inspect):
             viewer.editor.diagnostic_button.click()
         self.assertEqual(path.read_bytes(), original)
+
+    def test_type_diagnostic_is_accessible_for_unclassified_images(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        files = (
+            (self.source / "revision.png", "red"),
+            (destination / "sin-analisis.png", "green"),
+            (destination / "parcial.png", "purple"),
+            (destination / "error.png", "blue"),
+            (destination / "manual.png", "yellow"),
+        )
+        for path, color in files:
+            with Image.new("RGB", (20, 20), color) as image:
+                image.save(path)
+        originals = {path: path.read_bytes() for path, _ in files}
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination])
+            rows = {row["name"]: row for row in conn.execute("SELECT * FROM images")}
+            scores = {"photo": (-6.8, -7.2), "anime": (-7.6, -8.2)}
+            review = ImageTypeDecision(UNCLASSIFIED, "photo", {
+                **scores, "aspect:photo": (-6.9, -7.3), "aspect:anime": (-7.7, -8.3),
+            }, -7.0, .9, "close_types")
+            save_type_result(conn, rows["revision.png"], review, None, "CPU")
+            save_type_result(conn, rows["parcial.png"], review, None, "CPU")
+            with conn:
+                conn.execute("UPDATE image_type_predictions SET scores=NULL,method=? WHERE image_id=?",
+                             (PRIOR_METHODS[-1], rows["parcial.png"]["id"]))
+            save_type_result(conn, rows["error.png"], None, "Error sintético de lectura.", "CPU")
+            classified = ImageTypeDecision(REAL_LIFE, "photo", scores, -7.0, 5.0)
+            save_type_result(conn, rows["manual.png"], classified, None, "CPU")
+            set_image_type(conn, (rows["manual.png"]["id"],), UNCLASSIFIED)
+
+        def snapshot():
+            with closing(connect(self.paths.database)) as conn:
+                return tuple(tuple(row) for row in conn.execute(
+                    """SELECT i.id,i.image_type,i.image_type_source,p.status,p.scores
+                       FROM images i LEFT JOIN image_type_predictions p ON p.image_id=i.id ORDER BY i.id"""
+                ))
+
+        before = snapshot()
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+
+        def show_diagnostic(pane, name):
+            item = next(pane.grid.item(i) for i in range(pane.grid.count()) if pane.grid.item(i).text() == name)
+            pane.grid.itemActivated.emit(item)
+            viewer = pane.viewer
+            self.assertEqual(viewer.entry.name, name)
+            self.assertTrue(viewer.editor.diagnostic_button.isVisible())
+            contents = []
+
+            def inspect(dialog):
+                contents.extend((dialog.text(), dialog.informativeText(), dialog.detailedText()))
+                return QMessageBox.StandardButton.Ok
+
+            with patch.object(QMessageBox, "exec", new=inspect):
+                viewer.editor.diagnostic_button.click()
+            viewer.back.emit()
+            return contents
+
+        organizer = window.organization
+        window.tabs.setCurrentWidget(organizer)
+        organizer.pending_types.setChecked(True)
+        self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 1, organizer.summary.text)
+        title, summary, details = show_diagnostic(organizer, "revision.png")
+        self.assertIn("Candidata · Fotografía", title)
+        self.assertIn(METHOD, title)
+        self.assertIn("0.90", summary)
+        self.assertIn("más de un tipo visual", summary)
+        self.assertIn("Encuadre sin estirar", summary)
+        self.assertIn("photo  -6.80 / -7.20", details)
+        self.assertIn("aspect:photo  -6.90 / -7.30", details)
+
+        library = window.library
+        window.tabs.setCurrentWidget(library)
+        library.type_display.setCurrentIndex(library.type_display.findData("pending"))
+        self.wait_for(lambda: not library._loading and library.grid.count() == 4, library.count.text)
+        title, summary, _ = show_diagnostic(library, "sin-analisis.png")
+        self.assertIn("Sin clasificar", title)
+        self.assertIn("aún no tiene un resultado guardado", summary)
+        title, summary, details = show_diagnostic(library, "parcial.png")
+        self.assertIn(PRIOR_METHODS[-1], title)
+        self.assertIn("Candidata · Fotografía", title)
+        self.assertIn("0.90", summary)
+        self.assertIn("no incluye puntuaciones por descripción", summary)
+        self.assertEqual(details, "")
+        _, summary, details = show_diagnostic(library, "error.png")
+        self.assertIn("falló antes de generar puntuaciones", summary)
+        self.assertIn("Error sintético de lectura.", details)
+        title, summary, _ = show_diagnostic(library, "manual.png")
+        self.assertIn("Sin clasificar · Manual", title)
+        self.assertIn("Resultado de SigLIP 2 · Vida real", summary)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
     def test_library_opens_thumbnails_and_keyboard_crosses_a_filtered_page_boundary(self):
         for name in ("a.png", "b.png", "c.png", "d.png"):

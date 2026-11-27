@@ -14,7 +14,7 @@ from .analysis_store import GENERAL_LABEL_COUNT
 from .content_rating import LEVELS, rating_for, set_rating
 from .database import connect
 from .general_labels import SOURCE as GENERAL_SOURCE
-from .image_types import REAL_LIFE, TYPE_TAG_KEYS, UNCLASSIFIED, image_label_names
+from .image_types import REAL_LIFE, TYPE_LABELS, TYPE_TAG_KEYS, UNCLASSIFIED, image_label_names
 from .organization import REVIEW, visual_identification_state
 from .library_widgets import tag_button
 from .siglip import CATEGORY_TITLES, score_comparison
@@ -104,6 +104,7 @@ class TagEditor(QWidget):
         self.review.clicked.connect(self._toggle_review)
         layout.addWidget(self.review)
         self.diagnostic_button = QPushButton("Diagnóstico de tipo…")
+        self.diagnostic_button.setToolTip("Consulta la evaluación guardada para esta versión de la imagen.")
         self.diagnostic_button.clicked.connect(self._show_type_diagnostic)
         self.diagnostic_button.hide()
         layout.addWidget(self.diagnostic_button)
@@ -150,30 +151,64 @@ class TagEditor(QWidget):
         self.labels.setItemWidget(item, badge)
 
     def _show_type_diagnostic(self):
-        if self.diagnostic is None:
+        if self.entry is None:
             return
-        method, score, margin, raw, category, analyzed_at, reason = self.diagnostic
-        scores = json.loads(raw)
-        comparison = score_comparison(scores)
-        preserved = score_comparison({name.removeprefix("aspect:"): pair for name, pair in scores.items()
-                                      if name.startswith("aspect:")})
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Diagnóstico de tipo visual")
         dialog.setTextFormat(Qt.TextFormat.PlainText)
-        candidate = CATEGORY_TITLES.get(category, category or "Sin candidata")
-        dialog.setText(f"Candidata · {candidate}\nCriterio · {method}\nAnálisis · {analyzed_at} UTC")
-        summary = f"Logit medio {score:+.2f} · Margen sobre el siguiente tipo o medio {margin:.2f}"
-        if comparison:
-            summary += f"\nEncuadre original · {comparison}"
-        if preserved:
-            summary += f"\nEncuadre sin estirar · {preserved}"
-        if reason:
-            summary += f"\n{reason}"
-        dialog.setInformativeText(summary)
-        dialog.setDetailedText("\n".join(
-            f"{name}  {pair[0]:+.2f} / {pair[1]:+.2f}" for name, pair in scores.items()
-        ))
+        if self.diagnostic is None:
+            dialog.setText("No hay datos de diagnóstico para la versión abierta de la imagen.")
+        else:
+            result, reason = self.diagnostic
+            current = f"Tipo actual · {TYPE_LABELS[result['image_type']]}"
+            if result["image_type_source"] == "manual":
+                current += " · Manual"
+            status = result["prediction_status"]
+            if status is None:
+                dialog.setText(current)
+                dialog.setInformativeText("SigLIP 2 aún no tiene un resultado guardado para esta versión de la imagen.")
+            else:
+                method, date = result["method"], result["analyzed_at"]
+                heading = f"{current}\nCriterio · {method}\nAnálisis · {date} UTC"
+                if status == "error":
+                    dialog.setText(heading)
+                    dialog.setInformativeText("El análisis falló antes de generar puntuaciones.")
+                    if result["message"]:
+                        dialog.setDetailedText(result["message"])
+                else:
+                    category = result["category"]
+                    candidate = CATEGORY_TITLES.get(category, category or "Sin candidata")
+                    dialog.setText(f"{heading}\nCandidata · {candidate}")
+                    self._show_prediction_details(dialog, result, reason)
         dialog.exec()
+
+    def _show_prediction_details(self, dialog, result, reason):
+        summary = [f"Resultado de SigLIP 2 · {TYPE_LABELS[result['predicted_type']]}"]
+        score, margin = result["score"], result["margin"]
+        if score is not None and margin is not None:
+            summary.append(f"Logit medio {score:+.2f} · Margen sobre el siguiente tipo o medio {margin:.2f}")
+        if reason:
+            summary.append(reason)
+        if result["scores"] is None:
+            summary.append("El resultado guardado no incluye puntuaciones por descripción.")
+        else:
+            try:
+                scores = json.loads(result["scores"])
+                details = "\n".join(f"{name}  {pair[0]:+.2f} / {pair[1]:+.2f}" for name, pair in scores.items())
+                original = score_comparison(scores)
+                preserved = score_comparison({
+                    name.removeprefix("aspect:"): pair for name, pair in scores.items() if name.startswith("aspect:")
+                })
+            except (AttributeError, IndexError, TypeError, ValueError):
+                summary.append("No se pudieron leer las puntuaciones por descripción.")
+            else:
+                if original:
+                    summary.append(f"Encuadre original · {original}")
+                if preserved:
+                    summary.append(f"Encuadre sin estirar · {preserved}")
+                if details:
+                    dialog.setDetailedText(details)
+        dialog.setInformativeText("\n".join(summary))
 
     def _refresh(self):
         self.labels.clear()
@@ -187,11 +222,10 @@ class TagEditor(QWidget):
                 with closing(connect(self.database)) as conn:
                     image_type = conn.execute(
                         f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,
-                                   p.scores,p.analyzed_at,
+                                   p.scores,p.analyzed_at,p.status AS prediction_status,p.image_type AS predicted_type,
                                    CASE WHEN i.image_type='real_life' THEN {GENERAL_LABEL_COUNT} END AS general_count
                             FROM images i LEFT JOIN image_type_predictions p
-                            ON p.image_id=i.id AND p.digest=i.sha256 AND p.image_type=i.image_type
-                                AND p.status IN ('classified','review') AND i.image_type_source IS NOT 'manual'
+                            ON p.image_id=i.id AND p.digest=i.sha256
                             WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
                     ).fetchone()
                     kind = image_type["image_type"] if image_type is not None else self.entry.image_type
@@ -205,16 +239,17 @@ class TagEditor(QWidget):
                         rating = rating_for(conn, self.entry.id)
                 detail = ""
                 if image_type is not None:
+                    reason = None
                     message = image_type["message"]
-                    detail = message.split(" Candidata ", 1)[0] if message else CATEGORY_TITLES.get(image_type["category"], "")
-                    if detail.startswith("La puntuación de la categoría es insuficiente."):
-                        detail = "No hay evidencia suficiente para decidir el tipo visual."
-                    if image_type["scores"] is not None and image_type["score"] is not None and image_type["margin"] is not None:
-                        self.diagnostic = (*tuple(image_type[key] for key in
-                                                  ("method", "score", "margin", "scores", "category", "analyzed_at")),
-                                           detail if message else None)
+                    if image_type["prediction_status"] == "review" and message:
+                        reason = message.split(" Candidata ", 1)[0]
+                        if reason.startswith("La puntuación de la categoría es insuficiente."):
+                            reason = "No hay evidencia suficiente para decidir el tipo visual."
+                    self.diagnostic = (image_type, reason)
                     if image_type["image_type_source"] == "manual":
                         detail = "Tipo visual confirmado manualmente."
+                    elif kind == image_type["predicted_type"] and image_type["prediction_status"] in ("classified", "review"):
+                        detail = reason or CATEGORY_TITLES.get(image_type["category"], "")
                     if kind == REAL_LIFE:
                         count = image_type["general_count"]
                         general = ("Análisis general pendiente." if count is None else
@@ -267,7 +302,7 @@ class TagEditor(QWidget):
             else:
                 source = "Manual" if manual else MODEL_NAMES[rating.source]
                 self.rating_label.setText(f"{LEVELS[rating.code]} · {source}")
-        self.diagnostic_button.setVisible(self.diagnostic is not None)
+        self.diagnostic_button.setVisible(self.entry is not None)
         self.review.setText("Marcar como revisada" if self.pending else "Marcar para revisión")
         self._sync()
         self.presentation_changed.emit(presentation)
