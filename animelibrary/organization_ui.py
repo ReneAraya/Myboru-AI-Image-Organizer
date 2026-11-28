@@ -272,6 +272,7 @@ class OrganizationPane(QWidget):
     labels_changed = Signal()
     group_review_requested = Signal(int)
     group_assignment_requested = Signal(int, object)
+    established_assignment_requested = Signal(int, object)
     person_assignment_requested = Signal(int, object)
     person_review_requested = Signal(int)
     quick_type_requested = Signal(object, str)
@@ -566,9 +567,10 @@ class OrganizationPane(QWidget):
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
         self.people_strip = PeopleStrip(self.paths.database, self.pool, groups=True, drag_source=self.grid)
-        self.people_strip.requested.connect(self.filter_group)
-        self.people_strip.review_requested.connect(self.group_review_requested.emit)
-        self.people_strip.dropped.connect(self._request_group_assignment)
+        self.people_strip.requested.connect(self._filter_portrait)
+        self.people_strip.review_requested.connect(self._review_portrait)
+        self.people_strip.dropped.connect(self._request_portrait_assignment)
+        self.people_strip.mode_changed.connect(self._sync_tag_filters)
         grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
@@ -717,7 +719,9 @@ class OrganizationPane(QWidget):
             series, self.content_tag, self.person_id, self.group_id,
         )))
         self.people_filter.show_filter(self.person_id)
-        self.people_strip.set_selected(self.group_id)
+        selected, other = ((self.group_id, self.person_id) if self.people_strip.shows_detected
+                           else (self.person_id, self.group_id))
+        self.people_strip.set_selected(selected, has_other_filter=other is not None)
         if self.content_tag:
             title = self.content_tag.replace("_", " ")
             short = title if len(title) <= 28 else title[:26] + "…"
@@ -755,10 +759,22 @@ class OrganizationPane(QWidget):
             self._profile_controls()
             self._refresh_filters(first_page=True)
 
-    def _request_group_assignment(self, group_id):
+    def _filter_portrait(self, identifier):
+        if identifier is None or not self.people_strip.shows_detected:
+            self.filter_person(identifier)
+        else:
+            self.filter_group(identifier)
+
+    def _review_portrait(self, identifier):
+        request = self.group_review_requested if self.people_strip.shows_detected else self.person_review_requested
+        request.emit(identifier)
+
+    def _request_portrait_assignment(self, identifier):
         if self.system in ("real", "both") and self.grid.selected:
             ids = tuple(self.grid.selected)
-            QTimer.singleShot(0, self, lambda: self.group_assignment_requested.emit(group_id, ids))
+            request = (self.group_assignment_requested if self.people_strip.shows_detected
+                       else self.established_assignment_requested)
+            QTimer.singleShot(0, self, lambda: request.emit(identifier, ids))
 
     def _person_menu(self, entry, person_id, point):
         if self.system == "art":

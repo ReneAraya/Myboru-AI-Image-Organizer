@@ -151,6 +151,7 @@ class MainWindow(QMainWindow):
         self.organization.profile_requested.connect(self._request_profile)
         self.organization.group_review_requested.connect(self.faces.review)
         self.organization.group_assignment_requested.connect(self._assign_group)
+        self.organization.established_assignment_requested.connect(self._assign_established_person)
         self.organization.person_assignment_requested.connect(self._assign_person)
         self.organization.person_review_requested.connect(self._review_person)
         self.library.person_review_requested.connect(self._review_person)
@@ -347,6 +348,9 @@ class MainWindow(QMainWindow):
         self._assign_faces(Assignment(group_id=group_id), image_ids)
 
     def _assign_person(self, person_id, image_ids):
+        self._assign_faces(Assignment(person_id=person_id), image_ids, offer_move=True)
+
+    def _assign_established_person(self, person_id, image_ids):
         self._assign_faces(Assignment(person_id=person_id), image_ids)
 
     def _review_person(self, person_id):
@@ -358,7 +362,7 @@ class MainWindow(QMainWindow):
     def _assign_library_person(self, person_id, image_ids):
         self._assign_faces(Assignment(person_id=person_id), image_ids, role="destination")
 
-    def _assign_faces(self, assignment, image_ids, *, role="source"):
+    def _assign_faces(self, assignment, image_ids, *, role="source", offer_move=False):
         if not self._can_classify_types():
             self.statusBar().showMessage("Espera a que termine la operación activa.", 6000)
             return
@@ -372,9 +376,9 @@ class MainWindow(QMainWindow):
             with closing(connect(self.paths.database)) as conn:
                 changed = apply_assignment(conn, assignment, dialog.selected, expected_person=person,
                                            role=role, confirm_conflicts=True)
-                destination = storage.destination_location(conn, REAL_LIFE)
+                destination = storage.destination_location(conn, REAL_LIFE) if offer_move else None
                 picked = tuple(choice.image_id for choice in dialog.selected)
-                available = storage.visible_selection(conn, picked, "source", image_types=(REAL_LIFE,))
+                available = storage.visible_selection(conn, picked, "source", image_types=(REAL_LIFE,)) if destination else ()
         except (OSError, SqlError, ValueError) as error:
             QMessageBox.warning(self, "Asociar rostros", str(error))
             return
@@ -383,7 +387,7 @@ class MainWindow(QMainWindow):
                 dialog.deleteLater()
         self._refresh_people()
         self.statusBar().showMessage(f"Asociaciones actualizadas · {changed}. Puedes deshacerlas en Revisar rostros.", 7000)
-        if role == "source" and assignment.person_id is not None and destination is not None and destination.status == "available" and available:
+        if destination is not None and destination.status == "available" and available:
             if QMessageBox.question(
                 self, "Destino Vida real", f"¿Preparar una vista previa para mover {len(available)} fotos de Vida real?\n"
                 f"{destination.path}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
