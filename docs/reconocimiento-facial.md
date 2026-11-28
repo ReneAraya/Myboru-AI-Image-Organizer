@@ -15,6 +15,17 @@ En el visor o la revisión, usa **Marcar rostro manualmente…** y dibuja un rec
 
 Puedes abrir toda la revisión desde **Análisis → Revisar grupos y personas…**. Allí puedes renombrar, desactivar nuevas coincidencias automáticas, quitar asociaciones, separar rostros y fusionar grupos mediante confirmación. Confirmar o fusionar un grupo propaga el nombre a sus miembros. Para usar un rostro como referencia de reconocimiento, revísalo de forma individual. **Deshacer revisión** revierte la última operación disponible. Si una confirmación creó un nombre, deshacer restaura las asociaciones y deja el nombre disponible en Personas conocidas. **Diagnóstico…** muestra el modelo, la decisión, las similitudes y los tiempos por fase.
 
+## Filtro facial en Organizar
+
+En Vida real y Ambos, el desplegable de estado facial combina sus resultados con el tipo, las etiquetas y los demás filtros de Organizar. Las opciones faciales se aplican a imágenes de Vida real y, cuando están en la vista, a las Sin clasificar. Los contadores consultan las asociaciones vigentes de SQLite.
+
+- **Todas las imágenes** quita únicamente el filtro facial.
+- **Sin grupo facial** muestra imágenes sin grupo vigente ni persona asociada. Incluye fotos sin detecciones y rostros o regiones manuales que siguen sin grupo ni persona.
+- **Con grupo pendiente** muestra imágenes de un grupo con al menos un rostro vigente sin identidad confirmada. Cuenta el estado del grupo completo, aunque la foto visible ya tenga una persona confirmada.
+- **Con persona confirmada** muestra imágenes con al menos una identidad confirmada de forma manual o automática. Incluye los vínculos manuales de fotografía sin embedding.
+
+Una foto puede aparecer en **Con grupo pendiente** y **Con persona confirmada**.
+
 ## Criterio y procesamiento
 
 - Una asociación automática requiere dos referencias manuales de fotos distintas, confianza del detector de al menos **0,90** y un rostro de al menos **64 px** en ambos ejes de la imagen procesada. La primera similitud debe alcanzar **0,86**, la segunda **0,82** y esa segunda referencia debe superar en **0,10** a la mejor referencia de otra persona. Las personas desactivadas siguen compitiendo para evitar atribuir sus fotos a otra persona. Coincidencias desde **0,66** con evidencia insuficiente se mandan a revisión. Las similitudes son valores coseno y estos umbrales provisionales deben validarse con fotos representativas.

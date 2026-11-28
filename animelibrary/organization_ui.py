@@ -323,10 +323,17 @@ class OrganizationPane(QWidget):
         self.state_filter.setAccessibleName("Estado de identificación")
         self.state_filter.currentIndexChanged.connect(self._state_changed)
         filters.addWidget(self.state_filter)
+        self.face_filter = QComboBox()
+        self.face_filter.setAccessibleName("Estado de asociación facial")
+        self.face_filter.setToolTip("Filtra por asociación facial. Elige «Todas las imágenes» para quitar el filtro.")
+        for value, label in org.FACE_FILTERS:
+            self.face_filter.addItem(label, value)
+        self.face_filter.currentIndexChanged.connect(lambda: self._refresh_filters(first_page=True))
+        filters.addWidget(self.face_filter)
         self.tag_label = plain_label("Etiqueta activa")
         self.active_tag_button = button("Todas", self._choose_active_tag, filters)
         self.tag_label.setBuddy(self.active_tag_button)
-        filters.insertWidget(1, self.tag_label)
+        filters.insertWidget(2, self.tag_label)
         self.all_tags = button("Ver todas las etiquetas…", self._choose_descriptive_tag, filters)
         self.all_tags.setToolTip("Consulta las etiquetas descriptivas del perfil y elige un filtro.")
         self.clear_active_tag = button("Limpiar filtros", self._clear_tag_filters, filters)
@@ -444,6 +451,7 @@ class OrganizationPane(QWidget):
         if not show_faces:
             self.group_id = None
         self.people_strip.set_scope(show_faces)
+        self.face_filter.setVisible(show_faces)
         self.system_selector.setVisible(self.profile == "both")
         self.real_destination_row.setVisible(show_faces)
         self.root.setVisible(self.system != "real")
@@ -875,6 +883,7 @@ class OrganizationPane(QWidget):
             "image_types": self.image_types,
             "person_id": self.person_id,
             "group_id": self.group_id,
+            "face_filter": self.face_filter.currentData() if self.system in ("real", "both") else None,
         }
 
     def _resize_page(self, capacity):
@@ -921,7 +930,7 @@ class OrganizationPane(QWidget):
             if totals is None or changed:
                 totals = org.view_totals(conn, active_tag=filters["active_tag"], content_tag=filters["content_tag"],
                                          image_types=filters["image_types"], person_id=filters["person_id"],
-                                         group_id=filters["group_id"])
+                                         group_id=filters["group_id"], face_filter=filters["face_filter"])
             invalid = set(picked) - org.selection_in_filter(conn, picked, **filters)
             return (rows, total, position), totals, current, changed, invalid
 
@@ -964,7 +973,8 @@ class OrganizationPane(QWidget):
             label = "pendiente de mover" if visible == 1 else "pendientes de mover"
             summary = f"{visible:,} {label}"
         else:
-            summary = f"{total:,} resultados"
+            label = "resultado" if total == 1 else "resultados"
+            summary = f"{total:,} {label}"
         summary += f" · {identified:,} identificadas · {review:,} requieren confirmación · {unknown:,} sin identificar"
         if self.anime_enabled:
             summary += f" · {approved:,} aprobadas para mover"
