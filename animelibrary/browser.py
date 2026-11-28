@@ -15,7 +15,7 @@ from .content_rating import CONTENT_FILTERS
 from .database import connect
 from .face_review_ui import PersonFilter
 from .image_io import ThumbnailCache
-from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, set_image_type, toggle_type, undo_type_change
+from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, change_type, set_image_type, undo_type_change
 from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
@@ -32,6 +32,9 @@ class LibraryPane(QWidget):
     availability_changed = Signal(bool)
     image_types_changed = Signal()
     profile_requested = Signal(str)
+    person_review_requested = Signal(int)
+    person_assignment_requested = Signal(int, object)
+    review_images_requested = Signal(object)
 
     def __init__(self, paths, *, open_locations, sizes=None, profile="art"):
         super().__init__()
@@ -73,6 +76,7 @@ class LibraryPane(QWidget):
         self.viewer.search_tag.connect(self.add_search_tag)
         self.viewer.label_bar.filter_requested.connect(self.add_search_tag)
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
+        self.viewer.label_bar.person_context_requested.connect(self._person_menu)
         self.viewer.label_bar.type_requested.connect(self.quick_type)
         self.viewer.remove_search_tag.connect(self._remove_search_tag)
         self.viewer.context_at.connect(self._viewer_menu)
@@ -240,10 +244,12 @@ class LibraryPane(QWidget):
                         self.selection_count, self.label_tools, self.move_selected, self.undo_button):
             toolbar.addWidget(control)
         results.addLayout(toolbar)
-        self.people_strip = PeopleStrip(self.paths.database, self._query_pool)
+        self.grid = TileGrid(self.cache, self.sizes, drag=self.profile in ("real", "both"))
+        self.people_strip = PeopleStrip(self.paths.database, self._query_pool, drag_source=self.grid)
         self.people_strip.requested.connect(self.filter_person)
+        self.people_strip.review_requested.connect(self.person_review_requested.emit)
+        self.people_strip.dropped.connect(self._assign_selection)
         results.addWidget(self.people_strip)
-        self.grid = TileGrid(self.cache, self.sizes)
         self.grid.setAccessibleName("Resultados de la biblioteca")
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
@@ -254,6 +260,7 @@ class LibraryPane(QWidget):
         self.label_bar = ImageLabelBar(reserve_space=True)
         self.label_bar.filter_requested.connect(self.add_search_tag)
         self.label_bar.person_requested.connect(self.filter_person)
+        self.label_bar.person_context_requested.connect(self._person_menu)
         self.label_bar.type_requested.connect(self.quick_type)
         results.addWidget(self.label_bar)
         self._sync_selection()
@@ -423,6 +430,7 @@ class LibraryPane(QWidget):
         if profile == self.profile:
             return
         self.profile = profile
+        self.grid.set_drag_enabled(profile in ("real", "both"))
         self.people_strip.set_scope(profile in ("real", "both"))
         with QSignalBlocker(self.type_display):
             self.type_display.setCurrentIndex(self.type_display.findData("profile"))
@@ -732,6 +740,8 @@ class LibraryPane(QWidget):
         trash.setEnabled(self.file_actions is not None)
         if ids is None:
             ids = tuple(sorted(self.selected_ids)) if entry.id in self.selected_ids else (entry.id,)
+        if self.profile != "art":
+            menu.addAction("Revisar rostros de la selección…", lambda: self.review_images_requested.emit(ids))
         type_menu = menu.addMenu("Tipo de imagen" if len(ids) == 1 else f"Tipo de {len(ids)} imágenes")
         type_menu.setEnabled(self.can_classify())
         for kind, title in TYPE_LABELS.items():
@@ -750,11 +760,26 @@ class LibraryPane(QWidget):
             trash.triggered.connect(lambda: self.file_actions.recycle(ids))
         return menu
 
-    def quick_type(self, entry):
+    def _assign_selection(self, person_id):
+        if self.profile != "art" and self.selected_ids:
+            ids = tuple(self.selected_ids)
+            QTimer.singleShot(0, self, lambda: self.person_assignment_requested.emit(person_id, ids))
+
+    def _person_menu(self, entry, person_id, point):
+        if self.profile == "art":
+            return
+        ids = tuple(self.selected_ids) or (entry.id,)
+        menu = QMenu(self)
+        menu.addAction("Revisar persona…", lambda: self.person_review_requested.emit(person_id))
+        menu.addAction("Asociar o reasignar selección…", lambda: self.person_assignment_requested.emit(person_id, ids))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
+
+    def quick_type(self, entry, target):
         if not self.can_classify():
             return
         try:
-            image_type, notices = self._query(lambda conn: toggle_type(conn, entry.id, entry.digest, entry.image_type))
+            image_type, notices = self._query(lambda conn: change_type(conn, entry.id, entry.digest, entry.image_type, target))
         except (OSError, SqlError, ValueError) as error:
             self.window().statusBar().showMessage(str(error), 6500)
             return

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget
 
 from .background import submit
 from .database import IDENTITY_FIELDS, connect
@@ -31,12 +31,14 @@ WITH available AS (
 """
 PEOPLE = """
 WITH photos AS (
-    SELECT v.person_id,count(DISTINCT v.image_id) AS photos FROM face_visible_people v
+    SELECT v.person_id,count(*) AS photos FROM image_visible_people v
     JOIN images i ON i.id=v.image_id JOIN locations l ON l.id=i.location_id
     WHERE l.role='destination' GROUP BY v.person_id
 ), cards AS (
     SELECT p.id AS card_id,photos.photos,p.name,
-           (SELECT f.id FROM current_faces f WHERE f.person_id=p.id ORDER BY f.analyzed_at,f.id LIMIT 1) AS face_id
+           (SELECT v.face_id FROM face_visible_people v JOIN current_faces f ON f.id=v.face_id
+            WHERE v.person_id=p.id ORDER BY v.automatic,f.analyzed_at,f.id LIMIT 1) AS face_id,
+           (SELECT id FROM current_face_regions WHERE person_id=p.id ORDER BY id LIMIT 1) AS region_id
     FROM photos JOIN face_people p ON p.id=photos.person_id
 )
 """
@@ -45,10 +47,16 @@ WITH photos AS (
 def cards(conn, groups, offset=0):
     query = GROUPS if groups else PEOPLE
     order = "(c.pending>0) DESC,c.card_id DESC" if groups else "c.name COLLATE NOCASE,c.card_id"
+    if groups:
+        coordinates = "f.x0,f.y0,f.x1,f.y1"
+        joins = "JOIN current_faces f ON f.id=c.face_id JOIN images i ON i.id=f.image_id"
+    else:
+        coordinates = ",".join(f"coalesce(f.{column},r.{column}) AS {column}" for column in ("x0", "y0", "x1", "y1"))
+        joins = """LEFT JOIN current_faces f ON f.id=c.face_id LEFT JOIN current_face_regions r ON r.id=c.region_id
+                   JOIN images i ON i.id=coalesce(f.image_id,r.image_id)"""
     return conn.execute(
-        query + f"""SELECT c.card_id,c.name,c.photos,f.x0,f.y0,f.x1,f.y1,i.*
-                    FROM cards c JOIN current_faces f ON f.id=c.face_id JOIN images i ON i.id=f.image_id
-                    ORDER BY {order} LIMIT ? OFFSET ?""", (PAGE + 1, offset),
+        query + f"""SELECT c.card_id,c.name,c.photos,{coordinates},i.*
+                    FROM cards c {joins} ORDER BY {order} LIMIT ? OFFSET ?""", (PAGE + 1, offset),
     ).fetchall()
 
 
@@ -85,6 +93,11 @@ def _portrait(row):
 
 class PortraitButton(QToolButton):
     dropped = Signal()
+    context_requested = Signal(object)
+
+    def contextMenuEvent(self, event):
+        event.accept()
+        self.context_requested.emit(event.globalPos())
 
     def __init__(self, drag_source=None):
         super().__init__(checkable=True)
@@ -200,6 +213,7 @@ class PeopleStrip(QWidget):
             tooltip = f"{title}\n{detail}{photos} {'foto' if photos == 1 else 'fotos'}"
             button = PortraitButton(self.drag_source)
             button.dropped.connect(lambda value=key: self.dropped.emit(value))
+            button.context_requested.connect(lambda point, value=key, owner=button: self._context(owner, value, point))
             button.setAccessibleName(tooltip.replace("\n", " · "))
             button.setToolTip(tooltip)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -216,6 +230,18 @@ class PeopleStrip(QWidget):
         self.row.addStretch()
         self.set_selected(self.selected)
         self.setVisible(bool(records) or self.selected is not None)
+
+    def _context(self, button, identifier, point):
+        menu = QMenu(button)
+        title = "Revisar grupo…" if self.groups else "Revisar persona…"
+        menu.addAction(title, lambda: self.review_requested.emit(identifier))
+        add = menu.addAction(
+            "Añadir rostros de la selección…" if self.groups else "Asociar o reasignar selección…",
+            lambda: self.dropped.emit(identifier),
+        )
+        add.setEnabled(self.drag_source is not None and bool(self.drag_source.selected))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
 
     def set_selected(self, identifier):
         self.selected = identifier

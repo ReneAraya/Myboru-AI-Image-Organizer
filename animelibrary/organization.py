@@ -415,7 +415,7 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
     where = f" AND {scope} AND {kind}"
     args = (*args, *types)
     if person_id is not None:
-        where += " AND i.id IN (SELECT image_id FROM face_visible_people WHERE person_id=?)"
+        where += " AND i.id IN (SELECT image_id FROM image_visible_people WHERE person_id=?)"
         args = (*args, person_id)
     if group_id is not None:
         where += " AND i.id IN (SELECT image_id FROM current_faces WHERE group_id=?)"

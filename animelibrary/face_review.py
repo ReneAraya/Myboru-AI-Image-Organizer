@@ -1,7 +1,7 @@
 """Explicit local review, correction and privacy operations."""
 import json
 
-from .face_store import _face, _new_group, _person, _person_name, _write
+from .face_store import _face, _new_group, _new_person, _person, _person_name, _write
 
 
 PAGE_SIZE = 50
@@ -10,7 +10,7 @@ PAGE_SIZE = 50
 def list_people(conn, text="", offset=0):
     return conn.execute(
         """SELECT p.id,p.name,p.auto_enabled,
-               (SELECT count(DISTINCT image_id) FROM face_visible_people v WHERE v.person_id=p.id) AS photos
+               (SELECT count(DISTINCT image_id) FROM image_visible_people v WHERE v.person_id=p.id) AS photos
            FROM face_people p WHERE instr(normalized_tag(p.name),normalized_tag(?))>0 OR ?=''
            ORDER BY p.name COLLATE NOCASE,p.id LIMIT ? OFFSET ?""", (text, text, PAGE_SIZE + 1, offset),
     ).fetchall()
@@ -29,18 +29,29 @@ def list_faces(conn, mode, subject=None, offset=0):
         "person": "v.person_id=?",
         "group": "f.group_id=?",
         "pending": "f.person_id IS NULL AND f.group_id IS NULL AND coalesce(m.state,'')!='auto'",
+        "image": "f.image_id IN (SELECT value FROM json_each(?))",
     }[mode]
-    args = () if mode == "pending" else (subject,)
-    return conn.execute(
-        f"""SELECT f.id,f.image_id,f.ordinal,f.x0,f.y0,f.x1,f.y1,f.group_id,i.name,i.path,
-                   p.name AS person,m.state,q.name AS candidate,v.automatic,m.person_id AS candidate_id
+    args = () if mode == "pending" else (json.dumps(subject) if mode == "image" else subject,)
+    query = f"""SELECT f.id,f.image_id,f.ordinal,f.x0,f.y0,f.x1,f.y1,f.group_id,i.name,i.path,
+                   p.name AS person,m.state,q.name AS candidate,v.automatic,m.person_id AS candidate_id,v.person_id AS visible_person,
+                   a.id AS region_id
             FROM current_faces f JOIN images i ON i.id=f.image_id
             LEFT JOIN face_visible_people v ON v.face_id=f.id
             LEFT JOIN face_people p ON p.id=v.person_id
             LEFT JOIN face_matches m ON m.face_id=f.id
             LEFT JOIN face_people q ON q.id=m.person_id
-            WHERE {where} ORDER BY f.id DESC LIMIT ? OFFSET ?""", (*args, PAGE_SIZE + 1, offset),
-    ).fetchall()
+            LEFT JOIN current_face_regions a ON a.face_id=f.id
+            WHERE {where}"""
+    if mode in ("person", "image"):
+        condition = "a.person_id=?" if mode == "person" else "a.image_id IN (SELECT value FROM json_each(?))"
+        query += f""" UNION ALL
+            SELECT NULL,a.image_id,0,a.x0,a.y0,a.x1,a.y1,NULL,i.name,i.path,p.name,
+                   NULL,NULL,0,NULL,a.person_id,a.id
+            FROM current_face_regions a JOIN images i ON i.id=a.image_id
+            JOIN face_people p ON p.id=a.person_id WHERE {condition}"""
+        args *= 2
+    return conn.execute(query + " ORDER BY 1 DESC, region_id DESC LIMIT ? OFFSET ?",
+                        (*args, PAGE_SIZE + 1, offset)).fetchall()
 
 
 def diagnostics(conn, face_id):
@@ -124,12 +135,7 @@ def confirm_faces(conn, face_ids=(), *, group_id=None, person_id=None, name=""):
         snapshots = {identifier: _snapshot(conn, identifier) for identifier in face_ids}
         changes = []
         if person_id is None:
-            name = _person_name(name)
-            person_id = conn.execute("INSERT INTO face_people(name) VALUES (?)", (name,)).lastrowid
-            conn.execute(
-                "INSERT INTO face_history(action,person_after,name_after) VALUES ('create_person',?,?)",
-                (person_id, name),
-            )
+            person_id = _new_person(conn, name)
         else:
             _person(conn, person_id)
         for face_id, (previous, group, match, linked) in snapshots.items():
@@ -139,6 +145,23 @@ def confirm_faces(conn, face_ids=(), *, group_id=None, person_id=None, name=""):
             _change(conn, changes, face_id, [person_id, group, "rejected" if match else None, association])
         _record(conn, "Confirmar persona", changes)
     return person_id
+
+
+def reassign_face(conn, face_id, expected_person, *, person_id=None, name=""):
+    with _write(conn):
+        before = _snapshot(conn, face_id)
+        visible = conn.execute("SELECT person_id FROM face_visible_people WHERE face_id=?", (face_id,)).fetchone()
+        if (visible[0] if visible else None) != expected_person:
+            raise ValueError("Cambió la identidad de ese rostro. Vuelve a revisarlo.")
+        if person_id is None:
+            person_id = _new_person(conn, name)
+        else:
+            _person(conn, person_id)
+        if person_id == expected_person:
+            return
+        changes = []
+        _change(conn, changes, face_id, [person_id, None, "rejected" if before[2] else None, [None]])
+        _record(conn, "Cambiar persona del rostro", changes)
 
 
 def remove_association(conn, face_id):
@@ -249,6 +272,12 @@ def undo_latest(conn):
                 if _snapshot(conn, identifier) != after:
                     raise ValueError("Un rostro cambió después de la operación.")
                 _update(conn, identifier, after, before)
+            elif kind == "region":
+                from .face_manual import region_state, write_region
+
+                if region_state(conn, identifier) != after:
+                    raise ValueError("La región cambió después de la operación.")
+                write_region(conn, identifier, before)
             else:
                 person = conn.execute(
                     "SELECT name,auto_enabled FROM face_people WHERE id=?", (identifier,),

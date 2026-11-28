@@ -11,7 +11,7 @@ from .tag_store import CATALOG_START, ensure_tag
 from .tagging import normalized_tag
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 RESUMABLE = ("running", "cancelled", "interrupted", "incomplete")
 IDENTITY_FIELDS = ("size", "modified_ns", "created_ns", "changed_ns", "device", "inode")
 
@@ -46,12 +46,14 @@ def initialize(path: Path) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if not 0 <= version <= SCHEMA_VERSION:
             raise ValueError(f"La versión {version} del catálogo no es compatible.")
-        if version == SCHEMA_VERSION and conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='manual_type_changes'"
-        ).fetchone():
+        if version == SCHEMA_VERSION:
             return
 
-        scripts = ["schema_v15_people.sql"]
+        scripts = ["schema_v16.sql"]
+        if version < 15 or not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='manual_type_changes'"
+        ).fetchone():
+            scripts.insert(0, "schema_v15_people.sql")
         if version < 15:
             scripts.insert(0, "schema_v15.sql")
         if version < 14:

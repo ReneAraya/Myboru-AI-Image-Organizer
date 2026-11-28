@@ -41,9 +41,9 @@ def _analyze_image(conn, target, model, engine, references, check_cancel, starte
                 faces = engine().analyze(image, check_cancel, timings=timings)
         if signature(quick_record(target.path)) != target.signature:
             raise OSError("El original cambió durante el análisis.")
-        saved = save_run(conn, target, model, engine().device, faces, check_cancel,
+        count = save_run(conn, target, model, engine().device, faces, check_cancel,
                          people=references(), timings=timings, started=started)
-        return saved, len(faces)
+        return count is not None, count or 0
 
 
 def analyze_selection(conn, paths, targets, control, report, report_error, *, prefer_cuda=False,

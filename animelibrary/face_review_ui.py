@@ -124,11 +124,31 @@ class PersonFilter(QWidget):
         self.clear.setVisible(person_id is not None)
 
 
-def _preview(database, face_id):
+def choose_person(database, parent):
+    choices = ("Elegir una persona conocida…", "Crear una persona…")
+    answer, ok = QInputDialog.getItem(parent, "Asignar persona", "¿A quién quieres asociar?", choices, 0, False)
+    if not ok:
+        return None
+    if answer == choices[0]:
+        picker = PersonPicker(database, parent)
+        try:
+            if picker.exec() == ACCEPTED:
+                return {"person_id": picker.person_id}
+        finally:
+            picker.deleteLater()
+    else:
+        name, ok = QInputDialog.getText(parent, "Nueva persona", "Nombre")
+        if ok:
+            return {"name": name}
+    return None
+
+
+def _preview(database, face_id=None, *, region_id=None):
     with closing(connect(database)) as conn:
+        view, identifier = ("current_faces", face_id) if region_id is None else ("current_face_regions", region_id)
         image = conn.execute(
-            """SELECT i.*,f.x0,f.y0,f.x1,f.y1 FROM current_faces f
-               JOIN images i ON i.id=f.image_id WHERE f.id=?""", (face_id,),
+            f"""SELECT i.*,f.x0,f.y0,f.x1,f.y1 FROM {view} f
+                JOIN images i ON i.id=f.image_id WHERE f.id=?""", (identifier,),
         ).fetchone()
     if image is None:
         raise ValueError("La fotografía ya no está disponible.")
@@ -195,9 +215,10 @@ class FaceReviewDialog(QDialog):
     changed = Signal()
     filter_requested = Signal(int)
 
-    def __init__(self, database, parent):
+    def __init__(self, database, parent, *, mark=None):
         super().__init__(parent)
-        self.database = database
+        self.database, self.mark = database, mark
+        self.image_ids = ()
         self.setWindowTitle("Revisar rostros y personas")
         self.resize(930, 590)
         self.subject_offset = self.face_offset = 0
@@ -247,6 +268,8 @@ class FaceReviewDialog(QDialog):
             ("filter", "Ver fotos de la persona", self._filter),
             ("erase", "Eliminar persona y rostros…", self._erase),
             ("details", "Diagnóstico…", self._details),
+            ("reassign", "Cambiar persona…", self._reassign),
+            ("mark", "Marcar rostro manualmente…", self._mark),
             ("undo", "Deshacer revisión", self._undo),
         )
         for index, (key, title, action) in enumerate(controls):
@@ -292,10 +315,28 @@ class FaceReviewDialog(QDialog):
         self.face_offset = 0
         self._refresh(group_id)
 
-    def _refresh(self, group_id=None):
+    def focus_person(self, person_id):
+        self.mode.setCurrentIndex(self.mode.findData("person"))
+        with closing(connect(self.database)) as conn:
+            count = conn.execute(
+                """SELECT count(*) FROM face_people p JOIN face_people t ON t.id=?
+                   WHERE p.name COLLATE NOCASE < t.name OR (p.name=t.name COLLATE NOCASE AND p.id<t.id)""",
+                (person_id,),
+            ).fetchone()[0]
+        self.subject_offset = count // review.PAGE_SIZE * review.PAGE_SIZE
+        self.face_offset = 0
+        self._refresh(person_id)
+
+    def focus_images(self, image_ids):
+        self.image_ids = tuple(dict.fromkeys(image_ids))
+        self.mode.insertItem(0, "Fotografías seleccionadas", "image")
+        self.mode.setCurrentIndex(0)
+        self._reset()
+
+    def _refresh(self, identifier=None):
         mode = self.mode.currentData()
         previous = self._selected(self.subjects)
-        wanted = group_id if group_id is not None else previous["id"] if previous else None
+        wanted = identifier if identifier is not None else previous["id"] if previous else None
         self.subjects.blockSignals(True)
         self.subjects.clear()
         try:
@@ -324,8 +365,8 @@ class FaceReviewDialog(QDialog):
             self.notice.setText(str(error))
         finally:
             self.subjects.blockSignals(False)
-        self.subjects.setVisible(mode != "pending")
-        self.previous_subject.setEnabled(mode != "pending" and self.subject_offset > 0)
+        self.subjects.setVisible(mode in ("person", "group"))
+        self.previous_subject.setEnabled(mode in ("person", "group") and self.subject_offset > 0)
         self.next_subject.setEnabled(len(rows) > review.PAGE_SIZE)
         self._refresh_faces()
 
@@ -342,9 +383,9 @@ class FaceReviewDialog(QDialog):
         self.faces.clear()
         rows = ()
         try:
-            if mode == "pending" or subject is not None:
-                rows = _read(self.database, review.list_faces, mode, subject["id"] if subject else None,
-                             self.face_offset)
+            if mode in ("pending", "image") or subject is not None:
+                identifier = self.image_ids if mode == "image" else subject["id"] if subject else None
+                rows = _read(self.database, review.list_faces, mode, identifier, self.face_offset)
                 if not rows and self.face_offset > 0:
                     self.face_offset = 0
                     return self._refresh_faces()
@@ -354,7 +395,8 @@ class FaceReviewDialog(QDialog):
                     detail = "Reconocimiento automático · " + row["person"] if row["automatic"] else row["person"]
                 elif row["state"] == "review":
                     detail = "Posible coincidencia · " + row["candidate"]
-                self.faces.addItem(_item(f'{row["name"]} · Rostro {row["ordinal"] + 1} · {detail}', dict(row)))
+                face_label = f'Rostro {row["ordinal"] + 1}' if row["id"] is not None else "Vínculo de fotografía"
+                self.faces.addItem(_item(f'{row["name"]} · {face_label} · {detail}', dict(row)))
             if self.faces.count():
                 self.faces.setCurrentRow(0)
         except (OSError, ValueError, SqlError) as error:
@@ -368,8 +410,12 @@ class FaceReviewDialog(QDialog):
         face = self._selected(self.faces)
         subject = self._selected(self.subjects)
         mode = self.mode.currentData()
+        biometric = face is not None and face["id"] is not None
         for key in ("confirm", "details"):
-            getattr(self, key + "_button").setEnabled(face is not None)
+            getattr(self, key + "_button").setEnabled(biometric)
+        self.confirm_button.setText("Confirmar referencia…" if biometric and face["visible_person"] else "Asignar persona…")
+        self.reassign_button.setEnabled(face is not None)
+        self.mark_button.setEnabled(self.mark is not None and (face is not None or mode == "image"))
         self.accept_match_button.setEnabled(bool(face and face["state"] == "review" and not face["person"]))
         self.remove_button.setEnabled(bool(face and (
             face["person"] or face["state"] == "review" or face["group_id"] is not None
@@ -386,7 +432,9 @@ class FaceReviewDialog(QDialog):
             self.preview.setText("Sin rostros para mostrar en esta vista.")
             return
         try:
-            self.preview.setPixmap(QPixmap.fromImage(_preview(self.database, face["id"])))
+            self.preview.setPixmap(QPixmap.fromImage(_preview(
+                self.database, face["id"], region_id=face["region_id"] if not biometric else None,
+            )))
         except (OSError, ValueError, RuntimeError, SqlError) as error:
             self.preview.setText(f"Vista previa no disponible. {error}")
 
@@ -402,22 +450,58 @@ class FaceReviewDialog(QDialog):
         self._refresh()
 
     def _assign(self, *, face_ids=(), group_id=None):
-        choices = ("Elegir una persona conocida…", "Crear una persona…")
-        answer, ok = QInputDialog.getItem(self, "Asignar persona", "¿Con quién aparecen estos rostros?",
-                                          choices, 0, False)
-        if not ok:
+        options = choose_person(self.database, self)
+        if options is not None:
+            self._write(review.confirm_faces, face_ids, group_id=group_id, **options)
+
+    def _reassign(self):
+        from .face_manual import change_region_person
+
+        face = self._selected(self.faces)
+        if face is None:
             return
-        if answer == choices[0]:
-            picker = PersonPicker(self.database, self)
-            if picker.exec() == ACCEPTED:
-                self._write(review.confirm_faces, face_ids, group_id=group_id, person_id=picker.person_id)
+        options = choose_person(self.database, self)
+        if options is None:
+            return
+        if face["person"] and not self._ask("Cambiar persona", f'¿Cambiar la identidad actual ({face["person"]}) '
+                                             "solo en la asociación seleccionada?"):
+            return
+        if face["id"] is None:
+            self._write(change_region_person, face["region_id"], **options)
         else:
-            name, ok = QInputDialog.getText(self, "Nueva persona", "Nombre")
-            if ok:
-                self._write(review.confirm_faces, face_ids, group_id=group_id, name=name)
+            self._write(review.reassign_face, face["id"], face["visible_person"], **options)
+
+    def _mark(self):
+        from .face_store import eligible_targets
+
+        face = self._selected(self.faces)
+        subject = self._selected(self.subjects)
+        mode = self.mode.currentData()
+        if face is not None:
+            identifier = face["image_id"]
+        else:
+            targets = _read(self.database, eligible_targets, self.image_ids)
+            if not targets:
+                self.notice.setText("Elige una fotografía de Vida real o Sin clasificar disponible.")
+                return
+            if len(targets) == 1:
+                identifier = targets[0].image_id
+            else:
+                indexed = {f"{t.path.name} ({t.image_id})": t.image_id for t in targets}
+                choice, ok = QInputDialog.getItem(self, "Marcar rostro manualmente", "Fotografía", tuple(indexed), 0, False)
+                if not ok:
+                    return
+                identifier = indexed[choice]
+        self.mark(identifier, parent=self, group_id=subject["id"] if subject and mode == "group" else None,
+                  person_id=subject["id"] if subject and mode == "person" else None)
+        self._refresh()
 
     def _confirm_face(self):
-        self._assign(face_ids=(self._selected(self.faces)["id"],))
+        row = self._selected(self.faces)
+        if row["visible_person"] is None:
+            self._assign(face_ids=(row["id"],))
+        elif self._ask("Confirmar referencia facial", f'¿Usar este rostro como referencia de {row["person"]}?'):
+            self._write(review.confirm_faces, (row["id"],), person_id=row["visible_person"])
 
     def _confirm_group(self):
         group = self._selected(self.subjects)
@@ -431,6 +515,11 @@ class FaceReviewDialog(QDialog):
 
     def _remove(self):
         face = self._selected(self.faces)
+        if face["id"] is None:
+            from .face_manual import remove_region
+
+            self._write(remove_region, face["region_id"])
+            return
         operation = review.remove_association if face["person"] or face["state"] == "review" else review.reject_group_member
         self._write(operation, face["id"])
 

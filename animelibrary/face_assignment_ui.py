@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QHeaderView, QHBoxLayout, QLabel,
-    QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QMessageBox,
 )
 
 from .face_review_ui import _preview
@@ -56,8 +56,9 @@ class AssociationDialog(QDialog):
                     detail = f" · {item.name}" if item.name else (
                         f" · Grupo {item.group_id}" if item.group_id is not None else ""
                     )
-                    choice.addItem(f"Rostro {item.ordinal + 1}{detail}", item)
-                if image.detected == 1:
+                    label = "Vínculo de fotografía" if item.region_id is not None else f"Rostro {item.ordinal + 1}"
+                    choice.addItem(label + detail, item)
+                if image.detected == 1 and not image.faces[0].conflict:
                     choice.setCurrentIndex(1)
                 self.choices[index] = choice
                 self.list.setCellWidget(index, 1, choice)
@@ -83,7 +84,7 @@ class AssociationDialog(QDialog):
             return
         try:
             # Read coordinates from the active catalog by face ID.
-            image = _preview(self.database, face.face_id)
+            image = _preview(self.database, face.face_id, region_id=face.region_id)
             self.preview.setPixmap(QPixmap.fromImage(image).scaled(
                 320, 280, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
             ))
@@ -99,6 +100,15 @@ class AssociationDialog(QDialog):
         self.status.setText(f"Fotografías a asociar · {selected}   |   Omitidas · {len(self.images) - selected}")
 
     def _accept(self):
-        if selected := self._selected():
-            self.selected = selected
-            self.accept()
+        selected = self._selected()
+        if not selected:
+            return
+        conflicts = tuple(choice for choice in selected if choice.conflict)
+        if conflicts and QMessageBox.question(
+            self, "Cambiar identidad", f"¿Sustituir la identidad de {len(conflicts)} rostros seleccionados?\n"
+            "Las demás asociaciones de esas fotografías se conservan.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.selected = selected
+        self.accept()

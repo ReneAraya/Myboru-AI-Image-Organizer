@@ -7,7 +7,7 @@ from time import perf_counter
 from pathlib import Path
 
 from .database import IDENTITY_FIELDS
-from .face_engine import Face, decode_embedding, similarity
+from .face_engine import Face, decode_embedding, overlapping_boxes, similarity
 from .face_matching import POLICY, search_buckets
 from .locations import ACTIVE_IMAGES
 
@@ -172,21 +172,32 @@ def _proposal(conn, target, model, vector, check_cancel):
 
 
 def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ...], check_cancel, *,
-             people, timings, started) -> bool:
+             people, timings, started) -> int | None:
     with _write(conn):
         check_cancel()
         if eligible_targets(conn, (target.image_id,)) != (target,):
             raise ValueError("La imagen cambió en el catálogo antes de guardar el análisis.")
         if has_run(conn, target, model):
-            return False
+            return None
         run_id = conn.execute(
             "INSERT INTO face_runs(image_id,digest,model,model_version,device) VALUES (?,?,?,?,?)",
             (target.image_id, target.digest, model.name, model.version, device),
         ).lastrowid
-        used_people = set()
+        manual = conn.execute(
+            """SELECT f.x0,f.y0,f.x1,f.y1 FROM current_face_regions a JOIN current_faces f ON f.id=a.face_id
+               WHERE a.image_id=? AND f.model=? AND f.model_version=?""",
+            (target.image_id, model.name, model.version),
+        ).fetchall()
+        used_people = {row[0] for row in conn.execute(
+            """SELECT person_id FROM current_faces WHERE image_id=? AND person_id IS NOT NULL""",
+            (target.image_id,),
+        )}
         comparison_ms = 0.0
+        saved = 0
         for ordinal, face in enumerate(faces):
             check_cancel()
+            if any(overlapping_boxes(face.box, tuple(row)) for row in manual):
+                continue
             comparison = perf_counter()
             vector = decode_embedding(face.embedding)
             match = people.match(face, target.digest, used_people, check_cancel)
@@ -198,6 +209,7 @@ def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ..
                 (run_id, ordinal, *face.box, face.confidence, face.embedding, group,
                  "proposed" if group is not None else "pending", face.pixels),
             ).lastrowid
+            saved += 1
             _index_face(conn, face_id, model, vector)
             conn.executemany(
                 "INSERT INTO face_group_evidence VALUES (?,?,?,?)",
@@ -215,7 +227,7 @@ def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ..
              (perf_counter() - started) * 1000, run_id),
         )
         check_cancel()
-    return True
+    return saved
 
 
 def _face(conn, face_id):
@@ -239,15 +251,18 @@ def _person_name(name):
     return name
 
 
-def create_person(conn, name: str) -> int:
+def _new_person(conn, name):
     name = _person_name(name)
-    with _write(conn):
-        person = conn.execute("INSERT INTO face_people(name) VALUES (?)", (name,)).lastrowid
-        conn.execute(
-            "INSERT INTO face_history(action,person_after,name_after) VALUES ('create_person',?,?)",
-            (person, name),
-        )
+    person = conn.execute("INSERT INTO face_people(name) VALUES (?)", (name,)).lastrowid
+    conn.execute(
+        "INSERT INTO face_history(action,person_after,name_after) VALUES ('create_person',?,?)", (person, name),
+    )
     return person
+
+
+def create_person(conn, name: str) -> int:
+    with _write(conn):
+        return _new_person(conn, name)
 
 
 def rename_person(conn, person_id: int, name: str) -> None:
@@ -317,14 +332,14 @@ def faces_for_image(conn, image_id: int):
 
 def images_for_person(conn, person_id: int) -> tuple[int, ...]:
     return tuple(row[0] for row in conn.execute(
-        """SELECT DISTINCT image_id FROM face_visible_people WHERE person_id=? ORDER BY image_id""", (person_id,),
+        """SELECT image_id FROM image_visible_people WHERE person_id=? ORDER BY image_id""", (person_id,),
     ))
 
 
 def people_for_images(conn, image_ids) -> dict[int, tuple[tuple[int, str], ...]]:
     names = defaultdict(list)
     for row in conn.execute(
-        """SELECT DISTINCT f.image_id,p.id,p.name FROM face_visible_people f
+        """SELECT f.image_id,p.id,p.name FROM image_visible_people f
            JOIN face_people p ON p.id=f.person_id
            WHERE f.image_id IN (SELECT value FROM json_each(?))
            ORDER BY p.name COLLATE NOCASE,p.name,p.id""", (json.dumps(tuple(image_ids)),),

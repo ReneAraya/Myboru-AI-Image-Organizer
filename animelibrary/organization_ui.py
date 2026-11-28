@@ -273,7 +273,8 @@ class OrganizationPane(QWidget):
     group_review_requested = Signal(int)
     group_assignment_requested = Signal(int, object)
     person_assignment_requested = Signal(int, object)
-    quick_type_requested = Signal(object)
+    person_review_requested = Signal(int)
+    quick_type_requested = Signal(object, str)
     undo_type_requested = Signal()
     idle = Signal()
     availability_changed = Signal(bool)
@@ -393,7 +394,7 @@ class OrganizationPane(QWidget):
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
         self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
-        self.viewer.label_bar.person_assignment_requested.connect(self._request_person_assignment)
+        self.viewer.label_bar.person_context_requested.connect(self._person_menu)
         self.viewer.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.viewer.label_bar.assignment_requested.connect(self._queue_label_assignment)
         self.viewer.context_at.connect(self._menu)
@@ -565,7 +566,7 @@ class OrganizationPane(QWidget):
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.filter_requested.connect(self._set_content_tag)
         self.label_bar.person_requested.connect(self.filter_person)
-        self.label_bar.person_assignment_requested.connect(self._request_person_assignment)
+        self.label_bar.person_context_requested.connect(self._person_menu)
         self.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.label_bar.assignment_requested.connect(self._queue_label_assignment)
         grid_column.addWidget(self.label_bar)
@@ -751,9 +752,15 @@ class OrganizationPane(QWidget):
             ids = tuple(self.grid.selected)
             QTimer.singleShot(0, self, lambda: self.group_assignment_requested.emit(group_id, ids))
 
-    def _request_person_assignment(self, entry, person_id):
-        ids = tuple(self.grid.selected) if self.grid.selected else (entry.id,)
-        self.person_assignment_requested.emit(person_id, ids)
+    def _person_menu(self, entry, person_id, point):
+        if self.system == "art":
+            return
+        ids = tuple(self.grid.selected) or (entry.id,)
+        menu = QMenu(self)
+        menu.addAction("Revisar persona…", lambda: self.person_review_requested.emit(person_id))
+        menu.addAction("Asociar rostros de la selección…", lambda: self.person_assignment_requested.emit(person_id, ids))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
 
     def filter_group(self, group_id):
         if not self.closed and self.system in ("real", "both") and group_id != self.group_id:

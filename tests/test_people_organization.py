@@ -4,8 +4,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 from PySide6.QtCore import QMimeData, Qt
+from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QMenu, QMessageBox
 
 from animelibrary import database, locations
 from animelibrary.face_assignment import Assignment, apply_assignment, preview_assignment
@@ -16,7 +17,7 @@ from animelibrary.face_review import confirm_faces, merge_groups, split_face, un
 from animelibrary.face_review_ui import FACE_MIME, FaceReviewDialog
 from animelibrary.face_store import confirmed_names, faces_for_image
 from animelibrary.file_ops import FileOperations
-from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type, toggle_type, undo_type_change
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, change_type, set_image_type, undo_type_change
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import Query, category_counts, page
 from animelibrary.library_widgets import TILE_MIME, ImageLabelBar, TypeBadge
@@ -28,6 +29,16 @@ from animelibrary.ui import MainWindow
 from test_face_product import model
 from test_faces import FaceFixture
 from test_library import legacy_location
+
+
+def open_context(widget):
+    point = widget.rect().center()
+    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, widget.mapToGlobal(point))
+    opened = []
+    with patch.object(QMenu, "popup", lambda menu, _: opened.append(menu)):
+        widget.contextMenuEvent(event)
+    menu, = opened
+    return menu
 
 
 def drop(source, kind):
@@ -74,7 +85,7 @@ class PeopleOrganizationTests(FaceFixture):
         database.initialize(self.paths.database)
         database.initialize(self.paths.database)
         conn = self.enterContext(closing(database.connect(self.paths.database)))
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
         self.assertEqual(locations.destination_location(conn).id, art_id)
         self.assertEqual(next(row.id for row in locations.configured(conn) if row.role == "source"), origin_id)
         self.assertEqual(prior, [tuple(row) for row in conn.execute("SELECT id,path,sha256,image_type,location_id FROM images")])
@@ -218,7 +229,9 @@ class PeopleOrganizationTests(FaceFixture):
         with patch.object(AssociationDialog, "exec", accept), patch.object(
             QMessageBox, "question", return_value=QMessageBox.StandardButton.No,
         ) as question, patch.object(window.file_actions, "propose_real_move") as propose:
-            QTest.mouseClick(chip, Qt.MouseButton.RightButton)
+            menu = open_context(chip)
+            menu.actions()[1].trigger()
+            self.dispose_widget(menu)
         question.assert_called_once()
         propose.assert_not_called()
         self.assertIsNone(organizing.person_id)
@@ -256,7 +269,7 @@ class PeopleOrganizationTests(FaceFixture):
         window.close()
         self.dispose_widget(window)
 
-    def test_type_badge_hold_changes_only_displayed_image_and_can_undo(self):
+    def test_type_badge_menu_changes_only_displayed_image_and_can_undo(self):
         app = self.app()
         conn = self.catalog()
         first, second, pending = self.images(conn, (1, REAL_LIFE, self.destination), (3, REAL_LIFE, self.destination),
@@ -276,15 +289,20 @@ class PeopleOrganizationTests(FaceFixture):
         emitted = Mock()
         bar.type_requested.connect(emitted)
         QTest.mouseClick(badge, Qt.MouseButton.LeftButton)
-        self.assertFalse(badge.timer.isActive())
         emitted.assert_not_called()
         QTest.mousePress(badge, Qt.MouseButton.LeftButton)
-        self.assertEqual(badge.timer.interval(), 600)
-        self.assertTrue(badge.timer.isActive())
-        QTest.qWait(675)
+        QTest.qWait(650)
         QTest.mouseRelease(badge, Qt.MouseButton.LeftButton)
-        emitted.assert_called_once_with(entries[first])
-        kind, notices = toggle_type(conn, first, entries[first].digest, REAL_LIFE)
+        emitted.assert_not_called()
+        menu = open_context(badge)
+        self.assertEqual([item.text() for item in menu.actions()],
+                         ["Cambiar tipo de imagen", "Arte digital", "Vida real", "Sin clasificar"])
+        self.assertTrue(menu.actions()[2].isChecked())
+        self.assertFalse(menu.actions()[2].isEnabled())
+        menu.actions()[1].trigger()
+        emitted.assert_called_once_with(entries[first], DIGITAL_ART)
+        self.dispose_widget(menu)
+        kind, notices = change_type(conn, first, entries[first].digest, REAL_LIFE, DIGITAL_ART)
         self.assertEqual((kind, notices), (DIGITAL_ART, ("Se conservaron las personas asociadas.",)))
         result = {entry.id: entry for entry in page(conn, Query(), 0).rows}
         self.assertEqual(result[second].image_type, REAL_LIFE)
@@ -293,14 +311,18 @@ class PeopleOrganizationTests(FaceFixture):
         self.assertEqual(result[first].display_labels, ("Arte digital", "Alicia", "etiqueta_conservada"))
         self.assertEqual(result[first].digest, entries[first].digest)
         self.assertEqual(undo_type_change(conn), REAL_LIFE)
-        toggle_type(conn, first, entries[first].digest, REAL_LIFE)
+        change_type(conn, first, entries[first].digest, REAL_LIFE, UNCLASSIFIED)
         set_image_type(conn, (first,), DIGITAL_ART)
         with self.assertRaisesRegex(ValueError, "No hay correcciones"):
             undo_type_change(conn)
         self.assertEqual(conn.execute("SELECT count(*) FROM manual_type_changes").fetchone()[0], 2)
         bar.set_entry(entries[pending])
         badge = bar.row.itemAt(0).widget()
-        self.assertFalse(badge.can_hold)
+        pending_menu = open_context(badge)
+        self.addCleanup(self.dispose_widget, pending_menu)
+        self.assertTrue(pending_menu.actions()[-1].isChecked())
+        pending_menu.actions()[2].trigger()
+        self.assertEqual(emitted.call_args.args, (entries[pending], REAL_LIFE))
         for theme in ("art", "real", "both"):
             apply_theme(app, theme)
             self.assertIn("QLabel#imageTypeBadge { color: #37270f; background: #f3dc9b;", app.styleSheet())

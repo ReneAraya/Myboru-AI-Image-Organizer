@@ -152,6 +152,12 @@ class MainWindow(QMainWindow):
         self.organization.group_review_requested.connect(self.faces.review)
         self.organization.group_assignment_requested.connect(self._assign_group)
         self.organization.person_assignment_requested.connect(self._assign_person)
+        self.organization.person_review_requested.connect(self._review_person)
+        self.library.person_review_requested.connect(self._review_person)
+        self.library.person_assignment_requested.connect(self._assign_library_person)
+        self.library.review_images_requested.connect(self._review_images)
+        for pane in (self.library, self.organization):
+            pane.viewer.mark_face_requested.connect(self.faces.mark_entry)
         self.organization.quick_type_requested.connect(self.library.quick_type)
         self.organization.undo_type_requested.connect(self.library.undo_quick_type)
         self.scan_panel = self._scan_panel()
@@ -343,19 +349,29 @@ class MainWindow(QMainWindow):
     def _assign_person(self, person_id, image_ids):
         self._assign_faces(Assignment(person_id=person_id), image_ids)
 
-    def _assign_faces(self, assignment, image_ids):
+    def _review_person(self, person_id):
+        self.faces.review(person_id=person_id)
+
+    def _review_images(self, image_ids):
+        self.faces.review(image_ids=image_ids)
+
+    def _assign_library_person(self, person_id, image_ids):
+        self._assign_faces(Assignment(person_id=person_id), image_ids, role="destination")
+
+    def _assign_faces(self, assignment, image_ids, *, role="source"):
         if not self._can_classify_types():
             self.statusBar().showMessage("Espera a que termine la operación activa.", 6000)
             return
         dialog = None
         try:
             with closing(connect(self.paths.database)) as conn:
-                title, person, images = preview_assignment(conn, assignment, image_ids)
+                title, person, images = preview_assignment(conn, assignment, image_ids, role=role)
             dialog = AssociationDialog(self.paths.database, title, images, self)
             if dialog.exec() != QDialog.DialogCode.Accepted or not self._can_classify_types():
                 return
             with closing(connect(self.paths.database)) as conn:
-                changed = apply_assignment(conn, assignment, dialog.selected, expected_person=person)
+                changed = apply_assignment(conn, assignment, dialog.selected, expected_person=person,
+                                           role=role, confirm_conflicts=True)
                 destination = storage.destination_location(conn, REAL_LIFE)
                 picked = tuple(choice.image_id for choice in dialog.selected)
                 available = storage.visible_selection(conn, picked, "source", image_types=(REAL_LIFE,))
@@ -367,7 +383,7 @@ class MainWindow(QMainWindow):
                 dialog.deleteLater()
         self._refresh_people()
         self.statusBar().showMessage(f"Asociaciones actualizadas · {changed}. Puedes deshacerlas en Revisar rostros.", 7000)
-        if assignment.person_id is not None and destination is not None and destination.status == "available" and available:
+        if role == "source" and assignment.person_id is not None and destination is not None and destination.status == "available" and available:
             if QMessageBox.question(
                 self, "Destino Vida real", f"¿Preparar una vista previa para mover {len(available)} fotos de Vida real?\n"
                 f"{destination.path}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -377,10 +393,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_people(self):
         self.library.people_strip.refresh()
-        self.organization.people_strip.refresh()
         self.library._render_search()
         self.organization.people_filter.show_filter(self.organization.person_id)
-        self._refresh_labels()
+        self._image_types_changed()
 
     def _show_person_photos(self, person_id):
         self.library.show_person_photos(person_id)

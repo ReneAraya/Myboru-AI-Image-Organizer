@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 
 from .background import submit
 from .image_io import movie_for, preview
+from .image_types import REAL_LIFE, UNCLASSIFIED
 from .locations import STATUS
 from .library_widgets import ImageLabelBar, SearchChips
 from .tag_editor import TagEditor
@@ -91,6 +92,7 @@ class Viewer(QWidget):
     search_tag = Signal(str)
     remove_search_tag = Signal(str)
     context_at = Signal(object)
+    mark_face_requested = Signal(object)
 
     def __init__(self, database, pool, *, content_rating=False, anime_assignment=False):
         super().__init__()
@@ -127,6 +129,9 @@ class Viewer(QWidget):
         fit.clicked.connect(lambda: self.surface.set_zoom(1.0))
         for button in (smaller, larger, fit):
             action.addWidget(button)
+        self.mark_face_button = QPushButton("Marcar rostro manualmente…", clicked=self._mark_face)
+        self.mark_face_button.hide()
+        action.addWidget(self.mark_face_button)
         layout.addLayout(action)
         self.search_chips = SearchChips()
         self.search_chips.removed.connect(self.remove_search_tag)
@@ -180,6 +185,7 @@ class Viewer(QWidget):
     def open_entry(self, entry):
         self.release()
         self.entry = entry
+        self.mark_face_button.setVisible(entry.availability == "available" and entry.image_type in (REAL_LIFE, UNCLASSIFIED))
         self.name.setText(entry.name)
         dimensions = f"{entry.width} × {entry.height} px" if entry.width and entry.height else "Dimensiones pendientes"
         self.resolution.setText(dimensions)
@@ -208,6 +214,10 @@ class Viewer(QWidget):
             lambda error: self._error(token, error),
         )
 
+    def _mark_face(self):
+        if self.entry is not None:
+            self.mark_face_requested.emit(self.entry)
+
     def _frame(self, _):
         if self._movie is not None:
             self.surface.replace(self._movie.currentImage())
@@ -234,3 +244,4 @@ class Viewer(QWidget):
         self.surface.replace(QImage(), reset=True)
         self.entry = None
         self.label_bar.set_entry(None)
+        self.mark_face_button.hide()

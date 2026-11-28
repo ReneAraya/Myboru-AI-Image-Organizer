@@ -21,6 +21,14 @@ class Face:
     pixels: float | None = None
 
 
+def overlapping_boxes(left, right):
+    a, b, c, d = left
+    x, y, u, v = right
+    intersection = max(0, min(c, u) - max(a, x)) * max(0, min(d, v) - max(b, y))
+    smaller, larger = sorted(((c - a) * (d - b), (u - x) * (v - y)))
+    return intersection >= 0.7 * smaller and smaller >= 0.25 * larger
+
+
 def encode_embedding(values: Iterable[float]) -> bytes:
     vector = tuple(map(float, values))
     norm = hypot(*vector)

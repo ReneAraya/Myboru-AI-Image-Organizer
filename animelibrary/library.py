@@ -141,7 +141,7 @@ def _filters(query: Query) -> tuple[str, list]:
     kind, types = type_filter(query.image_types)
     clauses, values = [ACTIVE_IMAGES if query.location else AVAILABLE, scope, kind], [*arguments, *types]
     if query.person_id is not None:
-        clauses.append("i.id IN (SELECT image_id FROM face_visible_people WHERE person_id=?)")
+        clauses.append("i.id IN (SELECT image_id FROM image_visible_people WHERE person_id=?)")
         values.append(query.person_id)
     if query.format:
         clauses.append("i.format = ?")

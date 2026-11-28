@@ -52,13 +52,11 @@ def set_image_type(conn, image_ids, image_type):
     return count
 
 
-def toggle_type(conn, image_id, digest, current):
+def change_type(conn, image_id, digest, current, target):
     from .locations import ACTIVE_IMAGES
 
-    opposite = {DIGITAL_ART: REAL_LIFE, REAL_LIFE: DIGITAL_ART}
-    if current not in opposite:
-        raise ValueError("Para una imagen Sin clasificar usa el menú Tipo de imagen.")
-    target = opposite[current]
+    if target not in TYPE_LABELS or target == current:
+        raise ValueError("Selecciona otro tipo de imagen válido.")
     conn.execute("BEGIN IMMEDIATE")
     with conn:
         row = conn.execute(
@@ -69,7 +67,7 @@ def toggle_type(conn, image_id, digest, current):
         if row is None:
             raise ValueError("La imagen o su tipo cambió. Vuelve a abrirla antes de corregirla.")
         notices = []
-        if row["role"] == "destination" and row["destination_type"] != target:
+        if target != UNCLASSIFIED and row["role"] == "destination" and row["destination_type"] != target:
             notices.append("La foto sigue en su destino actual.")
         if target == REAL_LIFE and conn.execute(
             """SELECT 1 FROM organization_assignments WHERE image_id=? AND digest=?
@@ -78,7 +76,7 @@ def toggle_type(conn, image_id, digest, current):
         ).fetchone():
             notices.append("Se conservó su asignación de anime.")
         if target == DIGITAL_ART and conn.execute(
-            "SELECT 1 FROM face_visible_people WHERE image_id=?", (image_id,),
+            "SELECT 1 FROM image_visible_people WHERE image_id=?", (image_id,),
         ).fetchone():
             notices.append("Se conservaron las personas asociadas.")
         conn.execute("UPDATE images SET image_type=?,image_type_source='manual' WHERE id=?", (target, image_id))

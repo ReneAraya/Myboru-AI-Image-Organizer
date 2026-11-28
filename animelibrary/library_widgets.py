@@ -2,11 +2,11 @@ from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject,
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
-    QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
+    QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
 )
 
 from .background import TaskPool, submit
-from .image_types import UNCLASSIFIED
+from .image_types import TYPE_LABELS
 from .style import THEME_COLORS
 from .tagging import normalized_tag
 
@@ -72,49 +72,43 @@ class AnimeLabelButton(QPushButton):
         super().mouseReleaseEvent(event)
 
 
-class TypeBadge(QLabel):
-    held = Signal()
-    HOLD_MS = 600
+class PersonLabelButton(QPushButton):
+    context_requested = Signal(object)
 
-    def __init__(self, label, enabled):
-        super().__init__(label)
-        self.can_hold = enabled
+    def contextMenuEvent(self, event):
+        event.accept()
+        self.context_requested.emit(event.globalPos())
+
+
+class TypeBadge(QLabel):
+    requested = Signal(str)
+
+    def __init__(self, image_type):
+        super().__init__(TYPE_LABELS[image_type])
+        self.image_type = image_type
         self.setObjectName("imageTypeBadge")
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.timer = QTimer(self, interval=self.HOLD_MS, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
-        self.timer.timeout.connect(self.held)
-        if enabled:
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setAccessibleName(f"{label} · Mantén pulsado para intercambiar el tipo")
+        self.setAccessibleName(f"{self.text()} · Clic derecho para cambiar el tipo")
 
-    def mousePressEvent(self, event):
-        if self.can_hold and event.button() == Qt.MouseButton.LeftButton:
-            self.timer.start()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if self.can_hold and event.button() == Qt.MouseButton.LeftButton:
-            self.timer.stop()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def leaveEvent(self, event):
-        self.timer.stop()
-        super().leaveEvent(event)
-
-    def hideEvent(self, event):
-        self.timer.stop()
-        super().hideEvent(event)
+    def contextMenuEvent(self, event):
+        event.accept()
+        menu = QMenu(self)
+        menu.addAction("Cambiar tipo de imagen").setEnabled(False)
+        for kind, title in TYPE_LABELS.items():
+            action = menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(kind == self.image_type)
+            action.setEnabled(kind != self.image_type)
+            action.triggered.connect(lambda _, value=kind: self.requested.emit(value))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(event.globalPos())
 
 
 class ImageLabelBar(QScrollArea):
     filter_requested = Signal(str)
     person_requested = Signal(int)
-    person_assignment_requested = Signal(object, int)
-    type_requested = Signal(object)
+    person_context_requested = Signal(object, int, object)
+    type_requested = Signal(object, str)
     assignment_requested = Signal(object, int)
 
     def __init__(self, *, reserve_space=False, anime_assignment=False):
@@ -167,28 +161,21 @@ class ImageLabelBar(QScrollArea):
                     continue
                 seen.add(key)
             if position == 0:
-                can_hold = entry.image_type != UNCLASSIFIED
-                widget = TypeBadge(label, can_hold)
-                instruction = "Mantén pulsado para intercambiar Arte digital y Vida real." if can_hold else (
-                    "Usa el menú Tipo de imagen para clasificarla."
-                )
-                widget.setToolTip("\n".join(part for part in (detail, instruction) if part))
-                widget.held.connect(lambda item=entry: self.type_requested.emit(item))
+                widget = TypeBadge(entry.image_type)
+                widget.setToolTip("\n".join(part for part in (detail, "Clic derecho para cambiar el tipo de imagen.") if part))
+                widget.requested.connect(lambda kind, item=entry: self.type_requested.emit(item, kind))
             elif position <= person_count and not people:
                 widget = QLabel(label)
                 widget.setTextFormat(Qt.TextFormat.PlainText)
                 widget.setObjectName("confirmedPersonLabel")
             elif position <= person_count:
                 person_id = people[position - 1][0]
-                if self.anime_assignment:
-                    widget = AnimeLabelButton(label)
-                    widget.setObjectName("tagButton")
-                    widget.setToolTip(f"Filtrar por {label}. Clic derecho para revisar asociaciones.")
-                    widget.assignment_requested.connect(
-                        lambda item=entry, value=person_id: self.person_assignment_requested.emit(item, value)
-                    )
-                else:
-                    widget = tag_button(label)
+                widget = PersonLabelButton(label)
+                widget.setObjectName("tagButton")
+                widget.setToolTip(f"Filtrar por {label}. Clic derecho para revisar asociaciones.")
+                widget.context_requested.connect(
+                    lambda point, item=entry, value=person_id: self.person_context_requested.emit(item, value, point)
+                )
                 widget.setAccessibleName(f"Filtrar por persona {label}")
                 widget.clicked.connect(
                     lambda _, value=person_id: QTimer.singleShot(0, self, lambda: self.person_requested.emit(value))
@@ -561,6 +548,9 @@ class TileGrid(QListWidget):
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def set_drag_enabled(self, enabled):
+        self._allow_drag = enabled
 
     def mouseMoveEvent(self, event):
         if self._allow_drag and self._pressed and event.buttons() & Qt.MouseButton.LeftButton:
