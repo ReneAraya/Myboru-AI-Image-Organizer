@@ -167,9 +167,12 @@ class AnalysisCenterTests(FaceFixture):
         self.assertFalse(window.local_models.findChildren(QTabWidget))
         library, organizing = window.library, window.organization
         self.assertFalse(library.people_strip.enabled_scope)
+        self.assertTrue(organizing.people_strip.isHidden())
         self.assertTrue(window.face_model_section.isHidden())
         self.assertFalse(window.art_model_section.isHidden())
+        window.profile_settings.profile.setCurrentIndex(window.profile_settings.profile.findData("real"))
         self._wait(app, lambda: group in organizing.people_strip.buttons)
+        self.assertEqual(organizing.people_strip.buttons[group].text(), f"Grupo {group}")
         organizing.people_strip.buttons[group].click()
         self.assertEqual(organizing.group_id, group)
         self.assertEqual(organizing._filters()["group_id"], group)
@@ -188,6 +191,7 @@ class AnalysisCenterTests(FaceFixture):
             self.assertEqual(window.face_model_section.isHidden(), profile == "art")
             if profile == "art":
                 self.assertTrue(library.people_strip.isHidden())
+                self.assertTrue(organizing.people_strip.isHidden())
             else:
                 self._wait(app, lambda: alice in library.people_strip.buttons and bob in library.people_strip.buttons)
                 library.people_strip.buttons[alice].click()

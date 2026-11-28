@@ -3,7 +3,7 @@ import os
 import sqlite3
 import shutil
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -14,7 +14,11 @@ from .files import (
     signature, within,
 )
 from .indexer import ScanCancelled
-from .locations import destination as configured_destination, membership, refresh_status, require_online, route_for_operation
+from .image_types import REAL_LIFE
+from .locations import (
+    destination as configured_destination, destination_location, membership, refresh_status,
+    require_online, route_for_operation, visible_selection,
+)
 from .organization import valid_component
 from .win_actions import recycle, rename_unique
 
@@ -41,6 +45,7 @@ class FilePlan:
     organization_root: Path | None = None
     resume_id: int | None = None
     restore: bool = False
+    real_location_id: int | None = None
 
     @property
     def eligible(self) -> int:
@@ -149,6 +154,16 @@ class FileOperations:
             if output is not None and not step.problem:
                 reserved.add(path_key(output))
         return self._finalize_plan(kind, steps)
+
+    def plan_real_move(self, image_ids):
+        ids = tuple(dict.fromkeys(image_ids))
+        target = destination_location(self.conn, REAL_LIFE)
+        if target is None:
+            raise ValueError("Configura el destino de Vida real en Ubicaciones.")
+        require_online(target)
+        if set(ids) != visible_selection(self.conn, ids, "source", image_types=(REAL_LIFE,)):
+            raise ValueError("Solo se pueden proponer fotos de Vida real disponibles en origen.")
+        return replace(self.plan("move", ids, target.path), real_location_id=target.id)
 
     def plan_organization(self, targets, root):
         root = organization_root(root, self.excluded)
@@ -356,6 +371,16 @@ class FileOperations:
             raise ValueError("Confirma expresamente el destino fuera de las raíces seleccionadas.")
         if not plan.eligible and plan.kind != "recycle":
             raise ValueError("La vista previa no contiene imágenes que se puedan procesar.")
+        if plan.real_location_id is not None:
+            target = destination_location(self.conn, REAL_LIFE)
+            if target is None or target.id != plan.real_location_id or any(
+                step.destination.parent != target.path for step in plan.steps if step.destination is not None
+            ):
+                raise ValueError("El destino de Vida real cambió desde la vista previa.")
+            require_online(target)
+            ids = tuple(step.image_id for step in plan.steps if not step.problem)
+            if set(ids) != visible_selection(self.conn, ids, "source", image_types=(REAL_LIFE,)):
+                raise ValueError("Cambió el tipo o la ubicación de una foto desde la vista previa.")
         if plan.organization_root:
             target = configured_destination(self.conn)
             if target is not None and path_key(plan.organization_root) != path_key(target):

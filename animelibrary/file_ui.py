@@ -316,13 +316,16 @@ class FileActions(QObject):
         self.window.statusBar().addPermanentWidget(self._recycle_details)
         self._recycle_details.hide()
 
-    def move(self, ids):
+    def move(self, ids, *, preferred=None):
         if not self._available():
             return
-        dialog = DestinationDialog(self.window, self._manual_start())
+        dialog = DestinationDialog(self.window, preferred or self._manual_start())
         if dialog.exec() == QDialog.DialogCode.Accepted:
             destination = dialog.destination()
             self._prepare(lambda service: service.plan("move", ids, destination), ready=self._confirm_move)
+
+    def propose_real_move(self, ids):
+        self._prepare(lambda service: service.plan_real_move(ids), ready=self._confirm_move)
 
     def _manual_start(self):
         saved = self.paths.load_manual_destination()

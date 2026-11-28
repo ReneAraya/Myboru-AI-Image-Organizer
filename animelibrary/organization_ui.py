@@ -271,6 +271,10 @@ class OrganizationPane(QWidget):
     analysis_requested = Signal(object, object)
     labels_changed = Signal()
     group_review_requested = Signal(int)
+    group_assignment_requested = Signal(int, object)
+    person_assignment_requested = Signal(int, object)
+    quick_type_requested = Signal(object)
+    undo_type_requested = Signal()
     idle = Signal()
     availability_changed = Signal(bool)
 
@@ -389,6 +393,8 @@ class OrganizationPane(QWidget):
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
         self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
+        self.viewer.label_bar.person_assignment_requested.connect(self._request_person_assignment)
+        self.viewer.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.viewer.label_bar.assignment_requested.connect(self._queue_label_assignment)
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
@@ -433,7 +439,14 @@ class OrganizationPane(QWidget):
         return (UNCLASSIFIED,) if self.pending_types.isChecked() else PROFILE_TYPES[self.system]
 
     def _profile_controls(self):
+        show_faces = self.system in ("real", "both")
+        if not show_faces:
+            self.group_id = None
+        self.people_strip.set_scope(show_faces)
         self.system_selector.setVisible(self.profile == "both")
+        self.real_destination_row.setVisible(show_faces)
+        self.root.setVisible(self.system != "real")
+        self.art_root_label.setVisible(self.system != "real")
         for control in (self.show_drop, self.assign_anime, self.approve):
             control.setVisible(self.anime_enabled)
         self.drop_panel.setVisible(self.anime_enabled and self.show_drop.isChecked())
@@ -484,7 +497,8 @@ class OrganizationPane(QWidget):
     def _organize_controls(self):
         layout = QVBoxLayout()
         root_row = QHBoxLayout()
-        root_row.addWidget(plain_label("Carpeta raíz"))
+        self.art_root_label = plain_label("Destino Arte digital")
+        root_row.addWidget(self.art_root_label)
         self.root = QLineEdit(str(self._destination() or ""))
         self.root.setReadOnly(True)
         self.root.setPlaceholderText("Destino por configurar")
@@ -513,9 +527,20 @@ class OrganizationPane(QWidget):
         undo_anime = menu.addAction("Última clasificación…", self._undo_classification)
         undo_anime.setToolTip("Revierte la última asignación manual de anime.")
         self._anime_actions.append(undo_anime)
+        menu.addAction("Último cambio rápido de tipo…", self.undo_type_requested.emit)
         undo.setMenu(menu)
         root_row.addWidget(undo)
         layout.addLayout(root_row)
+        self.real_destination_row = QWidget()
+        real_row = QHBoxLayout(self.real_destination_row)
+        real_row.setContentsMargins(0, 0, 0, 0)
+        real_row.addWidget(plain_label("Destino Vida real"))
+        self.real_root = QLineEdit(str(self._db(lambda conn: storage.destination(conn, REAL_LIFE)) or ""))
+        self.real_root.setReadOnly(True)
+        self.real_root.setPlaceholderText("Destino por configurar")
+        self.real_root.setAccessibleName("Destino de Vida real configurado")
+        real_row.addWidget(self.real_root, 1)
+        layout.addWidget(self.real_destination_row)
         return layout
 
     def _grid_page(self):
@@ -531,14 +556,17 @@ class OrganizationPane(QWidget):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
-        self.people_strip = PeopleStrip(self.paths.database, self.pool, groups=True)
+        self.people_strip = PeopleStrip(self.paths.database, self.pool, groups=True, drag_source=self.grid)
         self.people_strip.requested.connect(self.filter_group)
         self.people_strip.review_requested.connect(self.group_review_requested.emit)
+        self.people_strip.dropped.connect(self._request_group_assignment)
         grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.filter_requested.connect(self._set_content_tag)
         self.label_bar.person_requested.connect(self.filter_person)
+        self.label_bar.person_assignment_requested.connect(self._request_person_assignment)
+        self.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.label_bar.assignment_requested.connect(self._queue_label_assignment)
         grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
@@ -632,7 +660,8 @@ class OrganizationPane(QWidget):
             return
         target = self._destination()
         self.root.setText(str(target or ""))
-        self.people_strip.set_scope(True)
+        self.real_root.setText(str(self._db(lambda conn: storage.destination(conn, REAL_LIFE)) or ""))
+        self.people_strip.refresh()
         picked = tuple(self.grid.selected)
         if picked:
             types = self.image_types
@@ -717,8 +746,17 @@ class OrganizationPane(QWidget):
             self._profile_controls()
             self._refresh_filters(first_page=True)
 
+    def _request_group_assignment(self, group_id):
+        if self.system in ("real", "both") and self.grid.selected:
+            ids = tuple(self.grid.selected)
+            QTimer.singleShot(0, self, lambda: self.group_assignment_requested.emit(group_id, ids))
+
+    def _request_person_assignment(self, entry, person_id):
+        ids = tuple(self.grid.selected) if self.grid.selected else (entry.id,)
+        self.person_assignment_requested.emit(person_id, ids)
+
     def filter_group(self, group_id):
-        if not self.closed and group_id != self.group_id:
+        if not self.closed and self.system in ("real", "both") and group_id != self.group_id:
             self.group_id, self.person_id = group_id, None
             self._profile_controls()
             self._refresh_filters(first_page=True)
@@ -1170,7 +1208,13 @@ class OrganizationPane(QWidget):
 
     def _move_selected(self):
         if proposals := self._proposals():
-            self.actions.move(tuple(proposal.entry.id for proposal in proposals))
+            ids = tuple(proposal.entry.id for proposal in proposals)
+            if all(proposal.entry.image_type == REAL_LIFE for proposal in proposals):
+                target = self._db(lambda conn: storage.destination_location(conn, REAL_LIFE))
+                if target is not None and target.status == "available":
+                    self.actions.move(ids, preferred=target.path)
+                    return
+            self.actions.move(ids)
 
     def _assignment_approved(self, proposal):
         message = f"{len(proposal.entries)} propuestas aprobadas para {proposal.series.name}."

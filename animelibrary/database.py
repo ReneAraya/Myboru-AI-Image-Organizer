@@ -46,10 +46,14 @@ def initialize(path: Path) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if not 0 <= version <= SCHEMA_VERSION:
             raise ValueError(f"La versión {version} del catálogo no es compatible.")
-        if version == SCHEMA_VERSION:
+        if version == SCHEMA_VERSION and conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='manual_type_changes'"
+        ).fetchone():
             return
 
-        scripts = ["schema_v15.sql"]
+        scripts = ["schema_v15_people.sql"]
+        if version < 15:
+            scripts.insert(0, "schema_v15.sql")
         if version < 14:
             scripts.insert(0, "schema_v14.sql")
         if version < 13:

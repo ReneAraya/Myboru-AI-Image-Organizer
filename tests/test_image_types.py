@@ -13,7 +13,7 @@ from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_i
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import Query, ordered_count, page
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag
-from test_library import record
+from test_library import legacy_location, record
 
 
 class ImageTypeTests(unittest.TestCase):
@@ -40,7 +40,7 @@ class ImageTypeTests(unittest.TestCase):
             scripts = ("schema.sql", *(f"schema_v{version}.sql" for version in range(2, 9)))
             conn.executescript("\n".join((schemas / script).read_text(encoding="utf-8") for script in scripts))
             conn.execute("PRAGMA user_version=8")
-            storage.configure(conn, "destination", self.source, self.paths.data)
+            legacy_location(conn, "destination", self.source)
             Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
             rows = {row["name"]: row for row in conn.execute("SELECT * FROM images")}
             for name in ("asignada.png", "contradice.png", "solo-manual.png"):
@@ -80,7 +80,9 @@ class ImageTypeTests(unittest.TestCase):
             })
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             for table, rows in protected.items():
-                self.assertEqual([tuple(row) for row in conn.execute(f"SELECT * FROM {table}")], rows, table)
+                actual = [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                expected = [(*row, DIGITAL_ART) for row in rows] if table == "locations" else rows
+                self.assertEqual(actual, expected, table)
         self.assertEqual({path.name: path.read_bytes() for path in self.source.iterdir()}, originals)
 
     def test_v8_migration_requires_corroborated_explicit_assignment(self):
@@ -106,7 +108,7 @@ class ImageTypeTests(unittest.TestCase):
             scripts = ("schema.sql", *(f"schema_v{version}.sql" for version in range(2, 11)))
             conn.executescript("\n".join((schemas / script).read_text(encoding="utf-8") for script in scripts))
             conn.execute("PRAGMA user_version=10")
-            storage.configure(conn, "destination", self.source, self.paths.data)
+            legacy_location(conn, "destination", self.source)
             with conn:
                 conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
                 historical = [record(conn, self.source, f"anime-{number:03}.png", number)
@@ -135,8 +137,9 @@ class ImageTypeTests(unittest.TestCase):
                     (image_id,digest,model,revision,method,image_type,device,status)
                     SELECT id,sha256,'siglip','test','test','unclassified','CPU','review' FROM images WHERE id=?""",
                     (siglip_review,))
-            set_image_type(conn, (manual_photo,), REAL_LIFE)
-            set_image_type(conn, (manual_pending,), UNCLASSIFIED)
+            with conn:
+                conn.executemany("UPDATE images SET image_type=?,image_type_source='manual' WHERE id=?",
+                                 ((REAL_LIFE, manual_photo), (UNCLASSIFIED, manual_pending)))
 
         initialize(self.paths.database)
         with closing(connect(self.paths.database)) as conn:

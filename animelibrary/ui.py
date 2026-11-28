@@ -5,7 +5,7 @@ from sqlite3 import Error as SqlError
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QApplication, QCheckBox, QDialog, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
     QWidget,
@@ -19,9 +19,12 @@ from .catalog_admin_ui import CatalogDataPane
 from .branding import APP_NAME, application_icon
 from .config import AppPaths
 from .database import Catalog, RESUMABLE, connect
+from .face_assignment import Assignment, apply_assignment, preview_assignment
+from .face_assignment_ui import AssociationDialog
 from .face_ui import FacePane
 from .file_ui import FileActions
 from .files import path_key
+from .image_types import REAL_LIFE
 from .locations_ui import LocationsPane
 from .models import CollectionStats, ScanProgress
 from .organization_ui import OrganizationPane
@@ -147,6 +150,10 @@ class MainWindow(QMainWindow):
         )
         self.organization.profile_requested.connect(self._request_profile)
         self.organization.group_review_requested.connect(self.faces.review)
+        self.organization.group_assignment_requested.connect(self._assign_group)
+        self.organization.person_assignment_requested.connect(self._assign_person)
+        self.organization.quick_type_requested.connect(self.library.quick_type)
+        self.organization.undo_type_requested.connect(self.library.undo_quick_type)
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)
         self.locations.changed.connect(self._locations_changed)
@@ -285,12 +292,12 @@ class MainWindow(QMainWindow):
 
     def _image_types_changed(self):
         self.library.image_types_updated()
+        self.organization.people_strip.refresh()
         self.organization.refresh()
         self._refresh_open_editors()
 
     def _analysis_finished(self):
         self.library.people_strip.refresh()
-        self.organization.people_strip.refresh()
         self._image_types_changed()
         self._availability_changed(False)
         try:
@@ -329,6 +336,44 @@ class MainWindow(QMainWindow):
     def _launch_label_analysis(self, entries, *, force):
         if self.analysis.launch_selection(entries, force=force):
             self.tabs.setCurrentWidget(self.analysis)
+
+    def _assign_group(self, group_id, image_ids):
+        self._assign_faces(Assignment(group_id=group_id), image_ids)
+
+    def _assign_person(self, person_id, image_ids):
+        self._assign_faces(Assignment(person_id=person_id), image_ids)
+
+    def _assign_faces(self, assignment, image_ids):
+        if not self._can_classify_types():
+            self.statusBar().showMessage("Espera a que termine la operación activa.", 6000)
+            return
+        dialog = None
+        try:
+            with closing(connect(self.paths.database)) as conn:
+                title, person, images = preview_assignment(conn, assignment, image_ids)
+            dialog = AssociationDialog(self.paths.database, title, images, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted or not self._can_classify_types():
+                return
+            with closing(connect(self.paths.database)) as conn:
+                changed = apply_assignment(conn, assignment, dialog.selected, expected_person=person)
+                destination = storage.destination_location(conn, REAL_LIFE)
+                picked = tuple(choice.image_id for choice in dialog.selected)
+                available = storage.visible_selection(conn, picked, "source", image_types=(REAL_LIFE,))
+        except (OSError, SqlError, ValueError) as error:
+            QMessageBox.warning(self, "Asociar rostros", str(error))
+            return
+        finally:
+            if dialog is not None:
+                dialog.deleteLater()
+        self._refresh_people()
+        self.statusBar().showMessage(f"Asociaciones actualizadas · {changed}. Puedes deshacerlas en Revisar rostros.", 7000)
+        if assignment.person_id is not None and destination is not None and destination.status == "available" and available:
+            if QMessageBox.question(
+                self, "Destino Vida real", f"¿Preparar una vista previa para mover {len(available)} fotos de Vida real?\n"
+                f"{destination.path}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes:
+                self.file_actions.propose_real_move(tuple(identifier for identifier in picked if identifier in available))
 
     def _refresh_people(self):
         self.library.people_strip.refresh()
@@ -377,7 +422,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(notice)
         elif not old and self.statusBar().currentMessage() == notice:
             self.statusBar().clearMessage()
-        self.library.locations_changed(self.locations.destination is not None)
+        self.library.locations_changed(bool(self.locations.destinations))
         self.organization.location_changed()
         self._sync_buttons()
 
@@ -388,9 +433,8 @@ class MainWindow(QMainWindow):
 
     def _ready_scan_roots(self):
         roots = [row.path for row in self.locations.sources if row.status == "available"]
-        target = self.locations.destination
-        if self.scan_ordered.isChecked() and target and target.status == "available":
-            roots.append(target.path)
+        if self.scan_ordered.isChecked():
+            roots.extend(row.path for row in self.locations.destinations if row.status == "available")
         return roots
 
     def _scan_destination(self, path):
@@ -431,7 +475,7 @@ class MainWindow(QMainWindow):
         self.scan_locations = QLabel()
         self.scan_locations.setWordWrap(True)
         layout.addWidget(self.scan_locations)
-        self.scan_ordered = QCheckBox("Incluir la carpeta de destino")
+        self.scan_ordered = QCheckBox("Incluir las carpetas de destino")
         self.scan_ordered.setToolTip("Incluye las imágenes ya ordenadas en el próximo escaneo.")
         self.scan_ordered.toggled.connect(self._sync_buttons)
         layout.addWidget(self.scan_ordered)

@@ -56,15 +56,26 @@ def diagnostics(conn, face_id):
 def _snapshot(conn, face_id):
     face = _face(conn, face_id)
     match = conn.execute("SELECT state FROM face_matches WHERE face_id=?", (face_id,)).fetchone()
-    return [face["person_id"], face["group_id"], match["state"] if match else None]
+    association = conn.execute("SELECT origin_group FROM face_association_only WHERE face_id=?", (face_id,)).fetchone()
+    return [face["person_id"], face["group_id"], match["state"] if match else None,
+            [association[0]] if association else None]
 
 
 def _update(conn, face_id, before, after):
-    person, group, state = after
-    old_person, old_group, old_state = before
+    person, group, state, association = after
+    old_person, old_group, old_state, old_association = before
     review = "confirmed" if person is not None else ("proposed" if group is not None else "pending")
     conn.execute("UPDATE face_instances SET person_id=?,group_id=?,review=? WHERE id=?",
                  (person, group, review, face_id))
+    if association != old_association:
+        if association is None:
+            conn.execute("DELETE FROM face_association_only WHERE face_id=?", (face_id,))
+        else:
+            conn.execute(
+                """INSERT INTO face_association_only VALUES (?,?)
+                   ON CONFLICT(face_id) DO UPDATE SET origin_group=excluded.origin_group""",
+                (face_id, association[0]),
+            )
     if old_state != state and state is not None:
         conn.execute("UPDATE face_matches SET state=? WHERE face_id=?", (state, face_id))
     if old_person != person:
@@ -94,20 +105,23 @@ def _change(conn, changes, face_id, after):
 
 
 def confirm_faces(conn, face_ids=(), *, group_id=None, person_id=None, name=""):
-    """Create or choose a person and make explicit reference samples in one transaction."""
+    """Confirm a group for display or explicitly review individual reference faces."""
     with _write(conn):
         if group_id is not None:
             if face_ids:
                 raise ValueError("Elige un grupo o rostros individuales.")
-            face_ids = tuple(row["id"] for row in conn.execute(
-                "SELECT id FROM current_faces WHERE group_id=? ORDER BY id", (group_id,),
-            ))
+            members = conn.execute(
+                """SELECT f.id,v.person_id FROM current_faces f
+                   LEFT JOIN face_visible_people v ON v.face_id=f.id WHERE f.group_id=? ORDER BY f.id""",
+                (group_id,),
+            ).fetchall()
+            if any(row["person_id"] not in (None, person_id) for row in members):
+                raise ValueError("El grupo contiene otra persona confirmada. Corrige primero sus rostros.")
+            face_ids = tuple(row["id"] for row in members)
         face_ids = tuple(dict.fromkeys(face_ids))
         if not face_ids:
             raise ValueError("Ya no hay rostros en esa selección.")
         snapshots = {identifier: _snapshot(conn, identifier) for identifier in face_ids}
-        if group_id is not None and any(s[0] not in (None, person_id) for s in snapshots.values()):
-            raise ValueError("El grupo contiene otra persona confirmada. Corrige primero sus rostros.")
         changes = []
         if person_id is None:
             name = _person_name(name)
@@ -118,35 +132,52 @@ def confirm_faces(conn, face_ids=(), *, group_id=None, person_id=None, name=""):
             )
         else:
             _person(conn, person_id)
-        for face_id, (_, group, match) in snapshots.items():
-            _change(conn, changes, face_id, [person_id, group, "rejected" if match else None])
+        for face_id, (previous, group, match, linked) in snapshots.items():
+            association = None
+            if group_id is not None:
+                association = linked if previous == person_id else [group_id]
+            _change(conn, changes, face_id, [person_id, group, "rejected" if match else None, association])
         _record(conn, "Confirmar persona", changes)
     return person_id
 
 
 def remove_association(conn, face_id):
     with _write(conn):
-        _, group, match = _snapshot(conn, face_id)
+        _, group, match, _ = _snapshot(conn, face_id)
         changes = []
-        _change(conn, changes, face_id, [None, group, "rejected" if match else None])
+        _change(conn, changes, face_id, [None, group, "rejected" if match else None, None])
         _record(conn, "Quitar asociación", changes)
 
 
-def reject_group_member(conn, face_id):
+def _without_group(before, destination=None):
+    person, group, state, linked = before
+    if group is not None and linked == [group]:
+        person, linked = None, None
+    return [person, destination, state, linked]
+
+
+def detach_group_members(conn, face_ids, group_id):
     with _write(conn):
-        person, _, match = _snapshot(conn, face_id)
         changes = []
-        _change(conn, changes, face_id, [person, None, match])
-        _record(conn, "Quitar rostro del grupo", changes)
+        for face_id in dict.fromkeys(face_ids):
+            before = _snapshot(conn, face_id)
+            if group_id is not None and before[1] != group_id:
+                raise ValueError("Cambió el grupo de un rostro. Revisa la selección.")
+            _change(conn, changes, face_id, _without_group(before))
+        _record(conn, "Retirar rostros del grupo", changes)
+        return len(changes)
+
+
+def reject_group_member(conn, face_id):
+    return detach_group_members(conn, (face_id,), None)
 
 
 def split_face(conn, face_id):
     with _write(conn):
         face = _face(conn, face_id)
-        person, _, state = _snapshot(conn, face_id)
         group = _new_group(conn, face["model"], face["model_version"])
         changes = []
-        _change(conn, changes, face_id, [person, group, state])
+        _change(conn, changes, face_id, _without_group(_snapshot(conn, face_id), group))
         _record(conn, "Separar rostro del grupo", changes)
 
 
@@ -159,19 +190,27 @@ def merge_groups(conn, source, destination):
         if len(groups) != 2 or groups[0] != groups[1]:
             raise ValueError("Los grupos deben utilizar los mismos modelos faciales.")
         members = conn.execute(
-            "SELECT id,image_id,group_id,person_id FROM current_faces WHERE group_id IN (?,?)",
+            """SELECT f.id,f.image_id,f.group_id,f.person_id,v.person_id AS visible_person
+               FROM current_faces f LEFT JOIN face_visible_people v ON v.face_id=f.id
+               WHERE f.group_id IN (?,?)""",
             (source, destination),
         ).fetchall()
         if {row["group_id"] for row in members} != {source, destination}:
             raise ValueError("Los dos grupos deben tener rostros activos.")
-        people = {row["person_id"] for row in members if row["person_id"] is not None}
+        people = {row["visible_person"] for row in members if row["visible_person"] is not None}
         if len(people) > 1 or len({row["image_id"] for row in members}) != len(members):
             raise ValueError("Los grupos tienen personas confirmadas distintas o rostros de una misma foto.")
+        confirmed = next((row["person_id"] for row in members if row["person_id"] is not None), None)
         changes = []
         for row in members:
-            if row["group_id"] == source:
-                person, _, match = _snapshot(conn, row["id"])
-                _change(conn, changes, row["id"], [person, destination, match])
+            person, group, match, linked = _snapshot(conn, row["id"])
+            if person is None and confirmed is not None:
+                person, linked = confirmed, [destination]
+                if match:
+                    match = "rejected"
+            elif linked == [source]:
+                linked = [destination]
+            _change(conn, changes, row["id"], [person, destination, match, linked])
         _record(conn, "Fusionar grupos", changes)
 
 
@@ -204,6 +243,9 @@ def undo_latest(conn):
             raise ValueError("No hay cambios de revisión para deshacer.")
         for kind, identifier, before, after in reversed(json.loads(row["changes"])):
             if kind == "face":
+                if len(before) == 3:
+                    before.append(None)
+                    after.append(None)
                 if _snapshot(conn, identifier) != after:
                     raise ValueError("Un rostro cambió después de la operación.")
                 _update(conn, identifier, after, before)

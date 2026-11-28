@@ -46,6 +46,7 @@ class KnownPeople:
                    JOIN face_people p ON p.id=f.person_id
                    WHERE f.model=? AND f.model_version=?
                      AND f.confidence>=? AND f.pixels>=?
+                     AND NOT EXISTS (SELECT 1 FROM face_association_only a WHERE a.face_id=f.id)
                ), samples AS (
                    SELECT *,row_number() OVER(PARTITION BY person_id
                          ORDER BY pixels DESC,confidence DESC,id DESC) AS sample

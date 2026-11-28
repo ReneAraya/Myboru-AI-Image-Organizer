@@ -15,6 +15,21 @@ from animelibrary.tag_store import (
 )
 
 
+def legacy_location(conn, role, path):
+    from animelibrary import locations as storage
+    from animelibrary.files import path_key
+
+    with conn:
+        identifier = conn.execute(
+            """INSERT INTO locations(role,path,path_key,lower_key,upper_key,status,detail,device,inode)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (role, str(path), path_key(path), *storage._prefix(path), *storage._probe(path)),
+        ).lastrowid
+        if role == "destination":
+            conn.execute("UPDATE organization_settings SET destination=? WHERE singleton=1", (str(path),))
+    return identifier
+
+
 def record(conn, root, name, number, *, width=20, present=1):
     at = root / name
     return conn.execute(

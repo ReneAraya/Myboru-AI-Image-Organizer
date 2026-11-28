@@ -6,11 +6,13 @@ from PySide6.QtWidgets import (
 )
 
 from .background import TaskPool, submit
+from .image_types import UNCLASSIFIED
 from .style import THEME_COLORS
 from .tagging import normalized_tag
 
 
 SELECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+TILE_MIME = "application/x-animelibrary-tiles"
 
 
 def tag_button(text, parent=None):
@@ -70,9 +72,49 @@ class AnimeLabelButton(QPushButton):
         super().mouseReleaseEvent(event)
 
 
+class TypeBadge(QLabel):
+    held = Signal()
+    HOLD_MS = 600
+
+    def __init__(self, label, enabled):
+        super().__init__(label)
+        self.can_hold = enabled
+        self.setObjectName("imageTypeBadge")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.timer = QTimer(self, interval=self.HOLD_MS, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.held)
+        if enabled:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setAccessibleName(f"{label} · Mantén pulsado para intercambiar el tipo")
+
+    def mousePressEvent(self, event):
+        if self.can_hold and event.button() == Qt.MouseButton.LeftButton:
+            self.timer.start()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.can_hold and event.button() == Qt.MouseButton.LeftButton:
+            self.timer.stop()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        self.timer.stop()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+
 class ImageLabelBar(QScrollArea):
     filter_requested = Signal(str)
     person_requested = Signal(int)
+    person_assignment_requested = Signal(object, int)
+    type_requested = Signal(object)
     assignment_requested = Signal(object, int)
 
     def __init__(self, *, reserve_space=False, anime_assignment=False):
@@ -124,16 +166,30 @@ class ImageLabelBar(QScrollArea):
                 if key in seen:
                     continue
                 seen.add(key)
-            if position == 0 or (position <= person_count and not people):
+            if position == 0:
+                can_hold = entry.image_type != UNCLASSIFIED
+                widget = TypeBadge(label, can_hold)
+                instruction = "Mantén pulsado para intercambiar Arte digital y Vida real." if can_hold else (
+                    "Usa el menú Tipo de imagen para clasificarla."
+                )
+                widget.setToolTip("\n".join(part for part in (detail, instruction) if part))
+                widget.held.connect(lambda item=entry: self.type_requested.emit(item))
+            elif position <= person_count and not people:
                 widget = QLabel(label)
                 widget.setTextFormat(Qt.TextFormat.PlainText)
-                widget.setObjectName("imageTypeBadge" if position == 0 else "confirmedPersonLabel")
-                if position == 0:
-                    widget.setToolTip(detail)
+                widget.setObjectName("confirmedPersonLabel")
             elif position <= person_count:
-                widget = tag_button(label)
-                widget.setAccessibleName(f"Filtrar por persona {label}")
                 person_id = people[position - 1][0]
+                if self.anime_assignment:
+                    widget = AnimeLabelButton(label)
+                    widget.setObjectName("tagButton")
+                    widget.setToolTip(f"Filtrar por {label}. Clic derecho para revisar asociaciones.")
+                    widget.assignment_requested.connect(
+                        lambda item=entry, value=person_id: self.person_assignment_requested.emit(item, value)
+                    )
+                else:
+                    widget = tag_button(label)
+                widget.setAccessibleName(f"Filtrar por persona {label}")
                 widget.clicked.connect(
                     lambda _, value=person_id: QTimer.singleShot(0, self, lambda: self.person_requested.emit(value))
                 )
@@ -520,7 +576,7 @@ class TileGrid(QListWidget):
                         self._select(item, Qt.KeyboardModifier.NoModifier)
                     drag = QDrag(self)
                     mime = QMimeData()
-                    mime.setData("application/x-animelibrary-tiles", b"selection")
+                    mime.setData(TILE_MIME, b"selection")
                     drag.setMimeData(mime)
                     drag.exec(Qt.DropAction.CopyAction)
                     return

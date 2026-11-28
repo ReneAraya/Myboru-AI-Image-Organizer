@@ -15,7 +15,7 @@ from .content_rating import CONTENT_FILTERS
 from .database import connect
 from .face_review_ui import PersonFilter
 from .image_io import ThumbnailCache
-from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, set_image_type
+from .image_types import PROFILE_TYPES, TYPE_LABELS, UNCLASSIFIED, set_image_type, toggle_type, undo_type_change
 from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
@@ -73,6 +73,7 @@ class LibraryPane(QWidget):
         self.viewer.search_tag.connect(self.add_search_tag)
         self.viewer.label_bar.filter_requested.connect(self.add_search_tag)
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
+        self.viewer.label_bar.type_requested.connect(self.quick_type)
         self.viewer.remove_search_tag.connect(self._remove_search_tag)
         self.viewer.context_at.connect(self._viewer_menu)
         self.stack.addWidget(self.viewer)
@@ -253,6 +254,7 @@ class LibraryPane(QWidget):
         self.label_bar = ImageLabelBar(reserve_space=True)
         self.label_bar.filter_requested.connect(self.add_search_tag)
         self.label_bar.person_requested.connect(self.filter_person)
+        self.label_bar.type_requested.connect(self.quick_type)
         results.addWidget(self.label_bar)
         self._sync_selection()
         self.thumbnail_size = self.sizes.controls()
@@ -738,6 +740,8 @@ class LibraryPane(QWidget):
                 classify.setCheckable(True)
                 classify.setChecked(kind == entry.image_type)
             classify.triggered.connect(lambda _, value=kind: self._classify(ids, value))
+        undo_type = type_menu.addAction("Deshacer último cambio rápido…")
+        undo_type.triggered.connect(self.undo_quick_type)
         open_image.triggered.connect(opener if opener is not None else lambda: self._open_entry(entry))
         copy.triggered.connect(lambda: QApplication.clipboard().setText(str(entry.path)))
         reveal.triggered.connect(lambda: self._reveal(entry.path))
@@ -745,6 +749,33 @@ class LibraryPane(QWidget):
             move.triggered.connect(lambda: self.file_actions.move(ids))
             trash.triggered.connect(lambda: self.file_actions.recycle(ids))
         return menu
+
+    def quick_type(self, entry):
+        if not self.can_classify():
+            return
+        try:
+            image_type, notices = self._query(lambda conn: toggle_type(conn, entry.id, entry.digest, entry.image_type))
+        except (OSError, SqlError, ValueError) as error:
+            self.window().statusBar().showMessage(str(error), 6500)
+            return
+        self.image_types_changed.emit()
+        self.window().statusBar().showMessage(" · ".join((f"Tipo manual · {TYPE_LABELS[image_type]}", *notices)), 6500)
+
+    def undo_quick_type(self):
+        if not self.can_classify():
+            return
+        if QMessageBox.question(
+            self, "Deshacer tipo visual", "¿Revertir la última corrección rápida de tipo?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            kind = self._query(undo_type_change)
+        except (OSError, SqlError, ValueError) as error:
+            self.window().statusBar().showMessage(str(error), 6500)
+            return
+        self.image_types_changed.emit()
+        self.window().statusBar().showMessage(f"Tipo visual restaurado · {TYPE_LABELS[kind]}", 6500)
 
     def _classify(self, ids, image_type):
         if not self.can_classify():

@@ -74,6 +74,7 @@ class FaceProductTests(FaceFixture):
         self.assertEqual(fb1["group_id"], fb2["group_id"])
         self.assertNotEqual(fa1["group_id"], fb1["group_id"])
         alice = confirm_faces(conn, group_id=fa1["group_id"], name="Alicia")
+        confirm_faces(conn, (fa1["id"], fa2["id"]), person_id=alice)
         bob = confirm_faces(conn, (fb1["id"], fb2["id"]), name="Bruno")
         with patch("socket.socket", side_effect=AssertionError("red bloqueada")), patch(
             "socket.getaddrinfo", side_effect=AssertionError("DNS bloqueado")
@@ -150,6 +151,7 @@ class FaceProductTests(FaceFixture):
         fb, = faces_for_image(conn, b1)
         main_group = f1["group_id"]
         alice = confirm_faces(conn, group_id=main_group, name="Alicia")
+        confirm_faces(conn, (f1["id"], f2["id"]), person_id=alice)
         bruno = confirm_faces(conn, (fb["id"],), name="Bruno")
         with self.assertRaisesRegex(ValueError, "personas confirmadas distintas"):
             merge_groups(conn, main_group, fb["group_id"])
@@ -187,10 +189,10 @@ class FaceProductTests(FaceFixture):
             old.executescript("\n".join((module / name).read_text(encoding="utf-8") for name in scripts))
             old.execute("PRAGMA user_version=14")
         from animelibrary.face_engine import encode_embedding
-        from animelibrary.locations import configure
+        from test_library import legacy_location
         with closing(connect(self.paths.database)) as old:
-            configure(old, "source", self.source, self.paths.data)
-            configure(old, "destination", self.destination, self.paths.data)
+            legacy_location(old, "source", self.source)
+            legacy_location(old, "destination", self.destination)
             existing, new, = self.images(old, (1, "real_life", self.source), (2, "unclassified", self.source))
             target = old.execute("SELECT sha256 FROM images WHERE id=?", (existing,)).fetchone()[0]
             with old:

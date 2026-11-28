@@ -165,8 +165,9 @@ class LocationTests(unittest.TestCase):
             with conn:
                 conn.execute("PRAGMA user_version=6")
                 scan = conn.execute("INSERT INTO scans(roots,status) VALUES ('[]','complete')").lastrowid
-            storage.configure(conn, "source", self.source, self.paths.data)
-            storage.configure(conn, "destination", target, self.paths.data)
+            from test_library import legacy_location
+            legacy_location(conn, "source", self.source)
+            old = legacy_location(conn, "destination", target)
             for path in (active, archived):
                 record, error = read_image(ImageRecord(path), lambda: None)
                 self.assertIsNone(error)
@@ -179,8 +180,11 @@ class LocationTests(unittest.TestCase):
             edit_label(conn, row["id"], "anime", "naruto")
             with conn:
                 conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',0,NULL)", (row["id"], row["sha256"], "cached"))
-            old = next(item for item in storage.configured(conn) if item.role == "destination")
-            storage.retire(conn, old)
+            with conn:
+                conn.execute("UPDATE locations SET role='retired' WHERE id=?", (old,))
+                conn.execute("UPDATE organization_settings SET destination='' WHERE singleton=1")
+                storage._record(conn, old, target, None, "removed")
+                storage._reassign(conn, target)
             self.assertEqual(category_counts(conn)["source"], 2)
 
         conn = self.connection()
@@ -190,7 +194,7 @@ class LocationTests(unittest.TestCase):
         Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
         self.assertEqual(conn.execute("SELECT present FROM images WHERE id=?", (row["id"],)).fetchone()[0], 1)
         self.assertTrue(archived.is_file())
-        storage.restore_history(conn, old.id, "destination", self.paths.data)
+        storage.restore_history(conn, old, "destination", self.paths.data)
         self.assertEqual(category_counts(conn)["destination"], 1)
         restored = next(item for item in storage.configured(conn) if item.role == "destination")
         storage.retire(conn, restored)

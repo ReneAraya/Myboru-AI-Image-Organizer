@@ -6,7 +6,10 @@ QWidget { color: #e7edf7; font-family: "Segoe UI"; font-size: 10pt; }
 QMainWindow, QDialog, QWidget#workspace { background: #101420; }
 QLabel[muted="true"] { color: #a5b1c8; }
 QLabel#statusText { color: #c3b4fa; font-weight: 600; }
-QLabel#imageTypeBadge { color: #e9dcff; background: #2a2340; font-weight: 600; padding: 3px 6px; border-radius: 4px; }
+QLabel#imageTypeBadge { color: #37270f; background: #f3dc9b; font-weight: 600; padding: 3px 6px; border-radius: 4px; }
+QToolButton#personPortrait { border: none; padding: 3px; background: transparent; }
+QLabel#removeGroupDrop { border: 1px dashed #a5b1c8; border-radius: 6px; padding: 5px; }
+QToolButton#personPortrait:hover, QToolButton#personPortrait:checked, QToolButton#personPortrait:focus { color: #c9b7ff; text-decoration: underline; }
 QLabel#sectionTitle { color: #e7edf7; font-weight: 600; font-size: 12pt; }
 QFrame#panel, QFrame#metric {
     background: #181e2d; border: 1px solid #293243; border-radius: 10px;

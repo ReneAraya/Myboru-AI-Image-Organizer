@@ -8,9 +8,9 @@ Indexador local de imágenes para Windows 10 (1809 o posterior) y Windows 11 de 
 
 1. Abre esta carpeta en el Explorador.
 2. Haz doble clic en **Myboru.bat** o **AnimeLibrary.bat**. La ventana principal se abre maximizada y puedes restaurarla o redimensionarla.
-3. En **Ubicaciones**, añade una o varias carpetas de origen y selecciona la carpeta raíz de destino. Para los orígenes, usa **Elegir carpetas…**. La aplicación avisa si dos raíces de origen se solapan.
-4. En **Ubicaciones → Indexación**, pulsa **Iniciar escaneo**. Desde esa sección puedes ver el avance, pausar, cancelar y reanudar. Para incorporar imágenes que ya están en el destino, marca **Incluir la carpeta de destino** o usa **Indexar carpetas existentes**.
-5. Abre **Biblioteca** para buscar imágenes del destino. Abre **Organizar** para clasificar y mover imágenes de las carpetas de origen. Cada vista tiene su propio contador.
+3. En **Ubicaciones**, añade una o varias carpetas de origen y configura los destinos independientes de **Arte digital** y **Vida real**. Para los orígenes, usa **Elegir carpetas…**. La aplicación avisa si dos raíces de origen se solapan.
+4. En **Ubicaciones → Indexación**, pulsa **Iniciar escaneo**. Desde esa sección puedes ver el avance, pausar, cancelar y reanudar. Para incorporar imágenes que ya están en el destino, marca **Incluir las carpetas de destino** o usa **Indexar carpetas existentes** en el destino correspondiente.
+5. Abre **Biblioteca** para buscar imágenes de ambos destinos disponibles. Abre **Organizar** para clasificar y mover imágenes de las carpetas de origen. Cada vista tiene su propio contador.
 
 El orden de las pestañas es **Biblioteca**, **Organizar**, **Ubicaciones**, **Análisis**, **Estadísticas** y **Configuración**.
 
@@ -95,13 +95,15 @@ Las muestras públicas incluyeron el retrato, el animal, el café y la página e
 
 En **Ubicaciones**, **Elegir carpetas…** abre el diálogo nativo en Windows 10 y 11. Usa la barra de direcciones para navegar entre unidades y carpetas. Selecciona una carpeta, añade varias con **Ctrl** o elige un rango con **Mayús**, y pulsa **Añadir** una sola vez. Myboru vuelve a la última carpeta que visitaste en el diálogo, incluso si cancelaste. Guarda las rutas válidas e indica cuáles se rechazaron y por qué. La indexación se inicia desde su propio control.
 
-Ubicaciones guarda las rutas de origen y destino en el catálogo. La migración conserva la selección anterior y muestra las rutas históricas cuyo uso requiere confirmación. Puedes identificarlas como origen o destino. Sus registros quedan fuera de las vistas principales hasta que se clasifique la ruta.
+Ubicaciones guarda las rutas de origen y destino en el catálogo. El destino anterior pasa a **Arte digital** y conserva la organización por anime y series. Para **Vida real**, elige una carpeta existente que sea distinta del destino de Arte digital y que no esté dentro de él ni lo contenga. Cada destino puede cambiarse o volver a vincularse por separado. La migración conserva los originales en sus ubicaciones actuales y mantiene las rutas históricas pendientes de confirmar.
 
 Biblioteca y Organizar muestran las imágenes de sus ubicaciones configuradas y disponibles. Una desconexión oculta sus imágenes y conserva sus registros y miniaturas. **Ubicaciones** muestra el estado, la última ruta y el recuento de imágenes ocultas. **Comprobar conexiones** actualiza los estados en segundo plano. Si cambia la ruta, **Volver a vincular…** comprueba la identidad de la carpeta o los SHA-256 antes de reasociar los registros.
 
 Selecciona orígenes con **Ctrl** o **Mayús** y usa **Quitar seleccionadas** para retirarlos juntos. Sus imágenes salen de las vistas activas y sus archivos se conservan. **Ubicaciones retiradas…** permite recuperar una carpeta como origen o destino, o desvincular sus registros conservando los archivos, las etiquetas y los hashes. Ambas acciones requieren confirmación. Si cambia una ruta, vuelve a revisar los movimientos pendientes que dependían de ella.
 
 ## Biblioteca y etiquetas
+
+En Biblioteca y Organizar, la primera etiqueta de la barra inferior muestra el tipo visual en amarillo suave. Mantén pulsado **Arte digital** o **Vida real** durante 600 ms para corregir solo la imagen que muestra la barra. La corrección manual queda protegida del reanálisis y se puede revertir desde **Tipo de imagen → Deshacer último cambio rápido…** en el menú contextual. Organizar también lo ofrece en **Deshacer**. Para **Sin clasificar**, usa el menú **Tipo de imagen**. Las fotos conservan su ubicación, etiquetas y asociaciones faciales.
 
 - Selecciona una miniatura para ver su barra de etiquetas debajo de la cuadrícula. El visor tiene la misma barra debajo de la imagen. Desplázate horizontalmente si hay muchas etiquetas. En Biblioteca, pulsa una etiqueta individual para añadirla a la búsqueda. El tipo funciona como indicador. Puedes escribir términos como `1girl blue_eyes` o `naruto -sakura_haruno`. Se admiten hasta diez términos distintos, incluidas las exclusiones. Pulsa la × de un término para quitarlo y usa las flechas junto a la barra para recorrer el historial de búsqueda. Los prefijos `anime:`, `personaje:` y `general:` limitan la categoría.
 - Usa los filtros y el orden de la izquierda. Una búsqueda vacía permite recorrer las imágenes disponibles del destino. En el visor, usa las flechas para avanzar por los resultados filtrados, la rueda del ratón para ampliar, arrastra para desplazarte y pulsa **Escape** para volver a tu página.

@@ -3,10 +3,10 @@ from pathlib import Path
 from sqlite3 import Error as SqlError
 
 from PIL import ImageDraw
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QMimeData, Qt, Signal
+from PySide6.QtGui import QDrag, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -124,10 +124,11 @@ class PersonFilter(QWidget):
         self.clear.setVisible(person_id is not None)
 
 
-def _preview(database, row):
+def _preview(database, face_id):
     with closing(connect(database)) as conn:
         image = conn.execute(
-            "SELECT i.* FROM current_faces f JOIN images i ON i.id=f.image_id WHERE f.id=?", (row["id"],),
+            """SELECT i.*,f.x0,f.y0,f.x1,f.y1 FROM current_faces f
+               JOIN images i ON i.id=f.image_id WHERE f.id=?""", (face_id,),
         ).fetchone()
     if image is None:
         raise ValueError("La fotografía ya no está disponible.")
@@ -137,10 +138,57 @@ def _preview(database, row):
         with reduced_image(stream, record.size, (470, 320), orient=True) as source:
             with source.convert("RGB") as picture:
                 width, height = picture.size
-                box = (row["x0"] * width, row["y0"] * height, row["x1"] * width - 1, row["y1"] * height - 1)
+                box = (image["x0"] * width, image["y0"] * height, image["x1"] * width - 1, image["y1"] * height - 1)
                 if box[0] <= box[2] and box[1] <= box[3]:
                     ImageDraw.Draw(picture).rectangle(box, outline="#4ef5e3", width=3)
                 return QImage(picture.tobytes(), width, height, width * 3, QImage.Format.Format_RGB888).copy()
+
+
+FACE_MIME = "application/x-myboru-group-faces"
+
+
+class ReviewFaceList(QListWidget):
+    def __init__(self):
+        super().__init__(accessibleName="Rostros de las fotografías")
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+
+    def selected_ids(self):
+        return tuple(item.data(ROLE)["id"] for item in self.selectedItems())
+
+    def startDrag(self, _):
+        if self.selected_ids() and self.dragEnabled():
+            mime = QMimeData()
+            mime.setData(FACE_MIME, b"selection")
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            drag.exec(Qt.DropAction.MoveAction)
+
+
+class RemoveGroupDrop(QLabel):
+    removed = Signal(object)
+
+    def __init__(self, source):
+        super().__init__("Arrastra rostros aquí para retirarlos del grupo.")
+        self.source = source
+        self.setObjectName("removeGroupDrop")
+        self.setAccessibleName("Retirar rostros del grupo")
+        self.setAcceptDrops(True)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumHeight(38)
+
+    def _accepts(self, event):
+        return (self.source.dragEnabled() and event.source() is self.source
+                and event.mimeData().hasFormat(FACE_MIME) and bool(self.source.selected_ids()))
+
+    def dragEnterEvent(self, event):
+        if self._accepts(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if self._accepts(event):
+            event.acceptProposedAction()
+            self.removed.emit(self.source.selected_ids())
 
 
 class FaceReviewDialog(QDialog):
@@ -164,7 +212,7 @@ class FaceReviewDialog(QDialog):
         columns = QGridLayout()
         self.subjects = QListWidget(accessibleName="Grupos o personas")
         self.subjects.currentItemChanged.connect(self._choose_subject)
-        self.faces = QListWidget(accessibleName="Rostros de las fotografías")
+        self.faces = ReviewFaceList()
         self.faces.currentItemChanged.connect(self._choose_face)
         self.preview = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(360, 230)
@@ -175,6 +223,9 @@ class FaceReviewDialog(QDialog):
         columns.addWidget(self.preview, 0, 2)
         columns.setColumnStretch(2, 2)
         layout.addLayout(columns, 1)
+        self.remove_drop = RemoveGroupDrop(self.faces)
+        self.remove_drop.removed.connect(self._drop_members, Qt.ConnectionType.QueuedConnection)
+        layout.addWidget(self.remove_drop)
 
         footer = QHBoxLayout()
         self.previous_subject = self._button(footer, "◀ Grupos o personas", lambda: self._page(True, -1))
@@ -285,6 +336,9 @@ class FaceReviewDialog(QDialog):
     def _refresh_faces(self):
         mode = self.mode.currentData()
         subject = self._selected(self.subjects)
+        can_drag = mode == "group" and subject is not None
+        self.faces.setDragEnabled(can_drag)
+        self.remove_drop.setVisible(can_drag)
         self.faces.clear()
         rows = ()
         try:
@@ -332,7 +386,7 @@ class FaceReviewDialog(QDialog):
             self.preview.setText("Sin rostros para mostrar en esta vista.")
             return
         try:
-            self.preview.setPixmap(QPixmap.fromImage(_preview(self.database, face)))
+            self.preview.setPixmap(QPixmap.fromImage(_preview(self.database, face["id"])))
         except (OSError, ValueError, RuntimeError, SqlError) as error:
             self.preview.setText(f"Vista previa no disponible. {error}")
 
@@ -367,7 +421,8 @@ class FaceReviewDialog(QDialog):
 
     def _confirm_group(self):
         group = self._selected(self.subjects)
-        if self._ask("Confirmar grupo", f'¿Confirmas que los {group["faces"]} rostros son de la misma persona?'):
+        if self._ask("Confirmar grupo", f'¿Confirmas que los {group["faces"]} rostros son de la misma persona?\n'
+                                     "Revisa cada rostro que quieras usar como referencia."):
             self._assign(group_id=group["id"])
 
     def _accept_match(self):
@@ -379,13 +434,24 @@ class FaceReviewDialog(QDialog):
         operation = review.remove_association if face["person"] or face["state"] == "review" else review.reject_group_member
         self._write(operation, face["id"])
 
+    def _drop_members(self, face_ids):
+        group = self._selected(self.subjects)
+        if group is not None and self.mode.currentData() == "group" and self._ask(
+            "Retirar rostros", f"¿Retirar {len(face_ids)} rostros del grupo? Los archivos se conservan."
+        ):
+            self._write(review.detach_group_members, face_ids, group["id"])
+
     def _split(self):
         self._write(review.split_face, self._selected(self.faces)["id"])
 
     def _merge(self):
         source = self._selected(self.subjects)["id"]
         destination, ok = QInputDialog.getInt(self, "Fusionar grupos", "Número del grupo destino", 1, 1)
-        if ok and self._ask("Fusionar grupos", f"¿Unir el grupo {source} con el grupo {destination}?"):
+        if ok and self._ask(
+            "Fusionar grupos",
+            f"¿Unir el grupo {source} con el grupo {destination}?\n"
+            "Si hay una persona confirmada, su nombre aparecerá en todas las fotos del grupo combinado.",
+        ):
             self._write(review.merge_groups, source, destination)
 
     def _rename(self):

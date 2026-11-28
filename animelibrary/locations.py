@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .duplicates import content_digest
-from .image_types import type_filter
+from .image_types import DIGITAL_ART, REAL_LIFE, type_filter
 from .files import (
     is_link, native_path, normalize_roots, open_original, path_key, quick_record, require_plain_directory,
     signature, within,
@@ -27,6 +27,7 @@ class Location:
     device: str | None
     inode: str | None
     create_on_move: bool
+    destination_type: str = DIGITAL_ART
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +39,9 @@ class Relink:
 
 
 def _location(row):
+    kind = row["destination_type"] if "destination_type" in row.keys() else DIGITAL_ART
     return Location(row["id"], row["role"], Path(row["path"]), row["status"], row["detail"],
-                    row["device"], row["inode"], bool(row["create_on_move"]))
+                    row["device"], row["inode"], bool(row["create_on_move"]), kind)
 
 
 def configured(conn):
@@ -48,9 +50,16 @@ def configured(conn):
     ))
 
 
-def destination(conn):
-    row = conn.execute("SELECT path FROM locations WHERE role='destination'").fetchone()
-    return Path(row[0]) if row else None
+def destination_location(conn, kind=DIGITAL_ART):
+    row = conn.execute(
+        "SELECT * FROM locations WHERE role='destination' AND destination_type=?", (kind,),
+    ).fetchone()
+    return _location(row) if row else None
+
+
+def destination(conn, kind=DIGITAL_ART):
+    location = destination_location(conn, kind)
+    return location.path if location else None
 
 
 def _prefix(path):
@@ -123,11 +132,12 @@ def _reassign(conn, *roots):
         )
 
 
-def _insert(conn, role, path, probe, create=False):
+def _insert(conn, role, path, probe, create=False, *, destination_type=DIGITAL_ART):
     return conn.execute(
-        """INSERT INTO locations(role,path,path_key,lower_key,upper_key,status,detail,device,inode,create_on_move)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (role, str(path), path_key(path), *_prefix(path), *probe, int(create)),
+        """INSERT INTO locations(role,path,path_key,lower_key,upper_key,status,detail,device,inode,
+                                 create_on_move,destination_type)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (role, str(path), path_key(path), *_prefix(path), *probe, int(create), destination_type),
     ).lastrowid
 
 
@@ -195,6 +205,8 @@ def _check_overlap(conn, role, path, *, ignore=None):
             continue
         if path_key(current.path) == path_key(path):
             raise ValueError("La ruta ya está configurada. Selecciona esa ubicación para modificarla.")
+        if role == current.role == "destination" and (within(path, current.path) or within(current.path, path)):
+            raise ValueError("Los destinos de Arte digital y Vida real deben ser carpetas independientes y no anidadas.")
         if role == "source" and current.role == "source" and (
             within(path, current.path) or within(current.path, path)
         ):
@@ -219,16 +231,22 @@ def _prospective_destination(path):
             current = current.parent
 
 
-def configure(conn, role, path, excluded, *, adding_source=False):
+def configure(conn, role, path, excluded, *, adding_source=False, destination_type=DIGITAL_ART):
+    if destination_type not in (DIGITAL_ART, REAL_LIFE):
+        raise ValueError("Selecciona un tipo de destino válido.")
     path = _normalize(path, excluded)
     active = conn.execute("SELECT * FROM locations WHERE path_key=? AND role!='retired'", (path_key(path),)).fetchone()
-    if active and active["role"] == role:
+    same_destination = role != "destination" or (active is not None and active["destination_type"] == destination_type)
+    if active and active["role"] == role and same_destination:
         if adding_source:
             raise ValueError("La carpeta de origen ya está configurada.")
         return
     if active and active["role"] != "pending":
+        if active["role"] == role == "destination":
+            raise ValueError("Arte digital y Vida real no pueden compartir la misma carpeta de destino.")
         raise ValueError("La ruta tiene otro uso configurado. Revísala en Ubicaciones.")
-    _check_overlap(conn, role, path, ignore=active["id"] if active else None)
+    old = destination_location(conn, destination_type) if role == "destination" else None
+    _check_overlap(conn, role, path, ignore=old.id if old else active["id"] if active else None)
     observation = _probe(path)
     if adding_source:
         if observation[0] != "available":
@@ -247,29 +265,36 @@ def configure(conn, role, path, excluded, *, adding_source=False):
     elif observation[0] != "available":
         if role != "destination" or observation[0] != "disconnected":
             raise OSError(observation[1])
+        if destination_type == REAL_LIFE:
+            raise ValueError("Elige una carpeta existente como destino de Vida real.")
         device = _prospective_destination(path)
         observation = (observation[0], observation[1], device, None)
         create = True
     with conn:
-        previous = destination(conn) if role == "destination" else None
-        if previous is not None:
-            old = _location(conn.execute("SELECT * FROM locations WHERE role='destination'").fetchone())
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM locations WHERE path_key=? AND role!='retired'", (path_key(path),)).fetchone()
+        current_destination = destination_location(conn, destination_type) if role == "destination" else None
+        if current != active or current_destination != old:
+            raise ValueError("La configuración cambió. Vuelve a elegir la ubicación.")
+        _check_overlap(conn, role, path, ignore=old.id if old else active["id"] if active else None)
+        if old is not None:
             _release_plans(conn, old)
             conn.execute("UPDATE locations SET role='retired' WHERE id=?", (old.id,))
-            _record(conn, old.id, previous, path, "destination")
+            _record(conn, old.id, old.path, path, "destination")
         if active:
-            conn.execute("UPDATE locations SET role=? WHERE id=?", (role, active["id"]))
+            conn.execute("UPDATE locations SET role=?,destination_type=? WHERE id=?",
+                         (role, destination_type, active["id"]))
         else:
-            _insert(conn, role, path, observation, create)
-        if role == "destination":
+            _insert(conn, role, path, observation, create, destination_type=destination_type)
+        if role == "destination" and destination_type == DIGITAL_ART:
             conn.execute("UPDATE organization_settings SET destination=? WHERE singleton=1", (str(path),))
-        _reassign(conn, path, *((previous,) if previous else ()))
+        _reassign(conn, path, *((old.path,) if old else ()))
 
 
 def _retire_location(conn, location):
     _release_plans(conn, location)
     conn.execute("UPDATE locations SET role='retired' WHERE id=?", (location.id,))
-    if location.role == "destination":
+    if location.role == "destination" and location.destination_type == DIGITAL_ART:
         conn.execute("UPDATE organization_settings SET destination='' WHERE singleton=1")
     _record(conn, location.id, location.path, None, "removed")
     _reassign(conn, location.path)
@@ -346,7 +371,7 @@ def restore_history(conn, location_id, role, excluded):
     verification = prepare_relink(conn, location, location.path, excluded)
     if not verification.same_identity:
         apply_relink(conn, verification, excluded)
-    configure(conn, role, location.path, excluded)
+    configure(conn, role, location.path, excluded, destination_type=location.destination_type)
 
 
 def detach_history(conn, location_id):
@@ -460,6 +485,7 @@ def apply_relink(conn, plan, excluded):
         current = conn.execute("SELECT * FROM locations WHERE id=?", (location.id,)).fetchone()
         if not current or current["path"] != str(old) or current["role"] != location.role:
             raise ValueError("La configuración cambió desde la vista previa.")
+        _check_overlap(conn, location.role, new, ignore=location.id)
         if conn.execute(
             """SELECT d.path FROM images s JOIN images d ON d.path_key=relocated_key(s.path)
                WHERE s.location_id=? AND d.id!=s.id LIMIT 1""", (location.id,),
@@ -488,7 +514,7 @@ def apply_relink(conn, plan, excluded):
                    directory=relocated_path(directory) WHERE location_id=?""", (location.id,),
             )
             _record(conn, location.id, old, new, "relinked")
-        if location.role == "destination":
+        if location.role == "destination" and location.destination_type == DIGITAL_ART:
             conn.execute("UPDATE organization_settings SET destination=? WHERE singleton=1", (str(new),))
         _reassign(conn, old, new)
 

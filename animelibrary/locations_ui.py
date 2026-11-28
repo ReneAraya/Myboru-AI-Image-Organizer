@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QTimer, Qt, Signal
@@ -11,6 +12,7 @@ from . import locations as storage
 from .background import TaskPool, submit
 from .database import connect
 from .dialogs import choose_source_folders
+from .image_types import DIGITAL_ART, REAL_LIFE, TYPE_LABELS
 
 
 USER = Qt.ItemDataRole.UserRole
@@ -23,6 +25,18 @@ def _button(text, action, row):
     button.clicked.connect(action)
     row.addWidget(button)
     return button
+
+
+@dataclass
+class DestinationFields:
+    path: QLineEdit
+    status: QLabel
+    pick: QPushButton
+    save: QPushButton
+    relink: QPushButton
+    remove: QPushButton
+    index: QPushButton
+    saved: str | None = None
 
 
 class RelinkDialog(QDialog):
@@ -126,7 +140,6 @@ class LocationsPane(QWidget):
         self.pool = TaskPool(self)
         self.pool.setMaxThreadCount(1)
         self.editing = self.checking = self.closed = False
-        self.saved_destination = None
         self.source_picker_folder = paths.load_source_picker_folder()
         self.counts = {}
         self.hidden = None
@@ -162,33 +175,13 @@ class LocationsPane(QWidget):
         source_box.addLayout(row)
         layout.addWidget(sources, 2)
 
-        target = QGroupBox("Carpeta de destino · Imágenes ordenadas")
-        target_box = QVBoxLayout(target)
-        self.destination_status = QLabel()
-        self.destination_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.destination_status.setWordWrap(True)
-        target_box.addWidget(self.destination_status)
-        row = QHBoxLayout()
-        self.destination_path = QLineEdit()
-        self.destination_path.setPlaceholderText("Escribe o pega una carpeta raíz")
-        self.destination_path.setAccessibleName("Ruta de destino")
-        row.addWidget(self.destination_path, 1)
-        self.pick_destination = _button("Examinar…", self._pick_destination, row)
-        self.pick_destination.setToolTip("Elige la carpeta raíz para las imágenes organizadas.")
-        self.save_destination = _button("Guardar destino…", self._save_destination, row)
-        self.save_destination.setToolTip("Guarda esta ruta como destino de los próximos lotes.")
-        self.destination_path.textChanged.connect(self.sync_controls)
-        target_box.addLayout(row)
-        row = QHBoxLayout()
-        self.relink_destination = _button("Volver a vincular…", self._relink_destination, row)
-        self.relink_destination.setToolTip("Comprueba y actualiza la ruta del destino si la unidad cambió.")
-        self.remove_destination = _button("Quitar", self._retire_destination, row)
-        self.remove_destination.setToolTip("Retira el destino de la configuración y conserva sus archivos.")
-        self.import_destination = _button("Indexar carpetas existentes", self._index_destination, row)
-        self.import_destination.setToolTip("Indexa las imágenes que ya están en el destino.")
-        row.addStretch()
-        target_box.addLayout(row)
-        layout.addWidget(target)
+        self.destination_fields = {
+            kind: self._destination_controls(layout, kind) for kind in (DIGITAL_ART, REAL_LIFE)
+        }
+        art = self.destination_fields[DIGITAL_ART]
+        self.destination_path, self.destination_status = art.path, art.status
+        self.pick_destination, self.save_destination = art.pick, art.save
+        self.relink_destination, self.remove_destination, self.import_destination = art.relink, art.remove, art.index
 
         self.legacy = QGroupBox("Ubicaciones anteriores por clasificar")
         old_box = QVBoxLayout(self.legacy)
@@ -230,13 +223,45 @@ class LocationsPane(QWidget):
         self._render(rows, True)
         QTimer.singleShot(0, self.refresh)
 
+    def _destination_controls(self, layout, kind):
+        title = TYPE_LABELS[kind]
+        box = QGroupBox(f"Destino {title}")
+        content = QVBoxLayout(box)
+        status = QLabel(wordWrap=True)
+        status.setTextFormat(Qt.TextFormat.PlainText)
+        content.addWidget(status)
+        row = QHBoxLayout()
+        path = QLineEdit(placeholderText="Escribe o pega una carpeta raíz",
+                         accessibleName=f"Ruta de destino de {title}")
+        row.addWidget(path, 1)
+        pick = _button("Examinar…", lambda: self._pick_destination(kind), row)
+        save = _button("Guardar destino…", lambda: self._save_destination(kind), row)
+        path.textChanged.connect(self.sync_controls)
+        content.addLayout(row)
+        actions = QHBoxLayout()
+        relink = _button("Volver a vincular…", lambda: self._relink_destination(kind), actions)
+        remove = _button("Quitar", lambda: self._retire_destination(kind), actions)
+        index = _button("Indexar carpetas existentes", lambda: self._index_destination(kind), actions)
+        index.setToolTip("Indexa las imágenes que ya están en este destino.")
+        actions.addStretch()
+        content.addLayout(actions)
+        layout.addWidget(box)
+        return DestinationFields(path, status, pick, save, relink, remove, index)
+
     @property
     def sources(self):
         return tuple(row for row in self.rows if row.role == "source")
 
     @property
     def destination(self):
-        return next((row for row in self.rows if row.role == "destination"), None)
+        return self.destination_for(DIGITAL_ART)
+
+    @property
+    def destinations(self):
+        return tuple(row for row in self.rows if row.role == "destination")
+
+    def destination_for(self, kind):
+        return next((row for row in self.destinations if row.destination_type == kind), None)
 
     def busy(self):
         return self.editing or self.checking or bool(self.pool.activeThreadCount())
@@ -331,22 +356,23 @@ class LocationsPane(QWidget):
                         widget.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
                     item.setSelected(row.id in selected)
         self.legacy.setVisible(self.pending_list.count() > 0)
-        destination = self.destination
-        path = str(destination.path) if destination else ""
-        if path != self.saved_destination:
-            self.saved_destination = path
-            self.destination_path.setText(path)
-        if destination:
-            status = storage.STATUS[destination.status]
-            if destination.create_on_move:
-                status += " · Se creará con el primer movimiento autorizado."
-            elif destination.status != "available":
-                status += f" · {self.counts.get(destination.id, 0)} ocultas"
-            self.destination_status.setText(f"{path}  ·  {status}")
-            self.destination_status.setToolTip(destination.detail)
-        else:
-            self.destination_status.setText("Destino por configurar")
-            self.destination_status.setToolTip("")
+        for kind, fields in self.destination_fields.items():
+            destination = self.destination_for(kind)
+            path = str(destination.path) if destination else ""
+            if path != fields.saved:
+                fields.saved = path
+                fields.path.setText(path)
+            if destination:
+                status = storage.STATUS[destination.status]
+                if destination.create_on_move:
+                    status += " · Se creará con el primer movimiento autorizado."
+                elif destination.status != "available":
+                    status += f" · {self.counts.get(destination.id, 0)} ocultas"
+                fields.status.setText(f"{path}  ·  {status}")
+                fields.status.setToolTip(destination.detail)
+            else:
+                fields.status.setText("Destino por configurar")
+                fields.status.setToolTip("")
         self.sync_controls()
         if notify:
             self.changed.emit()
@@ -355,26 +381,29 @@ class LocationsPane(QWidget):
         can_edit = not self.closed and not self.editing and self.can_edit()
         sources = self.root_list.selectedItems()
         old = self.pending_list.currentItem()
-        destination = self.destination
-        for widget in (self.add_source, self.pick_destination, self.destination_path):
-            widget.setEnabled(can_edit)
-        self.save_destination.setEnabled(can_edit and bool(self.destination_path.text().strip()))
+        self.add_source.setEnabled(can_edit)
         self.relink_source.setEnabled(can_edit and len(sources) == 1)
         self.remove_source.setEnabled(can_edit and bool(sources))
-        self.relink_destination.setEnabled(can_edit and destination is not None)
-        self.remove_destination.setEnabled(can_edit and destination is not None)
-        self.import_destination.setEnabled(can_edit and destination is not None and destination.status == "available")
+        for kind, fields in self.destination_fields.items():
+            destination = self.destination_for(kind)
+            fields.pick.setEnabled(can_edit)
+            fields.path.setEnabled(can_edit)
+            fields.save.setEnabled(can_edit and bool(fields.path.text().strip()))
+            fields.relink.setEnabled(can_edit and destination is not None)
+            fields.remove.setEnabled(can_edit and destination is not None)
+            fields.index.setEnabled(can_edit and destination is not None and destination.status == "available")
         self.retry.setEnabled(not self.closed and not self.editing and not self.checking)
         self.history_button.setEnabled(can_edit)
         for button in (self.mark_source, self.mark_destination, self.mark_remove):
             button.setEnabled(can_edit and old is not None)
 
-    def _configure(self, role, paths, *, adding_source=False):
+    def _configure(self, role, paths, *, adding_source=False, destination_type=DIGITAL_ART):
         def work(conn):
             errors = []
             for path in paths:
                 try:
-                    storage.configure(conn, role, path, self.paths.data, adding_source=adding_source)
+                    storage.configure(conn, role, path, self.paths.data, adding_source=adding_source,
+                                      destination_type=destination_type)
                 except (OSError, ValueError) as error:
                     errors.append((path, str(error)))
             return storage.configured(conn), errors
@@ -415,21 +444,22 @@ class LocationsPane(QWidget):
         if paths:
             self._configure("source", paths, adding_source=True)
 
-    def _pick_destination(self):
-        if path := QFileDialog.getExistingDirectory(self, "Elegir carpeta de destino", self.destination_path.text()):
-            self.destination_path.setText(path)
+    def _pick_destination(self, kind=DIGITAL_ART):
+        field = self.destination_fields[kind].path
+        if path := QFileDialog.getExistingDirectory(self, f"Elegir destino {TYPE_LABELS[kind]}", field.text()):
+            field.setText(path)
 
-    def _confirm_target(self, path):
+    def _confirm_target(self, path, kind=DIGITAL_ART):
         return QMessageBox.question(
-            self, "Configurar destino", f"¿Usar esta carpeta raíz para futuras organizaciones?\n{path}",
+            self, "Configurar destino", f"¿Usar esta carpeta como destino de {TYPE_LABELS[kind]}?\n{path}",
             YES | NO, NO,
         ) == YES
 
-    def _save_destination(self):
-        if value := self.destination_path.text().strip().strip('"'):
+    def _save_destination(self, kind=DIGITAL_ART):
+        if value := self.destination_fields[kind].path.text().strip().strip('"'):
             path = Path(value)
-            if self._confirm_target(path):
-                self._configure("destination", (path,))
+            if self._confirm_target(path, kind):
+                self._configure("destination", (path,), destination_type=kind)
 
     def _classify(self, role):
         item = self.pending_list.currentItem()
@@ -479,17 +509,17 @@ class LocationsPane(QWidget):
         item = self.pending_list.currentItem()
         self._retire(item.data(USER) if item else None)
 
-    def _retire_destination(self):
-        self._retire(self.destination)
+    def _retire_destination(self, kind=DIGITAL_ART):
+        self._retire(self.destination_for(kind))
 
     def _relink_source(self):
         picked = self.root_list.selectedItems()
         if len(picked) == 1:
             self._relink(picked[0].data(USER))
 
-    def _relink_destination(self):
-        if self.destination:
-            self._relink(self.destination)
+    def _relink_destination(self, kind=DIGITAL_ART):
+        if location := self.destination_for(kind):
+            self._relink(location)
 
     def _relink(self, location):
         dialog = RelinkDialog(location.path, self)
@@ -552,6 +582,6 @@ class LocationsPane(QWidget):
 
         self._run(load, show)
 
-    def _index_destination(self):
-        if self.destination and self.destination.status == "available":
-            self.scan_destination.emit(self.destination.path)
+    def _index_destination(self, kind=DIGITAL_ART):
+        if (destination := self.destination_for(kind)) and destination.status == "available":
+            self.scan_destination.emit(destination.path)

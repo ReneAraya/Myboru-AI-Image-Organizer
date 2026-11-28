@@ -267,6 +267,7 @@ def assign_person(conn, face_id: int, person_id: int | None) -> None:
     with _write(conn):
         row = _face(conn, face_id)
         previous = row["person_id"]
+        conn.execute("DELETE FROM face_association_only WHERE face_id=?", (face_id,))
         if previous == person_id:
             return
         name = _person(conn, person_id) if person_id is not None else None

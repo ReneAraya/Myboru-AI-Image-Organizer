@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QTo
 from .background import submit
 from .database import IDENTITY_FIELDS, connect
 from .files import open_original, signature
+from .library_widgets import TILE_MIME
 from .raster import reduced_image
 
 
@@ -18,12 +19,14 @@ GROUPS = """
 WITH available AS (
     SELECT f.*,p.name FROM current_faces f JOIN images i ON i.id=f.image_id
     JOIN locations l ON l.id=i.location_id LEFT JOIN face_people p ON p.id=f.person_id
-    WHERE l.role='source' AND f.group_id IS NOT NULL
+    WHERE l.role='source' AND f.group_id IS NOT NULL AND i.image_type IN ('real_life','unclassified')
 ), cards AS (
     SELECT group_id AS card_id,count(DISTINCT image_id) AS photos,
            CASE WHEN count(DISTINCT person_id)=1 THEN min(name) END AS name,
-           min(id) FILTER(WHERE person_id IS NULL) AS face_id
-    FROM available GROUP BY group_id HAVING face_id IS NOT NULL
+           coalesce(min(id) FILTER(WHERE person_id IS NULL), min(id)) AS face_id,
+           count(*) FILTER(WHERE person_id IS NULL) AS pending
+    FROM available GROUP BY group_id
+    HAVING pending>0 OR count(DISTINCT person_id)=1
 )
 """
 PEOPLE = """
@@ -41,7 +44,7 @@ WITH photos AS (
 
 def cards(conn, groups, offset=0):
     query = GROUPS if groups else PEOPLE
-    order = "c.card_id DESC" if groups else "c.name COLLATE NOCASE,c.card_id"
+    order = "(c.pending>0) DESC,c.card_id DESC" if groups else "c.name COLLATE NOCASE,c.card_id"
     return conn.execute(
         query + f"""SELECT c.card_id,c.name,c.photos,f.x0,f.y0,f.x1,f.y1,i.*
                     FROM cards c JOIN current_faces f ON f.id=c.face_id JOIN images i ON i.id=f.image_id
@@ -80,18 +83,43 @@ def _portrait(row):
     return circle
 
 
+class PortraitButton(QToolButton):
+    dropped = Signal()
+
+    def __init__(self, drag_source=None):
+        super().__init__(checkable=True)
+        self.source = drag_source
+        self.setObjectName("personPortrait")
+        self.setAcceptDrops(drag_source is not None)
+
+    def accepts(self, event):
+        return (self.source is not None and event.source() is self.source
+                and event.mimeData().hasFormat(TILE_MIME) and bool(self.source.selected))
+
+    def dragEnterEvent(self, event):
+        if self.accepts(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if self.accepts(event):
+            event.acceptProposedAction()
+            self.dropped.emit()
+
+
 class PeopleStrip(QWidget):
     requested = Signal(object)
     review_requested = Signal(int)
+    dropped = Signal(int)
 
-    def __init__(self, database, pool, *, groups=False):
+    def __init__(self, database, pool, *, groups=False, drag_source=None):
         super().__init__()
         self.database, self.pool, self.groups = database, pool, groups
+        self.drag_source = drag_source
         self.offset = self.generation = 0
         self.enabled_scope = self.closed = False
         self.selected = None
         self.buttons = {}
-        title = "Grupos faciales pendientes" if groups else "Personas confirmadas"
+        title = "Grupos faciales" if groups else "Personas confirmadas"
         self.setAccessibleName(title)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -167,10 +195,11 @@ class PeopleStrip(QWidget):
         for row, portrait in records:
             key, photos = row["card_id"], row["photos"]
             name = row["name"]
-            title = (f"{name} · Grupo {key}" if name else f"Grupo {key}") if self.groups else name
-            detail = "Grupo pendiente de revisión\n" if self.groups else ""
+            title = name or f"Grupo {key}"
+            detail = f"Grupo {key} · Arrastra fotografías para revisar su asociación.\n" if self.groups else ""
             tooltip = f"{title}\n{detail}{photos} {'foto' if photos == 1 else 'fotos'}"
-            button = QToolButton(checkable=True)
+            button = PortraitButton(self.drag_source)
+            button.dropped.connect(lambda value=key: self.dropped.emit(value))
             button.setAccessibleName(tooltip.replace("\n", " · "))
             button.setToolTip(tooltip)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -178,7 +207,7 @@ class PeopleStrip(QWidget):
             button.setFixedWidth(114)
             button.setFixedHeight(100)
             short = button.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 102)
-            button.setText(f"{short}\n{photos} {'foto' if photos == 1 else 'fotos'}")
+            button.setText(short)
             if portrait is not None:
                 button.setIcon(QIcon(QPixmap.fromImage(portrait)))
             button.clicked.connect(lambda _, value=key: self.requested.emit(value))
