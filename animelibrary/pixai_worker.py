@@ -25,6 +25,7 @@ class BoundedAttention:
     def __init__(self, torch):
         self.torch = torch
         self.functional = torch.nn.functional
+        self.full_attention = True
 
     def __getattr__(self, name):
         return getattr(self.functional, name)
@@ -34,6 +35,17 @@ class BoundedAttention:
         attention = self.functional.scaled_dot_product_attention
         if query.shape[-2] <= 768:
             return attention(query, key, value)
+        if query.is_cuda and self.full_attention:
+            cuda = self.torch.backends.cuda
+            params = cuda.SDPAParams(query, key, value, None, 0.0, False, False)
+            if cuda.can_use_efficient_attention(params):
+                kernel = self.torch.nn.attention
+                try:
+                    # Pin the efficient kernel. Unblocked math attention would exceed the session's VRAM budget.
+                    with kernel.sdpa_kernel(kernel.SDPBackend.EFFICIENT_ATTENTION):
+                        return attention(query, key, value)
+                except RuntimeError:
+                    self.full_attention = False
         return self.torch.cat(
             [attention(block, key, value) for block in query.split(384, dim=-2)], dim=-2
         )

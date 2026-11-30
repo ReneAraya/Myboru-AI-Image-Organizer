@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,8 @@ from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
 from .analysis_store import activate_specialist, archive_specialist, record_labels
 from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
 from .database import IDENTITY_FIELDS
+from .duplicates import content_digest
+from .files import open_original, signature
 from .image_types import TYPE_TAG_KEYS
 from .indexer import ScanCancelled, ScanControl
 from .locations import ACTIVE_IMAGES
@@ -22,6 +25,7 @@ from .type_jobs import count_candidates, save_type_result
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
 SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
+MAX_DUPLICATE_RESULTS = 32
 
 ART_LOCATION = """i.present = 1 AND i.sha256 IS NOT NULL AND i.location_detached=0
 AND (i.location_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM location_configuration WHERE imported=1))
@@ -108,6 +112,8 @@ class InferenceJob:
                 )"""
         self.device = ""
         self.inference_seconds = 0.0
+        self.duplicate_hits = 0
+        self.duplicate_results = OrderedDict()
         self.pending_types = 0
 
     def _start(self, resume: bool) -> sqlite3.Row | None:
@@ -157,10 +163,41 @@ class InferenceJob:
 
     def _rows(self, last_id: int, max_id: int):
         return self.conn.execute(
-            f"""SELECT i.* FROM images i WHERE i.id > ? AND i.id <= ? AND {self.pending}
+            f"""SELECT i.*, EXISTS (
+                    SELECT 1 FROM images copy WHERE copy.present=1
+                       AND copy.sha256 IS NOT NULL AND copy.sha256=i.sha256
+                       AND copy.size=i.size AND copy.id!=i.id
+                ) AS exact_copy
+                FROM images i WHERE i.id > ? AND i.id <= ? AND {self.pending}
                 ORDER BY i.id LIMIT ?""",
             (last_id, max_id, *self.pending_args, self.batch),
         ).fetchall()
+
+    def _predict(self, row, model):
+        path = Path(row["path"])
+        expected = tuple(row[field] for field in IDENTITY_FIELDS)
+        if not row["exact_copy"]:
+            return model.predict(path, expected)
+        # Each physical copy must match the indexed bytes, including the first one
+        # whose prediction enters the cache. Keep the Windows handle read-locked.
+        with open_original(path, locked=True) as (stream, record):
+            if (signature(record) != expected or
+                    content_digest(stream, self.control.check_cancel, record.size) != row["sha256"]):
+                raise OSError("El archivo cambió. Escanea la carpeta antes de volver a etiquetarlo.")
+            self.control.check_cancel()
+            key = (model.device, row["sha256"])
+            cached = self.duplicate_results.get(key)
+            if cached is not None:
+                self.duplicate_results.move_to_end(key)
+                self.duplicate_hits += 1
+                return cached
+            labels, uncertain = model.predict(path, expected)
+            key = (model.device, row["sha256"])
+            self.duplicate_results[key] = labels, uncertain
+            self.duplicate_results.move_to_end(key)
+            if len(self.duplicate_results) > MAX_DUPLICATE_RESULTS:
+                self.duplicate_results.popitem(last=False)
+            return labels, uncertain
 
     def _save_labels(self, image_id, labels):
         for label in labels:
@@ -288,11 +325,9 @@ class InferenceJob:
                     check()
                     started = perf_counter()
                     try:
-                        labels, uncertain = model.predict(
-                            Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS)
-                        )
+                        labels, uncertain = self._predict(row, model)
                         results.append(Result(row, labels, uncertain))
-                    except ModelUnavailable:
+                    except (ModelUnavailable, ScanCancelled):
                         raise
                     except Exception as error:
                         results.append(Result(row, [], True, str(error) or type(error).__name__))
@@ -317,8 +352,11 @@ class InferenceJob:
             self._status("interrupted")
             raise
         finally:
+            self.duplicate_results.clear()
             if model is not None and hasattr(model, "close"):
                 model.close()
+            if self.duplicate_hits:
+                self.log(f"Etiquetas reutilizadas para {self.duplicate_hits} copias exactas verificadas.")
 
 
 def latest_session(conn: sqlite3.Connection, source: str = AI_SOURCE):

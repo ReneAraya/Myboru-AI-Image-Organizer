@@ -107,6 +107,49 @@ class AiTests(unittest.TestCase):
         self.assertEqual(calls[4:], ["1.png", "4.png"])
         self.assertEqual(latest_session(self.conn)["total"], 2)
 
+    def test_specialist_reuses_only_verified_exact_copies(self):
+        source = self.paths.project_root / "origen"
+        source.mkdir()
+        paths = {name: source / f"{name}.bmp" for name in ("a", "b", "c")}
+        with Image.new("RGB", (12, 12), "blue") as image:
+            image.save(paths["a"])
+        paths["b"].write_bytes(paths["a"].read_bytes())
+        with Image.new("RGB", (12, 12), "red") as image:
+            image.save(paths["c"])
+        originals = {key: file.read_bytes() for key, file in paths.items()}
+        storage.configure(self.conn, "source", source, self.paths.data)
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run((source,))
+        rows = {row["name"]: row for row in self.conn.execute("SELECT id,name,sha256 FROM images")}
+        set_image_type(self.conn, tuple(row["id"] for row in rows.values()), DIGITAL_ART)
+        edit_label(self.conn, rows["b.bmp"]["id"], "visual", "manual")
+        with self.conn:
+            self.conn.execute("UPDATE images SET sha256=? WHERE id=?", (rows["a.bmp"]["sha256"], rows["c.bmp"]["id"]))
+        calls, progress, logs = [], [], []
+
+        class Model:
+            device = "CPU"
+
+            def __init__(self, *_):
+                pass
+
+            def predict(self, path, expected):
+                if signature(quick_record(path)) != expected:
+                    raise AssertionError("El motor recibió una firma distinta de la indexada")
+                calls.append(path.name)
+                return [TagSuggestion("visual", "azul", AI_SOURCE, .9)], False
+
+        options = AiOptions(batch=2)
+        job = InferenceJob(self.conn, options, Bundle(self.paths.models, "synthetic"),
+                           ScanControl(), progress.append, logs.append, Model)
+        job.run()
+        self.assertEqual(calls, ["a.bmp"])
+        self.assertEqual((progress[-1].status, progress[-1].processed, progress[-1].errors), ("complete", 3, 1))
+        self.assertEqual(job.duplicate_hits, 1)
+        self.assertTrue(any("copias exactas verificadas" in message for message in logs))
+        self.assertEqual({label.name for label in labels_for(self.conn, rows["b.bmp"]["id"])}, {"azul", "manual"})
+        self.assertFalse(labels_for(self.conn, rows["c.bmp"]["id"]))
+        self.assertEqual({key: file.read_bytes() for key, file in paths.items()}, originals)
+
     @unittest.skipUnless(find_spec("onnxruntime"), "Dependencias opcionales de IA")
     def test_import_and_cpu_runtime_with_a_tiny_local_onnx_fixture(self):
         original = self.paths.project_root / "entradas"

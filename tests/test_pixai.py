@@ -1,7 +1,9 @@
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from animelibrary import locations as storage
 from animelibrary.ai_jobs import InferenceJob, RATING_SESSION, latest_session
@@ -13,7 +15,7 @@ from animelibrary.files import path_key
 from animelibrary.indexer import ScanControl
 from animelibrary.library import Query, page
 from animelibrary.pixai_assets import import_pixai, official_assets
-from animelibrary.pixai_worker import interpret
+from animelibrary.pixai_worker import BoundedAttention, interpret
 from animelibrary.tag_store import (
     AI_SOURCE, PIXAI_SOURCE, confirm_label, labels_for, remove_label, resolve_tag,
 )
@@ -32,6 +34,36 @@ class PixaiTests(unittest.TestCase):
     def open_database(self):
         initialize(self.paths.database)
         return self.enterContext(closing(connect(self.paths.database)))
+
+    def test_pixai_full_attention_requires_cuda_and_retains_bounded_fallback(self):
+        queries = Mock(shape=(1, 16, 5184, 64), is_cuda=True)
+        queries.split.return_value = ("first", "second")
+        forward = Mock(return_value="full")
+        backend = SimpleNamespace(SDPAParams=Mock(return_value="params"),
+                                  can_use_efficient_attention=Mock(return_value=True))
+        kernel = SimpleNamespace(sdpa_kernel=Mock(side_effect=lambda _: nullcontext()),
+                                 SDPBackend=SimpleNamespace(EFFICIENT_ATTENTION="efficient"))
+        torch = SimpleNamespace(
+            nn=SimpleNamespace(functional=SimpleNamespace(scaled_dot_product_attention=forward), attention=kernel),
+            backends=SimpleNamespace(cuda=backend), cat=Mock(return_value="slices"),
+        )
+        key, value = object(), object()
+        bounded = BoundedAttention(torch)
+        self.assertEqual(bounded.scaled_dot_product_attention(queries, key, value), "full")
+        kernel.sdpa_kernel.assert_called_once_with("efficient")
+        queries.split.assert_not_called()
+
+        forward.side_effect = [RuntimeError("CUDA no disponible"), 1, 2, 3, 4]
+        self.assertEqual(bounded.scaled_dot_product_attention(queries, key, value), "slices")
+        self.assertEqual(bounded.scaled_dot_product_attention(queries, key, value), "slices")
+        self.assertEqual(kernel.sdpa_kernel.call_count, 2)
+        queries.split.assert_called_with(384, dim=-2)
+
+        kernel.sdpa_kernel.reset_mock()
+        forward.side_effect = [1, 2]
+        queries.is_cuda = False
+        self.assertEqual(BoundedAttention(torch).scaled_dot_product_attention(queries, key, value), "slices")
+        kernel.sdpa_kernel.assert_not_called()
 
     def test_stage_two_migration_preserves_legacy_catalog_and_foreign_keys(self):
         module = PROJECT_ROOT / "animelibrary"
