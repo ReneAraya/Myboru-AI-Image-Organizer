@@ -210,8 +210,20 @@ class SiglipModel:
         self.processor = SiglipProcessor(SiglipImageProcessorFast(**image_config), tokenizer)
         config = SiglipConfig.from_json_file(assets["config.json"])
         config._attn_implementation = "sdpa"
-        with torch.device("cpu"):
+        # The verified checkpoint replaces every persistent tensor. Construct only
+        # their metadata so random CPU weights are never allocated and initialized.
+        with torch.device("meta"):
             self.model = TransformersSiglipModel(config)
+        # Transformers computes these non-persistent position buffers rather than storing them.
+        for embedding in (self.model.text_model.embeddings, self.model.vision_model.embeddings):
+            positions = embedding.position_ids
+            embedding.position_ids = torch.arange(
+                positions.shape[-1], dtype=positions.dtype, device="cpu"
+            ).expand(positions.shape)
+        if any(buffer.is_meta for buffer in self.model.buffers()):
+            # Preserve compatibility if a runtime introduces another non-persistent buffer.
+            with torch.device("cpu"):
+                self.model = TransformersSiglipModel(config)
         self.model.load_state_dict(load_file(assets["model.safetensors"], device="cpu"), strict=True, assign=True)
         self.model.eval()
         self.text = self.general_text = self.drawing_text = None

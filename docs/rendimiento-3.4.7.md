@@ -24,13 +24,33 @@ En el perfil ampliado de 12 imágenes, PixAI pasó 17,46 s esperando que termina
 
 Con 12 imágenes distintas, PixAI tardó 20,08 → 19,89 s en inferencia, con las mismas etiquetas, confianzas e incertidumbre almacenada. En un catálogo de 12 archivos con copias exactas, la fase PixAI pasó de 6,92 a 1,76 s y el plan completo de 32,15 a 25,14 s. Coincidieron las clasificaciones y etiquetas de los 12 archivos, con cero errores. Una segunda visita reutilizó el catálogo vigente sin abrir modelos. Una interrupción real tras guardar el primer resultado de PixAI también reanudó y terminó con cero errores.
 
+## Bloque 2 · Carga de SigLIP 2
+
+Se construye la arquitectura sin poblar pesos aleatorios en RAM. Se reconstruyen los índices posicionales no persistentes y se cargan directamente todos los tensores del archivo local verificado. Se conserva la carga estricta, FP32, el modo de evaluación y la misma ejecución de inferencia.
+
+| Medida de arranque en proceso nuevo | Respaldo → Myboru 3.4.7 |
+| --- | ---: |
+| Carga en CUDA | 14,92 → 8,28 s |
+| Pico de RAM con CUDA | 2.907 → 2.222 MiB |
+| VRAM reservada con CUDA | 1.788 → 1.788 MiB |
+| Carga en CPU | 13,10 → 10,34 s |
+| Pico de RAM con CPU | 2.134 → 1.609 MiB |
+
+La comparación usa seis imágenes por dispositivo y una pasada adicional de etiquetas generales. Coincidieron exactamente los logits, el tipo, la categoría y las puntuaciones generales dentro de cada dispositivo. El consumo se mide por proceso. Los tiempos de arranque dependen del dispositivo, del caché de lectura y de la carga concurrente.
+
+Con ambos bloques, el plan completo con PixAI y 12 archivos con copias pasó de 32,15 a 23,14 s. El plan con WD y nueve archivos pasó de 19,02 a 14,48 s. En ambos se conservaron las clasificaciones y etiquetas finales, con cero errores. Los 67 casos automatizados cubrieron indexación, SQLite, clasificación, especialistas, cancelación y rostros. La prueba offline en Solo CPU también completó una imagen con PixAI (29,33 s de inferencia) y tres con WD (4,79 s).
+
 ## Reproducción
 
 ```powershell
+New-Item -ItemType Directory -Force -Path temp | Out-Null
 git archive --format=zip --output=temp/myboru-3461.zip v3.4.6.1-myboru-backup
 .\.venv\Scripts\python.exe -B -m zipfile -e temp/myboru-3461.zip temp/myboru-3461
 .\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py pixai --count 12 --code temp/myboru-3461
 .\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py pixai --count 12
+.\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py siglip --count 6 --code temp/myboru-3461
+.\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py siglip --count 6
+.\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py catalog --source pixai-v1.0 --count 12 --copies --code temp/myboru-3461
 .\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py catalog --source pixai-v1.0 --count 12 --copies
 .\.venv\Scripts\python.exe -B tests\benchmark_analysis_models.py catalog --source pixai-v1.0 --count 9 --copies --interrupt
 ```
