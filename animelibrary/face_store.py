@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from pathlib import Path
 
+from .analysis_timing import FACES, span
 from .database import IDENTITY_FIELDS
 from .face_engine import Face, decode_embedding, overlapping_boxes, similarity
 from .face_matching import POLICY, search_buckets
@@ -199,9 +200,10 @@ def save_run(conn, target: FaceTarget, model, device: str, faces: tuple[Face, ..
             if any(overlapping_boxes(face.box, tuple(row)) for row in manual):
                 continue
             comparison = perf_counter()
-            vector = decode_embedding(face.embedding)
-            match = people.match(face, target.digest, used_people, check_cancel)
-            group, evidence = (None, ()) if match else _proposal(conn, target, model, vector, check_cancel)
+            with span("match", FACES):
+                vector = decode_embedding(face.embedding)
+                match = people.match(face, target.digest, used_people, check_cancel)
+                group, evidence = (None, ()) if match else _proposal(conn, target, model, vector, check_cancel)
             comparison_ms += (perf_counter() - comparison) * 1000
             face_id = conn.execute(
                 """INSERT INTO face_instances(run_id,ordinal,x0,y0,x1,y1,confidence,embedding,group_id,review,pixels)

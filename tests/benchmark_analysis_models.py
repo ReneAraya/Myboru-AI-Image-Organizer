@@ -5,8 +5,10 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import ExitStack, closing, contextmanager, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
@@ -241,15 +243,55 @@ def run_catalog(paths, images, clock, stack, device, source, interrupt):
                WHERE image_id=? ORDER BY kind,name,source""", (row["id"],)
         ))
         output[row["name"]] = {"type": row["image_type"], "labels": tags}
+    timing = getattr(first, "timing", None)
     return {"model_seconds": dict(first.model_times), "status": first.status, "errors": first.errors,
             "reused_status": reused.status, "sql_statements": statements, "progress_events": callbacks,
-            "cancelled_after": cancelled_after,
+            "cancelled_after": cancelled_after, "timing": asdict(timing) if timing else None,
             "results": output}
+
+
+def run_overhead(paths, images, device):
+    from animelibrary.analysis_timing import AnalysisTiming
+    from animelibrary.files import quick_record, signature
+    from animelibrary.siglip import SiglipModel
+    from animelibrary.siglip_assets import installed_siglip
+
+    model = SiglipModel(installed_siglip(paths), device)
+    stamps = tuple(signature(quick_record(image)) for image in images)
+
+    def evaluate(measure):
+        trace = AnalysisTiming() if measure else None
+        started = perf_counter()
+        with trace.activate() if trace is not None else nullcontext():
+            decisions = [model.analyze(image, stamp, classify=True, tag_real=True)
+                         for image, stamp in zip(images, stamps, strict=True)]
+        snapshot = trace.snapshot() if trace is not None else None
+        return perf_counter() - started, decisions, snapshot
+
+    try:
+        evaluate(False)
+        timings = {False: [], True: []}
+        for first in (False, True, False, True, False):
+            a, b = evaluate(first), evaluate(not first)
+            if a[1] != b[1]:
+                raise RuntimeError("La instrumentación alteró el resultado.")
+            timings[first].append(a[0])
+            timings[not first].append(b[0])
+            measured = (a if first else b)[2]
+            if sum(value for _, _, value in measured.stages) != measured.total_ns:
+                raise RuntimeError("El reparto de tiempos no coincide con el total.")
+        plain, profiled = median(timings[False]), median(timings[True])
+        return {"device": model.device, "images_per_pass": len(images), "pairs": len(timings[True]),
+                "plain_ms_per_image": plain * 1000 / len(images),
+                "measured_ms_per_image": profiled * 1000 / len(images),
+                "delta_pct": 100 * (profiled - plain) / plain}
+    finally:
+        model.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("siglip", "pixai", "wd", "faces", "catalog"))
+    parser.add_argument("mode", choices=("siglip", "pixai", "wd", "faces", "catalog", "overhead"))
     parser.add_argument("--device", choices=("auto", "cpu"), default="auto")
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--copies", action="store_true")
@@ -290,6 +332,8 @@ def main():
                     (str(root), os.environ["PYTHONPATH"]) if os.environ.get("PYTHONPATH") else (str(root),)
                 )
                 report = run_catalog(paths, images, clock, stack, args.device, args.source, args.interrupt)
+            elif args.mode == "overhead":
+                report = run_overhead(paths, images, args.device)
             else:
                 backend, vram, results = run_model(args.mode, args.device, paths, images, clock, stack)
                 report = {"device": backend, "peak_vram_mib": vram, "results": results}

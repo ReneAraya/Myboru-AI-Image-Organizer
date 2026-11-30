@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from .ai_jobs import InferenceJob
 from .ai_model import ModelUnavailable
 from .analysis_store import GENERAL_KEY, activate_specialist, save_general_labels
+from .analysis_timing import AnalysisReport, SIGLIP, count as note_count, device_used, loading, span, timed
 from .database import IDENTITY_FIELDS
 from .general_labels import SOURCE as GENERAL_SOURCE
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
@@ -78,6 +79,8 @@ class AnalysisProgress:
     work: tuple[str, ...] = ()
     steps: tuple[str, ...] = ()
     model_times: tuple[tuple[str, float], ...] = ()
+    timing: AnalysisReport | None = None
+    emitted_ns: int = 0
 
 
 class AnalysisJob:
@@ -103,6 +106,7 @@ class AnalysisJob:
         self.table = INFERENCE_TABLES[options.model]
         self.key = bundle.key(options) if bundle is not None else None
 
+    @timed("sqlite_write")
     def prepare(self):
         self.conn.execute("""CREATE TEMP TABLE IF NOT EXISTS analysis_scope (
             id INTEGER PRIMARY KEY, digest BLOB NOT NULL, need_type INTEGER NOT NULL,
@@ -179,17 +183,15 @@ class AnalysisJob:
     def _siglip(self):
         scope = "FROM analysis_scope s JOIN images i ON i.id=s.id AND i.sha256=s.digest"
         where = f"WHERE {IN_SCOPE} AND (s.need_type OR (s.need_general AND i.image_type='real_life'))"
-        total, types, labels = self.conn.execute(
-            f"SELECT count(*),max(s.need_type),max(s.need_general) {scope} {where}"
-        ).fetchone()
+        with span("sqlite_read"):
+            total, types, labels = self.conn.execute(
+                f"SELECT count(*),max(s.need_type),max(s.need_general) {scope} {where}"
+            ).fetchone()
         work = tuple(name for name, needed in (("type", types), ("labels", labels)) if needed)
         self._update(phase_total=total, work=work)
         model, cursor, last_report, last_fallback = None, 0, 0.0, ""
         try:
-            while rows := self.conn.execute(
-                f"SELECT i.*,s.need_type,s.need_general {scope} {where} AND i.id>? ORDER BY i.id LIMIT 64",
-                (cursor,),
-            ).fetchall():
+            while rows := self._visual_rows(scope, where, cursor):
                 for row in rows:
                     if self.global_retry and self.progress.processed % self.retry_limit == 0:
                         processed = self.progress.processed
@@ -197,7 +199,9 @@ class AnalysisJob:
                                      batch_total=min(self.retry_limit, total - processed))
                     self._checkpoint()
                     if model is None:
-                        model = self.make_siglip()
+                        with loading(SIGLIP):
+                            model = self.make_siglip()
+                        device_used(SIGLIP, model.device)
                     self._score(row, model)
                     cursor = row["id"]
                     if model.fallback and model.fallback != last_fallback:
@@ -208,7 +212,15 @@ class AnalysisJob:
                         last_report = monotonic()
         finally:
             if model is not None:
-                model.close()
+                with span("cleanup", SIGLIP):
+                    model.close()
+
+    @timed("sqlite_read")
+    def _visual_rows(self, scope, where, cursor):
+        return self.conn.execute(
+            f"SELECT i.*,s.need_type,s.need_general {scope} {where} AND i.id>? ORDER BY i.id LIMIT 64",
+            (cursor,),
+        ).fetchall()
 
     def _score(self, row, model):
         decision, label_count, error = None, None, None
@@ -216,10 +228,14 @@ class AnalysisJob:
         try:
             start = perf_counter()
             try:
-                decision, scores = model.analyze(
-                    Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS),
-                    classify=bool(row["need_type"]), tag_real=bool(row["need_general"]),
-                )
+                note_count(SIGLIP, "attempted")
+                with span("inference", SIGLIP):
+                    decision, scores = model.analyze(
+                        Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS),
+                        classify=bool(row["need_type"]), tag_real=bool(row["need_general"]),
+                    )
+                note_count(SIGLIP, "images")
+                device_used(SIGLIP, model.device)
             finally:
                 self.model_times["SigLIP 2"] = self.model_times.get("SigLIP 2", 0.0) + perf_counter() - start
             if decision is not None and decision.image_type == UNCLASSIFIED:
@@ -228,7 +244,7 @@ class AnalysisJob:
                     raise ValueError("La nueva evaluación es inconclusa. Se conservan el tipo y las etiquetas anteriores.")
             needs_specialist = (self.force_type and self.force_labels and self.art_enabled and decision is not None
                                 and decision.image_type == DIGITAL_ART and row["image_type"] == REAL_LIFE)
-            with self.conn:
+            with span("sqlite_write"), self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
                 if needs_specialist:
                     # A photo's prior results stay visible until the specialist has succeeded.
@@ -248,10 +264,13 @@ class AnalysisJob:
             error = str(exc) or type(exc).__name__
             typed, label_count = False, None
             if row["need_type"] and decision is None:
-                save_type_result(self.conn, row, None, error, model.device)
+                with span("sqlite_write"):
+                    save_type_result(self.conn, row, None, error, model.device)
             self.log(f'{row["name"]} · {error}')
-        with self.conn:
+        with span("sqlite_write"), self.conn:
             self.conn.execute("UPDATE analysis_scope SET handled=1,failed=? WHERE id=?", (bool(error), row["id"]))
+        note_count(SIGLIP, "typed", int(typed))
+        note_count(SIGLIP, "general", int(label_count is not None))
         self.progress = replace(
             self.progress, processed=self.progress.processed + 1,
             typed=self.progress.typed + typed, general=self.progress.general + (label_count is not None),
@@ -261,6 +280,7 @@ class AnalysisJob:
             general_labels=self.progress.general_labels + (label_count or 0), errors=self.progress.errors + bool(error),
         )
 
+    @timed("sqlite_write")
     def _reuse_specialist(self):
         count, cursor = 0, 0
         while rows := self.conn.execute(f"""SELECT i.id,i.sha256
@@ -275,11 +295,13 @@ class AnalysisJob:
             with self.conn:
                 for row in rows:
                     activate_specialist(self.conn, row["id"], row["sha256"], self.options.model)
-                rebuild_reviews(self.conn, [row["id"] for row in rows])
+                with span("reviews", MODEL_NAMES[self.options.model]):
+                    rebuild_reviews(self.conn, [row["id"] for row in rows])
                 self.conn.executemany("UPDATE analysis_scope SET handled=1 WHERE id=?", ((row["id"],) for row in rows))
             count += len(rows)
             cursor = rows[-1]["id"]
             self._update(reused=count)
+        return count
 
     def _specialist(self):
         if not self.run_labels or not self.art_enabled or self.retry_limit is not None:
@@ -292,12 +314,13 @@ class AnalysisJob:
             if count:
                 self.log(f"Instala {MODEL_NAMES[self.options.model]} en Modelos locales para etiquetar {count} imágenes.")
                 self._update(pending_art=count)
+                note_count(MODEL_NAMES[self.options.model], "pending", count)
                 return "partial"
             return "complete"
 
         self._update(phase="specialist", processed=0, phase_total=0, work=("labels",))
         if not self.force_labels:
-            self._reuse_specialist()
+            note_count(MODEL_NAMES[self.options.model], "reused", self._reuse_specialist())
         initial_errors = self.progress.errors
 
         def report(update):
@@ -333,8 +356,9 @@ class AnalysisJob:
             self.control.check_cancel()
         except ScanCancelled:
             status = "cancelled"
-        processed, review = self.conn.execute("""SELECT count(*),count(*) FILTER (
-                WHERE i.image_type='unclassified' AND s.failed=0
-            ) FROM analysis_scope s JOIN images i ON i.id=s.id AND i.sha256=s.digest WHERE s.handled=1""").fetchone()
+        with span("sqlite_read"):
+            processed, review = self.conn.execute("""SELECT count(*),count(*) FILTER (
+                    WHERE i.image_type='unclassified' AND s.failed=0
+                ) FROM analysis_scope s JOIN images i ON i.id=s.id AND i.sha256=s.digest WHERE s.handled=1""").fetchone()
         self._update(status=status, phase="done", phase_total=total, processed=processed, review=review)
         return self.progress

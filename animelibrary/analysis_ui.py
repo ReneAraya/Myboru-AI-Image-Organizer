@@ -1,16 +1,19 @@
-from contextlib import closing
+from contextlib import ExitStack
+from dataclasses import replace
 from threading import Event
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QIODevice, QSaveFile, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPlainTextEdit,
+    QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .ai_model import ModelUnavailable, load_options
 from .analysis_jobs import AnalysisProgress
 from .analysis_plan import AnalysisPlan, initial_steps, run_plan
+from .analysis_report import ProgressMeasurements, format_report
+from .analysis_timing import AnalysisTiming, ram_peak, span
 from .analysis_steps import AnalysisSteps
 from .operation_banners import show_details
 from .database import connect
@@ -35,6 +38,8 @@ class AnalysisWorker(QThread):
         self.approved = False
         self.control = ScanControl()
         self.completed = False
+        self.queued_ns = perf_counter_ns()
+        self.latest_progress = AnalysisProgress(0)
 
     def confirm(self, approved):
         self.approved = approved
@@ -57,27 +62,48 @@ class AnalysisWorker(QThread):
             raise ModelUnavailable("Instala SigLIP 2 en Configuración → Modelos locales.")
         return SiglipModel(folder, self.device)
 
+    def _publish(self, state):
+        self.latest_progress = state
+        self.progress.emit(replace(state, emitted_ns=perf_counter_ns()))
+
     def run(self):
-        try:
-            options = load_options(self.paths)
-            bundle = None
-            if self.art_enabled and self.plan.run_labels:
-                try:
-                    bundle = model_bundle(self.paths, options.model)
-                except (OSError, ValueError, ModelUnavailable) as error:
-                    self.message.emit(str(error))
-            with closing(connect(self.paths.database)) as conn:
-                result = run_plan(
-                    conn, self.paths, self.plan, self.control, self.progress.emit, self.message.emit, self._confirm,
-                    options=options, bundle=bundle, make_siglip=self._make_siglip, make_specialist=open_model,
-                    art_enabled=self.art_enabled, prefer_cuda=self.prefer_cuda,
-                )
-            self.completed = result.status == "complete"
-            self.progress.emit(result)
-        except ScanCancelled:
-            self.progress.emit(AnalysisProgress(0, phase="done", status="cancelled"))
-        except Exception as error:
-            self.failed.emit(str(error) or type(error).__name__)
+        trace = AnalysisTiming(queued_ns=self.queued_ns)
+        failure = None
+        with trace.activate():
+            try:
+                with ExitStack() as resources:
+                    with span("setup"):
+                        options = load_options(self.paths)
+                        bundle = None
+                        if self.art_enabled and self.plan.run_labels:
+                            try:
+                                bundle = model_bundle(self.paths, options.model)
+                            except (OSError, ValueError, ModelUnavailable) as error:
+                                self.message.emit(str(error))
+                        conn = connect(self.paths.database)
+
+                    def close_catalog():
+                        with span("cleanup"):
+                            conn.close()
+
+                    resources.callback(close_catalog)
+                    result = run_plan(
+                        conn, self.paths, self.plan, self.control, self._publish, self.message.emit, self._confirm,
+                        options=options, bundle=bundle, make_siglip=self._make_siglip, make_specialist=open_model,
+                        art_enabled=self.art_enabled, prefer_cuda=self.prefer_cuda,
+                    )
+            except ScanCancelled:
+                result = replace(self.latest_progress, phase="done", status="cancelled")
+            except Exception as error:
+                failure = str(error) or type(error).__name__
+                trace.counts["", "errors"] += 1
+                result = replace(self.latest_progress, phase="done", status="partial",
+                                 errors=self.latest_progress.errors + 1)
+        trace.peak("RAM proceso · Myboru", ram_peak())
+        self.completed = result.status == "complete"
+        self._publish(replace(result, timing=trace.snapshot()))
+        if failure is not None:
+            self.failed.emit(failure)
 
 
 class AnalysisPane(QWidget):
@@ -89,6 +115,7 @@ class AnalysisPane(QWidget):
         self.paths, self.settings, self.can_start, self.selected_ids = paths, settings, can_start, selected_ids
         self.art_enabled, self.device, self.faces, self.banners = art_enabled, device, faces, banners
         self.worker = self.progress = self.started = None
+        self.gui_timing = ProgressMeasurements()
         self.seconds = 0.0
         self.closing = self.cancelling = False
         self.timer = QTimer(self, interval=1000)
@@ -140,7 +167,9 @@ class AnalysisPane(QWidget):
         self.cancel = QPushButton("Cancelar", clicked=self._cancel)
         self.technical = QPushButton("Resumen técnico…", clicked=self._technical_report)
         self.technical.setEnabled(False)
-        self._row(layout, (self.pause, self.resume, self.cancel, self.technical))
+        self.save_report = QPushButton("Guardar informe…", clicked=self._save_technical_report)
+        self.save_report.setEnabled(False)
+        self._row(layout, (self.pause, self.resume, self.cancel, self.technical, self.save_report))
         self.status = QLabel(wordWrap=True)
         self.status.setObjectName("statusText")
         layout.addWidget(self.status)
@@ -153,6 +182,9 @@ class AnalysisPane(QWidget):
         self.log.setMaximumBlockCount(300)
         self.log.setPlaceholderText("Avisos y errores de imágenes.")
         self.log.setMinimumHeight(90)
+        self.show_log = QCheckBox("Mostrar registro", checked=True)
+        self.show_log.toggled.connect(self.log.setVisible)
+        layout.addWidget(self.show_log, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.log, 1)
 
         self.settings.changed.connect(self.refresh_models)
@@ -248,7 +280,9 @@ class AnalysisPane(QWidget):
 
     def _start_worker(self, plan):
         self.progress, self.seconds = None, 0.0
+        self.gui_timing = ProgressMeasurements()
         self.technical.setEnabled(False)
+        self.save_report.setEnabled(False)
         self.cancelling = False
         self.started = None if plan.needs_confirmation else monotonic()
         if self.started is not None:
@@ -262,7 +296,7 @@ class AnalysisPane(QWidget):
                                 self.faces.device.currentData(), self)
         self.worker = worker
         worker.progress.connect(self._progress)
-        worker.message.connect(self.log.appendPlainText)
+        worker.message.connect(self._append_log)
         worker.failed.connect(self._failed)
         worker.confirmation_requested.connect(self._confirm_plan)
         worker.finished.connect(self._finished)
@@ -322,7 +356,21 @@ class AnalysisPane(QWidget):
         elapsed_text = f"{hours:02}:{minutes:02}:{seconds:02}"
         self.bar.setFormat(f"{processed} / {total} · {elapsed_text}" if total else elapsed_text)
 
+    def _append_log(self, message):
+        started = perf_counter_ns()
+        self.log.appendPlainText(message)
+        self.gui_timing.log_events += 1
+        self.gui_timing.log_ns += perf_counter_ns() - started
+
     def _progress(self, progress):
+        arrived = perf_counter_ns()
+        self._apply_progress(progress)
+        self.gui_timing.observe(progress.emitted_ns, arrived, perf_counter_ns())
+        if progress.phase == "done" and progress.timing is not None:
+            self.save_report.setEnabled(True)
+            self.log.appendPlainText("\n" + self._report_text())
+
+    def _apply_progress(self, progress):
         self.progress = progress
         self.steps.update_steps(progress.steps or self.steps.current, progress.status)
         if progress.status == "running" and self.started is None:
@@ -360,14 +408,16 @@ class AnalysisPane(QWidget):
                                      count=progress.processed if progress.phase_total else None,
                                      total=progress.phase_total, pause=self.worker.control.resume if paused else self.worker.control.pause,
                                      cancel=self._cancel)
+        if progress.phase == "done" and progress.timing is not None:
+            message += f" · {progress.timing.total_ns / 1_000_000_000:.2f} s totales"
         self.status.setText(message)
         self._show_bar()
         self._buttons()
 
-    def _technical_report(self):
+    def _report_text(self):
         progress = self.progress
-        if progress is None:
-            return
+        if progress.timing is not None:
+            return format_report(progress.timing, progress.status, self.gui_timing)
         counts = (f"Imágenes indexadas {progress.indexed} · Tipos evaluados {progress.typed} · "
                   f"Etiquetas generales {progress.general_labels} · Especialista {progress.specialized} · "
                   f"Imágenes con análisis facial {progress.facial} · Errores {progress.errors}")
@@ -375,7 +425,24 @@ class AnalysisPane(QWidget):
         text = f"{counts}\nTiempo activo de la operación {self.seconds:.2f} s"
         if timings:
             text += "\n\nTiempo por modelo\n" + timings
-        show_details(self, "Resumen técnico del análisis", text)
+        return text
+
+    def _technical_report(self):
+        if self.progress is not None:
+            show_details(self, "Resumen técnico del análisis", self._report_text())
+
+    def _save_technical_report(self):
+        if self.progress is None or self.progress.timing is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Guardar informe de análisis", "myboru-analisis.txt",
+                                             "Informe de texto (*.txt)")
+        if not path:
+            return
+        payload = (self._report_text() + "\n").encode("utf-8")
+        file = QSaveFile(path)
+        if (not file.open(QIODevice.OpenModeFlag.WriteOnly) or file.write(payload) != len(payload)
+                or not file.commit()):
+            QMessageBox.warning(self, "Informe de análisis", "No se pudo guardar el informe.")
 
     def _notice(self, title, message):
         self.banners.problem("analysis", title, message,

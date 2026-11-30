@@ -1,6 +1,7 @@
 """Local zero-shot image-type scoring; logits are not calibrated probabilities."""
 
 import json
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from PIL import ImageOps
 
 from .ai_model import ModelUnavailable
+from .analysis_timing import SIGLIP, count, cuda_copy, cuda_interval, device_used, span, torch_peak
 from .files import open_original, quick_record, require_plain_directory, signature
 from .general_labels import PROMPTS as GENERAL_PROMPTS
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
@@ -240,15 +242,21 @@ class SiglipModel:
             raise
 
     def _prepare(self, target):
-        self.model.to(target)
+        with span("transfer" if target == "cuda" else "load", SIGLIP):
+            self.model.to(target)
+        torch_peak(self.torch, target, "VRAM PyTorch · SigLIP 2")
         self.device = "CUDA" if target == "cuda" else "CPU"
         self.text = self._encode_text(PROMPTS, target)
 
     def _encode_text(self, prompts, target):
         texts = [text for pair in prompts.values() for text in pair]
-        inputs = self.processor(
-            text=texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt",
-        ).to(target)
+        with span("prepare", SIGLIP):
+            inputs = self.processor(
+                text=texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt",
+            )
+        with span("transfer" if target == "cuda" else "prepare", SIGLIP):
+            inputs = inputs.to(target)
+        count(SIGLIP, "text_calls")
         with self.torch.inference_mode():
             features = self.model.get_text_features(
                 input_ids=inputs.input_ids, attention_mask=inputs.get("attention_mask"),
@@ -258,17 +266,26 @@ class SiglipModel:
     def _fallback(self, error):
         self.fallback = f"CUDA no pudo continuar. Se usará CPU. {error}"
         self.text = self.general_text = self.drawing_text = None
-        self.model.to("cpu")
-        self.torch.cuda.empty_cache()
+        torch_peak(self.torch, "cuda", "VRAM PyTorch · SigLIP 2")
+        with span("transfer", SIGLIP):
+            self.model.to("cpu")
+        with span("cleanup", SIGLIP):
+            self.torch.cuda.empty_cache()
         self._prepare("cpu")
 
     def _embedding(self, image, target):
-        inputs = self.processor(images=image, return_tensors="pt").to(target)
-        return self.torch.nn.functional.normalize(self.model.get_image_features(**inputs), dim=-1)
+        with span("prepare", SIGLIP):
+            inputs = self.processor(images=image, return_tensors="pt")
+        with span("transfer" if target == "cuda" else "prepare", SIGLIP):
+            inputs = inputs.to(target)
+        count(SIGLIP, "calls")
+        device_used(SIGLIP, self.device)
+        with cuda_interval(self.torch, target, SIGLIP, "gpu_image"):
+            return self.torch.nn.functional.normalize(self.model.get_image_features(**inputs), dim=-1)
 
     def _logits(self, embedding, text, prompts):
         logits = (embedding @ text.T) * self.model.logit_scale.exp() + self.model.logit_bias
-        values = logits[0].float().cpu().tolist()
+        values = cuda_copy(logits[0].float(), SIGLIP).tolist()
         return {label: tuple(values[2 * index:2 * index + 2]) for index, label in enumerate(prompts)}
 
     @property
@@ -318,10 +335,15 @@ class SiglipModel:
         return replace(decision, scores={**decision.scores, **scores})
 
     def _read_and_score(self, path, expected, score):
-        with open_original(path) as (stream, record):
-            if signature(record) != expected:
-                raise ValueError("La imagen cambió desde el escaneo.")
-            with reduced_image(stream, record.size, (512, 512)) as raster, raster.convert("RGB") as image:
+        with ExitStack() as original:
+            with span("read", SIGLIP):
+                stream, record = original.enter_context(open_original(path))
+                if signature(record) != expected:
+                    raise ValueError("La imagen cambió desde el escaneo.")
+            with ExitStack() as images:
+                with span("read", SIGLIP):
+                    raster = images.enter_context(reduced_image(stream, record.size, (512, 512)))
+                    image = images.enter_context(raster.convert("RGB"))
                 try:
                     scores = score(image)
                 except (RuntimeError, OSError) as error:
@@ -329,8 +351,9 @@ class SiglipModel:
                         raise
                     self._fallback(error)
                     scores = score(image)
-            if signature(quick_record(path)) != expected:
-                raise ValueError("La imagen cambió durante el análisis.")
+            with span("read", SIGLIP):
+                if signature(quick_record(path)) != expected:
+                    raise ValueError("La imagen cambió durante el análisis.")
             return scores
 
     def score(self, path, expected):
@@ -344,6 +367,7 @@ class SiglipModel:
         return self._read_and_score(path, expected, lambda image: self._analyze(image, classify, tag_real))
 
     def close(self):
+        torch_peak(self.torch, self.target, "VRAM PyTorch · SigLIP 2")
         self.model = self.text = self.general_text = self.drawing_text = None
         if self.torch.cuda.is_initialized():
             self.torch.cuda.empty_cache()

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from PIL import Image
 
+from .analysis_timing import WD, count, device_used, loading, pillow_reads, span, timed
 from .config import AppPaths
 from .files import is_link, open_original, quick_record, require_plain_directory, signature
 from .tag_store import AI_SOURCE, MODEL_NAMES, PIXAI_SOURCE
@@ -217,6 +218,7 @@ class WdModel:
                 pass
         return self.ort.InferenceSession(str(self.path), self.session_options, providers=providers)
 
+    @timed("read", WD)
     def _prepare(self, path: Path, indexed_signature: tuple):
         with open_original(path) as (stream, record):
             if signature(record) != indexed_signature:
@@ -224,28 +226,38 @@ class WdModel:
             with Image.open(stream) as image:
                 if image.width * image.height > MAX_PIXELS:
                     raise ValueError("La imagen supera los 32 megapíxeles admitidos para IA.")
-                scale = self.side / max(image.size)
-                fit = tuple(max(1, round(dimension * scale)) for dimension in image.size)
-                with image.resize(fit, Image.Resampling.BICUBIC) as resized, \
-                        resized.convert("RGBA") as foreground, \
-                        Image.new("RGB", (self.side, self.side), "white") as square:
-                    offset = (self.side - foreground.width) // 2, (self.side - foreground.height) // 2
-                    square.paste(foreground, offset, foreground.getchannel("A"))
-                    array = self.np.asarray(square, dtype=self.np.float32)
+                with span("prepare", WD), pillow_reads(image, WD):
+                    scale = self.side / max(image.size)
+                    fit = tuple(max(1, round(dimension * scale)) for dimension in image.size)
+                    with image.resize(fit, Image.Resampling.BICUBIC) as resized, \
+                            resized.convert("RGBA") as foreground, \
+                            Image.new("RGB", (self.side, self.side), "white") as square:
+                        offset = (self.side - foreground.width) // 2, (self.side - foreground.height) // 2
+                        square.paste(foreground, offset, foreground.getchannel("A"))
+                        array = self.np.asarray(square, dtype=self.np.float32)
             if signature(quick_record(path)) != indexed_signature:
                 raise OSError("El archivo cambió durante la preparación para IA.")
-        return self.np.ascontiguousarray(array[None, :, :, ::-1])
+        with span("prepare", WD):
+            return self.np.ascontiguousarray(array[None, :, :, ::-1])
+
+    def _forward(self, data):
+        backend = self.device
+        count(WD, "calls")
+        device_used(WD, backend)
+        with span("runtime" if backend == "CUDA" else "inference", WD):
+            return self.session.run([self.output_name], {self.input_name: data})[0][0]
 
     def predict(self, path: Path, indexed_signature: tuple) -> tuple[list[TagSuggestion], bool]:
         data = self._prepare(path, indexed_signature)
         try:
-            scores = self.session.run([self.output_name], {self.input_name: data})[0][0]
+            scores = self._forward(data)
         except Exception:
             if self.device != "CUDA":
                 raise
-            self.session = None
-            self.session = self._open(False)
-            scores = self.session.run([self.output_name], {self.input_name: data})[0][0]
+            with loading(WD):
+                self.session = None
+                self.session = self._open(False)
+            scores = self._forward(data)
         if len(scores) != len(self.labels):
             raise ValueError("La salida del modelo no coincide con las etiquetas esperadas.")
 

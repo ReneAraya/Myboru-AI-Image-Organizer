@@ -2,6 +2,7 @@ import json
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -9,6 +10,7 @@ from time import perf_counter
 from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
 from .analysis_store import activate_specialist, archive_specialist, record_labels
 from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
+from .analysis_timing import count, device_used, loading, span, timed
 from .database import IDENTITY_FIELDS
 from .duplicates import content_digest
 from .files import open_original, signature
@@ -17,7 +19,7 @@ from .indexer import ScanCancelled, ScanControl
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
-from .tag_store import AI_SOURCE, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
+from .tag_store import AI_SOURCE, MODEL_NAMES, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
 from .tagging import TagSuggestion, normalized_tag
 from .siglip import ImageTypeDecision
 from .type_jobs import count_candidates, save_type_result
@@ -73,6 +75,7 @@ class InferenceJob:
         self.model_factory = model_factory
         self.key = bundle.key(options)
         self.source = bundle.source
+        self.model_name = MODEL_NAMES[self.source]
         self.batch = 1 if self.source == PIXAI_SOURCE else self.options.batch
         self.table = INFERENCE_TABLES[self.source]
         self.ratings_only = ratings_only
@@ -116,6 +119,7 @@ class InferenceJob:
         self.duplicate_results = OrderedDict()
         self.pending_types = 0
 
+    @timed("sqlite_write")
     def _start(self, resume: bool) -> sqlite3.Row | None:
         if resume and self.reanalysis:
             raise ValueError("Vuelve a elegir la selección para iniciar un reanálisis.")
@@ -144,7 +148,7 @@ class InferenceJob:
         return latest_session(self.conn, self.session_source)
 
     def _status(self, status: str, *, report=True):
-        with self.conn:
+        with span("sqlite_write"), self.conn:
             self.conn.execute(
                 "UPDATE tag_sessions SET status = ? WHERE id = ?", (status, self.session_id)
             )
@@ -155,12 +159,14 @@ class InferenceJob:
         self.report(InferenceProgress(session_id, "empty", 0, 0, 0, pending_types=self.pending_types))
 
     def _report(self):
-        row = self.conn.execute("SELECT * FROM tag_sessions WHERE id = ?", (self.session_id,)).fetchone()
+        with span("sqlite_read"):
+            row = self.conn.execute("SELECT * FROM tag_sessions WHERE id = ?", (self.session_id,)).fetchone()
         self.report(InferenceProgress(
             row["id"], row["status"], row["total"], row["processed"], row["errors"],
             self.device, self.pending_types,
         ))
 
+    @timed("sqlite_read")
     def _rows(self, last_id: int, max_id: int):
         return self.conn.execute(
             f"""SELECT i.*, EXISTS (
@@ -177,27 +183,38 @@ class InferenceJob:
         path = Path(row["path"])
         expected = tuple(row[field] for field in IDENTITY_FIELDS)
         if not row["exact_copy"]:
-            return model.predict(path, expected)
+            return self._infer(model, path, expected)
         # Each physical copy must match the indexed bytes, including the first one
         # whose prediction enters the cache. Keep the Windows handle read-locked.
-        with open_original(path, locked=True) as (stream, record):
-            if (signature(record) != expected or
-                    content_digest(stream, self.control.check_cancel, record.size) != row["sha256"]):
-                raise OSError("El archivo cambió. Escanea la carpeta antes de volver a etiquetarlo.")
+        with ExitStack() as original:
+            with span("read", self.model_name):
+                stream, record = original.enter_context(open_original(path, locked=True))
+                if (signature(record) != expected or
+                        content_digest(stream, self.control.check_cancel, record.size) != row["sha256"]):
+                    raise OSError("El archivo cambió. Escanea la carpeta antes de volver a etiquetarlo.")
             self.control.check_cancel()
             key = (model.device, row["sha256"])
             cached = self.duplicate_results.get(key)
             if cached is not None:
                 self.duplicate_results.move_to_end(key)
                 self.duplicate_hits += 1
+                count(self.model_name, "copies")
                 return cached
-            labels, uncertain = model.predict(path, expected)
+            labels, uncertain = self._infer(model, path, expected)
             key = (model.device, row["sha256"])
             self.duplicate_results[key] = labels, uncertain
             self.duplicate_results.move_to_end(key)
             if len(self.duplicate_results) > MAX_DUPLICATE_RESULTS:
                 self.duplicate_results.popitem(last=False)
             return labels, uncertain
+
+    def _infer(self, model, path, expected):
+        count(self.model_name, "attempted")
+        with span("inference", self.model_name):
+            result = model.predict(path, expected)
+        count(self.model_name, "images")
+        device_used(self.model_name, model.device)
+        return result
 
     def _save_labels(self, image_id, labels):
         for label in labels:
@@ -215,12 +232,14 @@ class InferenceJob:
                 (image_id, tag_id, self.source, MODEL_VERSIONS[self.source]),
             )
 
+    @timed("sqlite_write")
     def _flush(self, results: list[Result]):
         if not results:
             return
         self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:
             errors = 0
+            stored = 0
             updated_reviews = []
             for result in results:
                 image_id, digest = result.row["id"], result.row["sha256"]
@@ -267,6 +286,7 @@ class InferenceJob:
                     )
                     self._save_labels(image_id, result.labels)
                     updated_reviews.append(image_id)
+                    stored += 1
                 if not self.ratings_only and not ((self.reanalysis or self.analysis_scope) and result.error):
                     self.conn.execute(
                         f"""INSERT OR REPLACE INTO {self.table}
@@ -276,13 +296,15 @@ class InferenceJob:
                         ),
                     )
             if updated_reviews:
-                rebuild_reviews(self.conn, updated_reviews)
+                with span("reviews", self.model_name):
+                    rebuild_reviews(self.conn, updated_reviews)
             self.conn.execute(
                 """UPDATE tag_sessions SET total = max(total, processed + ?),
                    processed = processed + ?, errors = errors + ?, last_id = ?
                    WHERE id = ?""",
                 (len(results), len(results), errors, results[-1].row["id"], self.session_id),
             )
+        count(self.model_name, "stored", stored)
         for result in results:
             if result.error:
                 self.log(f'{result.row["name"]} · {result.error}')
@@ -318,8 +340,10 @@ class InferenceJob:
             while rows := self._rows(current_id, max_id):
                 check()
                 if model is None:
-                    model = self.model_factory(self.bundle, self.options)
+                    with loading(self.model_name):
+                        model = self.model_factory(self.bundle, self.options)
                     self.device = model.device
+                    device_used(self.model_name, self.device)
                     self._report()
                 for row in rows:
                     check()
@@ -354,7 +378,8 @@ class InferenceJob:
         finally:
             self.duplicate_results.clear()
             if model is not None and hasattr(model, "close"):
-                model.close()
+                with span("cleanup", self.model_name):
+                    model.close()
             if self.duplicate_hits:
                 self.log(f"Etiquetas reutilizadas para {self.duplicate_hits} copias exactas verificadas.")
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .ai_model import ModelUnavailable
+from .analysis_timing import span
 from .face_engine import Detection, FaceEngine
 from .files import open_original, require_plain_directory
 
@@ -86,7 +87,9 @@ def open_engine(paths, prefer_cuda=False) -> FaceEngine:
                                     float(row[14]), row)
 
         def embed(frame, face):
-            return extractor.feature(extractor.alignCrop(frame, face.landmarks)).ravel()
+            with span("prepare", "SFace"):
+                aligned = extractor.alignCrop(frame, face.landmarks)
+            return extractor.feature(aligned).ravel()
 
         return FaceEngine(device, detect, embed, prepare)
 

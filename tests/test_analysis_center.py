@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QInputDialog, QMessageBox, QTabWidget
 
 from animelibrary.ai_model import AiOptions, Bundle
 from animelibrary.analysis_plan import AnalysisPlan, run_plan
+from animelibrary.analysis_report import format_report
 from animelibrary.database import Catalog, connect
 from animelibrary.face_jobs import analyze_selection
 from animelibrary.face_review import confirm_faces
@@ -50,7 +51,7 @@ class Specialist:
 
 
 class AnalysisCenterTests(FaceFixture):
-    def analyze_plan(self, conn, plan, *, approve=True, pause_index=False):
+    def analyze_plan(self, conn, plan, *, approve=True, pause_index=False, stop_after_specialist=False):
         visual = VisualModel()
         open_visual = Mock(return_value=visual)
         open_art = Mock(return_value=Specialist())
@@ -62,6 +63,8 @@ class AnalysisCenterTests(FaceFixture):
                 control.pause()
             if pause_index and state.phase == "index" and state.status == "paused":
                 control.resume()
+            if stop_after_specialist and state.phase == "specialist" and state.specialized:
+                control.cancel()
             progress.append(state)
 
         def confirm(preview):
@@ -97,6 +100,12 @@ class AnalysisCenterTests(FaceFixture):
         self.assertEqual(previews, [])
         self.assertTrue({"index", "siglip", "specialist", "faces", "save"} <= {item.phase for item in states})
         self.assertEqual(result.steps, ("done",) * 6)
+        self.assertEqual(sum(elapsed for _, _, elapsed in result.timing.stages), result.timing.total_ns)
+        self.assertIn(("Indexación", "encountered", 2), result.timing.counts)
+        self.assertIn(("SigLIP 2", "images", 2), result.timing.counts)
+        self.assertIn(("PixAI v1.0", "stored", 1), result.timing.counts)
+        self.assertIn(("YuNet", "calls", 1), result.timing.counts)
+        self.assertIn(("SFace", "calls", 1), result.timing.counts)
         self.assertTrue({"SigLIP 2", "YuNet", "SFace"}.issubset(dict(result.model_times)))
         before_save = next(item for item in states if item.phase == "save")
         self.assertEqual(before_save.steps[-1], "active")
@@ -107,6 +116,37 @@ class AnalysisCenterTests(FaceFixture):
         repeat, visual, art, _, _, _ = self.analyze_plan(conn, plan)
         self.assertEqual((repeat.status, visual.calls, art.call_count), ("empty", [], 0))
         self.assertEqual(conn.execute("SELECT count(*) FROM face_runs").fetchone()[0], 1)
+
+    def test_cancelled_report_remains_available_in_terminal_and_exports_only_metrics(self):
+        conn = self.catalog()
+        self.picture(self.source / "arte-privado-a.png", 3)
+        self.picture(self.source / "arte-privado-b.png", 4)
+        result, *_ = self.analyze_plan(conn, AnalysisPlan(scan_sources=True), stop_after_specialist=True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertIn(("PixAI v1.0", "stored", 1), result.timing.counts)
+        self.assertEqual(sum(value for _, _, value in result.timing.stages), result.timing.total_ns)
+        text = format_report(result.timing, result.status)
+        self.assertIn("parcial · cancelado", text)
+        self.assertNotIn("arte-privado-a.png", text)
+        self.assertNotIn(str(self.source), text)
+
+        app = self.app()
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close, app, window)
+        pane = window.analysis
+        pane._progress(result)
+        self.assertIn("Informe técnico · parcial · cancelado", pane.log.toPlainText())
+        self.assertTrue(pane.save_report.isEnabled())
+        pane.show_log.setChecked(False)
+        self.assertTrue(pane.log.isHidden())
+        report = self.paths.project_root / "informe-temporal.txt"
+        with patch("animelibrary.analysis_ui.QFileDialog.getSaveFileName",
+                   return_value=(str(report), "Informe de texto (*.txt)")):
+            pane.save_report.click()
+        saved = report.read_text(encoding="utf-8")
+        self.assertIn("Tiempo no atribuido", saved)
+        self.assertNotIn("arte-privado", saved)
+        self.assertNotIn(str(self.source), saved)
 
     def test_reanalysis_combines_statuses_and_roles_and_respects_chosen_operations(self):
         conn = self.catalog()

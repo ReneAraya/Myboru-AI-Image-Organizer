@@ -5,6 +5,8 @@ from struct import iter_unpack, pack
 from time import perf_counter
 from typing import Callable, Iterable
 
+from .analysis_timing import count, device_used, span
+
 
 @dataclass(frozen=True)
 class Detection:
@@ -55,8 +57,15 @@ class FaceEngine:
     def analyze(self, image, check_cancel=lambda: None, *, timings=None) -> tuple[Face, ...]:
         check_cancel()
         start = perf_counter()
-        frame = self.prepare(image)
-        detections = tuple(self.detect(frame))
+        with span("prepare", "YuNet"):
+            frame = self.prepare(image)
+        stage = "runtime" if self.device == "CUDA" else "inference"
+        count("YuNet", "attempted")
+        count("YuNet", "calls")
+        device_used("YuNet", self.device)
+        with span(stage, "YuNet"):
+            detections = tuple(self.detect(frame))
+        count("YuNet", "images")
         if timings is not None:
             timings["detection_ms"] = (perf_counter() - start) * 1000
         start = perf_counter()
@@ -73,9 +82,16 @@ class FaceEngine:
             confidence = float(detection.confidence)
             if not 0 <= confidence <= 1:
                 raise ValueError("El detector devolvió una puntuación inválida.")
-            embedding = encode_embedding(self.embed(frame, detection))
+            count("SFace", "calls")
+            device_used("SFace", self.device)
+            with span(stage, "SFace"):
+                values = self.embed(frame, detection)
+            with span("post", "SFace"):
+                embedding = encode_embedding(values)
             pixels = min((x1 - x0) * width, (y1 - y0) * height)
             faces.append(Face((x0, y0, x1, y1), confidence, embedding, pixels))
+        if faces:
+            count("SFace", "images")
         if timings is not None:
             timings["extraction_ms"] = (perf_counter() - start) * 1000
         return tuple(faces)

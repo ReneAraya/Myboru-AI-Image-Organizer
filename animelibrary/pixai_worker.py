@@ -3,13 +3,15 @@
 import json
 import math
 import sys
-from contextlib import nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from time import perf_counter
 
 from PIL import Image
 
 from .ai_model import MAX_PIXELS, ModelUnavailable
+from .analysis_timing import (AnalysisTiming, PIXAI, active, count, cuda_copy, cuda_interval,
+                              device_used, pillow_reads, ram_peak, span, torch_peak)
 from .files import open_original, quick_record, signature
 from .pixai_assets import WEIGHTS, official_assets
 from .raster import ALLOWED_PIL, RasterLimitError, guard_dimensions, guard_file, reduced_image
@@ -75,10 +77,14 @@ def interpret(scores, tags, groups, thresholds):
 def prepare_pixels(stream, file_size, processor):
     guard_file(file_size)
     try:
-        with Image.open(stream, formats=ALLOWED_PIL) as image:
-            guard_dimensions(image.width, image.height)
-            if image.width * image.height <= MAX_PIXELS:
-                return processor.preprocess(image, return_tensors="pt")["pixel_values"]
+        with ExitStack() as images:
+            with span("read", PIXAI):
+                image = images.enter_context(Image.open(stream, formats=ALLOWED_PIL))
+                guard_dimensions(image.width, image.height)
+                small = image.width * image.height <= MAX_PIXELS
+            if small:
+                with span("prepare", PIXAI), pillow_reads(image, PIXAI):
+                    return processor.preprocess(image, return_tensors="pt")["pixel_values"]
     except Image.DecompressionBombError as error:
         raise RasterLimitError("Las dimensiones exceden el presupuesto de decodificación segura.") from error
     except (OSError, SyntaxError):
@@ -87,8 +93,11 @@ def prepare_pixels(stream, file_size, processor):
 
     # Keep extra detail for the official resize, padding and normalization at model input size.
     maximum = processor.size * 2
-    with reduced_image(stream, file_size, (maximum, maximum), orient=False) as raster:
-        return processor.preprocess(raster, return_tensors="pt")["pixel_values"]
+    with ExitStack() as images:
+        with span("read", PIXAI):
+            raster = images.enter_context(reduced_image(stream, file_size, (maximum, maximum), orient=False))
+        with span("prepare", PIXAI):
+            return processor.preprocess(raster, return_tensors="pt")["pixel_values"]
 
 
 class LocalPixai:
@@ -121,7 +130,10 @@ class LocalPixai:
         self.model = official.ViTDetCls.from_pretrained(
             str(location), config=configured, local_files_only=True, use_safetensors=True,
             dtype=torch.float32,
-        ).eval().to(self.device)
+        ).eval()
+        with span("transfer" if self.cuda else "load", PIXAI):
+            self.model.to(self.device)
+        torch_peak(torch, self.device, "VRAM PyTorch · PixAI")
         self.processor = official.RescalePadProcessor(size=preprocessing["size"])
         self.tags = configured.tags
         self.groups = configured.tags_split
@@ -143,23 +155,34 @@ class LocalPixai:
                     torch.nn.attention.SDPBackend.MATH,
                 ]) if self.cuda else nullcontext()
             )
-            with open_original(path) as (stream, info):
-                if signature(info) != expected:
-                    raise OSError("El archivo cambió después de seleccionarse o indexarse.")
+            with ExitStack() as original:
+                with span("read", PIXAI):
+                    stream, info = original.enter_context(open_original(path))
+                    if signature(info) != expected:
+                        raise OSError("El archivo cambió después de seleccionarse o indexarse.")
                 with torch.inference_mode():
                     pixels = prepare_pixels(stream, info.size, self.processor)
-                if signature(quick_record(path)) != expected:
-                    raise OSError("El archivo cambió durante la preparación.")
+                with span("read", PIXAI):
+                    if signature(quick_record(path)) != expected:
+                        raise OSError("El archivo cambió durante la preparación.")
 
             if self.cuda:
                 torch.cuda.reset_peak_memory_stats(self.device)
             with torch.inference_mode(), attention:
-                raw = self.model(pixels.to(self.device, dtype=torch.float32))
-                scores = raw.float().sigmoid().cpu()[0].tolist()
+                with span("transfer" if self.cuda else "prepare", PIXAI):
+                    pixels = pixels.to(self.device, dtype=torch.float32)
+                count(PIXAI, "calls")
+                device_used(PIXAI, "CUDA" if self.cuda else "CPU")
+                with cuda_interval(torch, self.device, PIXAI, "gpu_forward"):
+                    raw = self.model(pixels)
+                scores = cuda_copy(raw.float().sigmoid(), PIXAI)[0].tolist()
             peak = torch.cuda.max_memory_reserved(self.device) if self.cuda else None
+            if (trace := active()) is not None:
+                trace.peak("VRAM PyTorch · PixAI", peak)
         except torch.OutOfMemoryError as error:
             raise ModelUnavailable("PixAI agotó la memoria. Selecciona Solo CPU para una prueba de una imagen.") from error
-        labels, uncertain = interpret(scores, self.tags, self.groups, self.thresholds)
+        with span("post", PIXAI):
+            labels, uncertain = interpret(scores, self.tags, self.groups, self.thresholds)
         return {"labels": labels, "uncertain": uncertain,
                 "peak": peak, "elapsed_ms": (perf_counter() - start) * 1000}
 
@@ -170,26 +193,49 @@ def main():
     def send(payload):
         print(json.dumps(payload, ensure_ascii=True, allow_nan=False), file=output, flush=True)
 
+    measuring = False
+
+    def reply(call, stage, fatal_on_error=False):
+        trace = AnalysisTiming() if measuring else None
+        try:
+            with trace.activate() if trace is not None else nullcontext(), redirect_stdout(sys.stderr):
+                with span(stage, PIXAI):
+                    result = call()
+        except Exception as exc:
+            result = {"error": str(exc) or type(exc).__name__,
+                      "fatal": fatal_on_error or isinstance(exc, ModelUnavailable)}
+        if trace is not None:
+            if stage == "load":
+                trace.peak("RAM proceso · PixAI", ram_peak())
+            result["timing"] = trace.remote_payload()
+        send(result)
+        return not result.get("fatal")
+
+    def open_model():
+        nonlocal model
+        model = LocalPixai(Path(settings["location"]), settings["prefer_cuda"], settings["thresholds"])
+        return model.describe()
+
+    model = None
     try:
         settings = json.loads(sys.stdin.readline())
-        with redirect_stdout(sys.stderr):
-            model = LocalPixai(Path(settings["location"]), settings["prefer_cuda"], settings["thresholds"])
-        send(model.describe())
+        measuring = settings.get("timing", False)
     except Exception as exc:
         send({"error": str(exc) or type(exc).__name__, "fatal": True})
         return 1
+    if not reply(open_model, "load", fatal_on_error=True):
+        return 1
+
+    def predict(line):
+        request = json.loads(line)
+        return model.predict(Path(request["path"]), tuple(request["signature"]))
 
     for line in sys.stdin:
-        try:
-            request = json.loads(line)
-            with redirect_stdout(sys.stderr):
-                result = model.predict(Path(request["path"]), tuple(request["signature"]))
-            send(result)
-        except Exception as exc:
-            fatal = isinstance(exc, ModelUnavailable)
-            send({"error": str(exc) or type(exc).__name__, "fatal": fatal})
-            if fatal:
-                return 1
+        if measuring and line.strip() == '"memory"':
+            send({"peak_ram": ram_peak()})
+            continue
+        if not reply(lambda: predict(line), "inference"):
+            return 1
     return 0
 
 

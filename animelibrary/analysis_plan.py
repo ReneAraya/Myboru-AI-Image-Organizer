@@ -5,12 +5,13 @@ from time import monotonic
 
 from .ai_model import ModelUnavailable
 from .analysis_jobs import AnalysisJob, AnalysisProgress, IN_SCOPE
+from .analysis_timing import AnalysisTiming, active, count, ram_peak, span, timed
 from .database import Catalog, RESUMABLE
 from .face_jobs import analyze_selection
 from .face_models import MODEL
 from .face_store import ELIGIBLE, scope_targets
 from .files import path_key
-from .indexer import Indexer
+from .indexer import Indexer, ScanCancelled
 from .locations import configured, refresh_status
 from .model_registry import exclusive_inference
 from .organization import REVIEW_JOIN, VIEW_STATE
@@ -53,6 +54,7 @@ def initial_steps(plan):
     return {name: "pending" if enabled else "skipped" for name, enabled in operations}
 
 
+@timed("sqlite_write")
 def _select(conn, plan):
     conn.execute("""CREATE TEMP TABLE IF NOT EXISTS unified_selection (
         id INTEGER PRIMARY KEY, digest BLOB NOT NULL, image_type TEXT NOT NULL, organization_state INTEGER NOT NULL
@@ -76,9 +78,12 @@ def _select(conn, plan):
                OR (image_type='unclassified' AND 'unclassified' IN (SELECT value FROM json_each(:states)))""", args)
 
 
+@timed("index")
 def _index_sources(conn, paths, control, report, log):
-    refresh_status(conn)
-    sources = tuple(item.path for item in configured(conn) if item.role == "source" and item.status == "available")
+    with span("sqlite_write"):
+        refresh_status(conn)
+    with span("sqlite_read"):
+        sources = tuple(item.path for item in configured(conn) if item.role == "source" and item.status == "available")
     if not sources:
         log("No hay rutas de origen disponibles.")
         return
@@ -99,6 +104,17 @@ def _index_sources(conn, paths, control, report, log):
 
     result = Indexer(catalog, paths.data, control, progress, source_only=True).run(sources, resume_id=resume_id)
     log(result.metrics.summary())
+    previous = latest if resume_id is not None else None
+    for name in ("new", "modified", "unchanged"):
+        amount = getattr(result.metrics, name) - (getattr(previous.metrics, name) if previous else 0)
+        count("Indexación", name, amount)
+    count("Indexación", "encountered", result.found - (previous.found if previous else 0))
+    count("Indexación", "directories", result.visited - (previous.visited if previous else 0))
+    count("Indexación", "indexed", result.indexed - (previous.indexed if previous else 0))
+    if (trace := active()) is not None:
+        for name in ("headers", "hashing"):
+            seconds = getattr(result.metrics, name) - (getattr(previous.metrics, name) if previous else 0)
+            trace.detail(name, "Indexación", int(seconds * 1_000_000_000))
     if result.errors:
         log(f"La búsqueda en rutas de origen registró {result.errors} errores. Consulta Ubicaciones.")
     return result
@@ -106,6 +122,47 @@ def _index_sources(conn, paths, control, report, log):
 
 def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundle,
              make_siglip, make_specialist, art_enabled, prefer_cuda=False, analyze_faces=analyze_selection):
+    trace = active()
+    if trace is not None:
+        return _run_plan(conn, paths, plan, control, report, log, confirm, options, bundle,
+                         make_siglip, make_specialist, art_enabled, prefer_cuda, analyze_faces)
+    trace = AnalysisTiming()
+    with trace.activate():
+        try:
+            result = _run_plan(conn, paths, plan, control, report, log, confirm, options, bundle,
+                               make_siglip, make_specialist, art_enabled, prefer_cuda, analyze_faces)
+        except ScanCancelled:
+            result = AnalysisProgress(0, phase="done", status="cancelled")
+    trace.peak("RAM proceso · Myboru", ram_peak())
+    return replace(result, timing=trace.snapshot())
+
+
+@timed("sqlite_read")
+def _plan_counts(conn, plan):
+    facial = scope_targets(conn, MODEL)[0] if plan.faces else 0
+    eligible = conn.execute(f"""SELECT count(*) FROM unified_selection u JOIN images i ON i.id=u.id
+        WHERE i.id IN (SELECT id FROM analysis_scope)
+           OR (? AND ({ELIGIBLE}) AND NOT EXISTS (
+               SELECT 1 FROM face_runs r WHERE r.image_id=i.id AND r.digest=i.sha256
+               AND r.model=? AND r.model_version=?))""", (plan.faces, MODEL.name, MODEL.version)).fetchone()[0]
+    counts = conn.execute("""SELECT count(*) FILTER(WHERE organization_state=0),
+        count(*) FILTER(WHERE organization_state=1),count(*) FILTER(WHERE image_type='unclassified'),
+        count(*) FILTER(WHERE organization_state=2), count(*) FROM unified_selection""").fetchone()
+    hints = conn.execute("""SELECT
+        EXISTS(SELECT 1 FROM analysis_scope s JOIN unified_selection u ON u.id=s.id
+               WHERE s.need_type OR (s.need_general AND u.image_type='real_life')),
+        EXISTS(SELECT 1 FROM analysis_scope s JOIN unified_selection u ON u.id=s.id
+               WHERE s.need_type OR u.image_type='digital_art')""").fetchone()
+    count("", "scope", counts[4])
+    count("", "eligible", eligible)
+    count("", "omitted", counts[4] - eligible)
+    return eligible, counts[:4], facial, hints
+
+
+def _run_plan(conn, paths, plan, control, report, log, confirm, options, bundle,
+              make_siglip, make_specialist, art_enabled, prefer_cuda, analyze_faces):
+    report = timed("progress")(report)
+    log = timed("log")(log)
     stages = initial_steps(plan)
     model_times = {}
     scan_errors = 0
@@ -125,6 +182,7 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
             log("Tiempo de llamadas a modelos · " + " · ".join(
                 f"{name} {elapsed:.2f} s" for name, elapsed in model_times.items()
             ))
+        count("", "errors", state.errors)
         return snapshot(state)
 
     if plan.scan_sources:
@@ -153,25 +211,15 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
         force_type=plan.repeat and plan.run_type, force_labels=plan.repeat and plan.run_labels,
     )
     visual_total = job.prepare()
-    facial = scope_targets(conn, MODEL)[0] if plan.faces else 0
-    eligible = conn.execute(f"""SELECT count(*) FROM unified_selection u JOIN images i ON i.id=u.id
-        WHERE i.id IN (SELECT id FROM analysis_scope)
-           OR (? AND ({ELIGIBLE}) AND NOT EXISTS (
-               SELECT 1 FROM face_runs r WHERE r.image_id=i.id AND r.digest=i.sha256
-               AND r.model=? AND r.model_version=?))""", (plan.faces, MODEL.name, MODEL.version)).fetchone()[0]
-    counts = conn.execute("""SELECT count(*) FILTER(WHERE organization_state=0),
-        count(*) FILTER(WHERE organization_state=1),count(*) FILTER(WHERE image_type='unclassified'),
-        count(*) FILTER(WHERE organization_state=2) FROM unified_selection""").fetchone()
-    hints = conn.execute("""SELECT
-        EXISTS(SELECT 1 FROM analysis_scope s JOIN unified_selection u ON u.id=s.id
-               WHERE s.need_type OR (s.need_general AND u.image_type='real_life')),
-        EXISTS(SELECT 1 FROM analysis_scope s JOIN unified_selection u ON u.id=s.id
-               WHERE s.need_type OR u.image_type='digital_art')""").fetchone()
+    eligible, counts, facial, hints = _plan_counts(conn, plan)
     preview = PlanCounts(eligible, *counts, visual_total, facial, bool(hints[0]),
                          bool(plan.run_labels and art_enabled and hints[1]))
-    if plan.needs_confirmation and not confirm(preview):
-        return finish(AnalysisProgress(eligible, phase="done", status="cancelled" if eligible else "empty",
-                                        errors=scan_errors))
+    if plan.needs_confirmation:
+        with span("confirm"):
+            approved = confirm(preview)
+        if not approved:
+            return finish(AnalysisProgress(eligible, phase="done", status="cancelled" if eligible else "empty",
+                                            errors=scan_errors))
     if not eligible:
         if indexed:
             mark(("save",), "done")
@@ -210,7 +258,8 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
         if progress.status == "cancelled":
             return finish(progress)
 
-    face_total, targets = scope_targets(conn, MODEL) if plan.faces else (0, ())
+    with span("sqlite_read"):
+        face_total, targets = scope_targets(conn, MODEL) if plan.faces else (0, ())
     if face_total:
         last_report = 0.0
         mark(("faces",), "active")
@@ -247,6 +296,7 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
 
     mark(("save",), "active")
     report(snapshot(replace(progress, phase="save", status="running", phase_total=0, processed=0)))
-    conn.commit()
+    with span("sqlite_write"):
+        conn.commit()
     mark(("save",), "done")
     return finish(replace(progress, phase="done"))

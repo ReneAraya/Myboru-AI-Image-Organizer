@@ -184,6 +184,7 @@ La instalación de dependencias y la descarga manual del modelo pueden requerir 
 - **Registro del escaneo** se abre bajo demanda y sigue recibiendo eventos cuando está cerrado. **Resumen técnico…** reúne recuentos y tiempos sin nombres ni rutas. El banner global muestra el trabajo en curso y los avisos, que también se pueden volver a abrir desde **Avisos…**. [Diagnóstico y benchmark](docs/rendimiento-3.4.6.md).
 - Organizar reúne etiquetas y propuestas en una fila desplazable. Biblioteca y Organizar comparten la navegación por números de página. [Rendimiento y controles de Myboru 3.4.6.1](docs/rendimiento-3.4.6.1.md).
 - El análisis reutiliza inferencias de copias exactas verificadas y reduce el coste de cargar SigLIP 2. [Mediciones offline de Myboru 3.4.7](docs/rendimiento-3.4.7.md).
+- **Resumen técnico…** en Análisis desglosa el tiempo completo, incluso al cancelar. **Guardar informe…** exporta métricas agregadas. [Diagnóstico de Análisis 3.4.7.1](docs/diagnostico-analisis-3.4.7.1.md).
 
 La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Condition
 from time import monotonic, perf_counter
 
+from .analysis_timing import span, timed
 from .database import Catalog
 from .files import (
     EXTENSIONS, is_link, native_path, normalize_roots, path_key, quick_record,
@@ -56,7 +57,9 @@ class ScanControl:
         if pausing:
             before_wait()
         with self._condition:
-            self._condition.wait_for(lambda: not self._paused or self._cancelled)
+            if self._paused and not self._cancelled:
+                with span("wait_pause"):
+                    self._condition.wait_for(lambda: not self._paused or self._cancelled)
             if self._cancelled:
                 raise ScanCancelled
 
@@ -92,9 +95,11 @@ class Indexer:
             selected = normalize_roots(roots, self.excluded)
             if not selected:
                 raise ValueError("Selecciona al menos una carpeta.")
-            self.scan_id = self.catalog.start(selected)
+            with span("sqlite_write"):
+                self.scan_id = self.catalog.start(selected)
         else:
-            prior = self.catalog.resume(resume_id)
+            with span("sqlite_write"):
+                prior = self.catalog.resume(resume_id)
             self.scan_id = prior.id
             self._metrics = asdict(prior.metrics)
         self._prior_elapsed = self._metrics["elapsed"]
@@ -102,12 +107,13 @@ class Indexer:
 
         try:
             self._publish()
-            while (item := self.catalog.next_directory(self.scan_id)) is not None:
+            while (item := self._next_directory()) is not None:
                 self._checkpoint()
                 directory_id, self._directory = item
                 failed = self._visit(self._directory)
                 self._flush()
-                self.catalog.finish_directory(self.scan_id, directory_id, failed)
+                with span("sqlite_write"):
+                    self.catalog.finish_directory(self.scan_id, directory_id, failed)
                 self._directory = None
             for root in self.catalog.progress(self.scan_id).roots:
                 self._validate_root(root)
@@ -115,8 +121,9 @@ class Indexer:
             self._phase = "save"
             self._checkpoint()
             self._flush()
-            refresh_status(self.catalog.conn)
-            self.catalog.complete(self.scan_id, self.control.check_cancel, source_only=self.source_only)
+            with span("sqlite_write"):
+                refresh_status(self.catalog.conn)
+                self.catalog.complete(self.scan_id, self.control.check_cancel, source_only=self.source_only)
         except ScanCancelled:
             self._flush()
             self.catalog.set_status(self.scan_id, "cancelled")
@@ -126,10 +133,15 @@ class Indexer:
             self._publish()
             raise
         finally:
-            self._reader.shutdown(cancel_futures=True)
+            with span("wait_read"):
+                self._reader.shutdown(cancel_futures=True)
 
         self._directory = None
         return self._publish()
+
+    @timed("sqlite_read")
+    def _next_directory(self):
+        return self.catalog.next_directory(self.scan_id)
 
     def _validate_root(self, root: Path) -> None:
         try:
@@ -139,6 +151,7 @@ class Indexer:
             if self.catalog.invalidate_root(self.scan_id, root):
                 self._errors.append(ScanError(root, "Carpeta raíz", str(error)))
 
+    @timed("discover")
     def _visit(self, directory: Path) -> bool:
         failed = False
         started, processing = perf_counter(), 0.0
@@ -192,12 +205,14 @@ class Indexer:
             self._metrics["discovery"] += max(0.0, perf_counter() - started - processing)
         return failed
 
+    @timed("index")
     def _process_batch(self, paths):
         self._phase = "index"
         start = perf_counter()
         try:
             lookup = perf_counter()
-            records = self.catalog.previous_many([path for path, _ in paths])
+            with span("sqlite_read"):
+                records = self.catalog.previous_many([path for path, _ in paths])
             self._metrics["sqlite"] += perf_counter() - lookup
             entries = [(path, records.get(path_key(path)), info) for path, info in paths]
             if len(entries) < 2 * READ_WORKERS:
@@ -227,9 +242,10 @@ class Indexer:
             if future is None:
                 self._process_file(path, previous, info)
                 continue
-            while not wait((future,), timeout=REPORT_INTERVAL).done:
-                self._checkpoint()
-            record, error, timings = future.result()
+            with span("wait_read"):
+                while not wait((future,), timeout=REPORT_INTERVAL).done:
+                    self._checkpoint()
+                record, error, timings = future.result()
             self.control.check_cancel()
             self._metrics["headers"] += timings["headers"]
             self._metrics["hashing"] += timings["hashing"]
@@ -245,7 +261,8 @@ class Indexer:
         # Directory metadata can prove a change. A match still needs the authoritative handle signature.
         if self._compare_attributes(previous, directory_info):
             try:
-                record = quick_record(path)
+                with span("read", "Indexación"):
+                    record = quick_record(path)
             except OSError as error:
                 self._errors.append(ScanError(path, "Lectura", str(error)))
                 self._images.append((record, previous))
@@ -262,7 +279,8 @@ class Indexer:
             if record.header_error is not None:
                 error = ScanError(path, "Cabecera", record.header_error)
         else:
-            record, error = read_image(record, self._checkpoint, timings=self._metrics)
+            with span("read", "Indexación"):
+                record, error = read_image(record, self._checkpoint, timings=self._metrics)
         self._queue_record(record, previous, unchanged=unchanged, error=error)
 
     def _queue_record(self, record, previous, *, unchanged, error):
@@ -281,6 +299,7 @@ class Indexer:
         if monotonic() - self._last_report >= REPORT_INTERVAL:
             self._save_and_publish()
 
+    @timed("sqlite_write")
     def _flush(self) -> None:
         if self._directories or self._images or self._errors:
             before = perf_counter()
@@ -305,9 +324,11 @@ class Indexer:
 
     def _publish(self, *, paused=False) -> ScanProgress:
         metrics = self._performance()
-        progress = replace(self.catalog.progress(self.scan_id, self._directory), phase=self._phase, metrics=metrics)
+        with span("sqlite_read"):
+            progress = replace(self.catalog.progress(self.scan_id, self._directory), phase=self._phase, metrics=metrics)
         if paused or progress.status != "running":
-            self.catalog.save_performance(self.scan_id, metrics)
+            with span("sqlite_write"):
+                self.catalog.save_performance(self.scan_id, metrics)
         if paused:
             progress = replace(progress, status="paused")
         self._last_report = monotonic()
