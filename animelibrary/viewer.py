@@ -168,7 +168,9 @@ class Viewer(QWidget):
         split.setCollapsible(1, False)
         layout.addWidget(split, 1)
         self.label_bar = ImageLabelBar(anime_assignment=anime_assignment)
-        self.editor.presentation_changed.connect(self.label_bar.set_entry)
+        self._label_entry = None
+        self._proposals = ()
+        self.editor.presentation_changed.connect(self._show_labels)
         layout.addWidget(self.label_bar)
 
         self.shortcuts = []
@@ -182,8 +184,17 @@ class Viewer(QWidget):
             shortcut.activated.connect(callback)
             self.shortcuts.append(shortcut)
 
-    def open_entry(self, entry):
+    def _show_labels(self, entry):
+        self._label_entry = entry
+        self.label_bar.set_entry(entry, self._proposals)
+
+    def set_proposals(self, proposals):
+        self._proposals = proposals
+        self.label_bar.set_entry(self._label_entry, proposals)
+
+    def open_entry(self, entry, *, proposals=()):
         self.release()
+        self._proposals = proposals
         self.entry = entry
         self.mark_face_button.setVisible(entry.availability == "available" and entry.image_type in (REAL_LIFE, UNCLASSIFIED))
         self.name.setText(entry.name)
@@ -243,5 +254,6 @@ class Viewer(QWidget):
             self._stream = None
         self.surface.replace(QImage(), reset=True)
         self.entry = None
+        self._proposals = ()
         self.editor.set_entry(None)
         self.mark_face_button.hide()

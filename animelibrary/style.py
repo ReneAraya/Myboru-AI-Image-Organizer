@@ -44,6 +44,7 @@ QPushButton:checked { background: #3c2d5f; border-color: #a88aea; color: #f5edff
 QPushButton#tagButton, QPushButton#searchChip {
     text-align: left; padding: 4px 8px; font-weight: 400;
 }
+QPushButton#tagButton[pendingProposal="true"] { border-style: dashed; border-color: #a88aea; }
 QPushButton#searchChip { background: #3c2d5f; border-color: #7659b5; color: #f5edff; }
 QFrame#thumbnailSize {
     background: #222a3c; border: 1px solid #39445b; border-radius: 7px;
@@ -94,6 +95,9 @@ QProgressBar {
 }
 QProgressBar::chunk { background: #7a58cc; border-radius: 4px; }
 QProgressBar#taggingProgress::chunk { background: #6544b8; }
+QScrollArea#imageLabelBar QScrollBar:horizontal { height: 10px; background: #141924; margin: 0px; }
+QScrollArea#imageLabelBar QScrollBar::handle:horizontal { background: #4a5570; border-radius: 4px; min-width: 24px; }
+QScrollArea#imageLabelBar QScrollBar::add-line:horizontal, QScrollArea#imageLabelBar QScrollBar::sub-line:horizontal { width: 0px; }
 QScrollBar:vertical { width: 12px; background: #141924; margin: 1px; }
 QScrollBar::handle:vertical { border-radius: 4px; min-height: 28px; background: #4a5570; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }

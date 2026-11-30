@@ -26,6 +26,12 @@ La selección usa las etiquetas de la página. El visor las presenta junto a la 
 
 En la comparación, el mayor intervalo del temporizador fue de 53,27 → 22,43 ms en Organizar y 57,20 → 24,89 ms en Biblioteca. Las acciones medidas del bloque A no ejecutaron lecturas SQLite en el hilo principal tras el cambio. Los datos caracterizan el catálogo temporal y no representan una medición de la colección real ni del escritorio de Windows.
 
+## Etiquetas de la imagen
+
+En Organizar, la cuadrícula y el visor muestran el tipo visual amarillo, las personas, las etiquetas y las propuestas en una sola fila. Las propuestas pendientes tienen borde discontinuo. Su puntuación se consulta en la descripción emergente. Si una propuesta coincide con una etiqueta, el clic izquierdo conserva el filtro de la etiqueta y el clic derecho ofrece confirmar la propuesta, filtrar por anime o asignarlo cuando corresponda. En una propuesta que aparece por separado, el clic izquierdo inicia la confirmación y el derecho activa o quita su filtro. El editor del visor conserva las acciones para confirmar, editar y quitar etiquetas.
+
+Cuando la fila desborda, la barra horizontal dispone de su propia altura. Se puede arrastrar o usar Mayús más la rueda para recorrer etiquetas largas.
+
 ## Validación manual pendiente
 
 - Etapas visuales de Análisis.

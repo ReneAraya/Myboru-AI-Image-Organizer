@@ -19,7 +19,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QTableView, QWidget,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QTableView, QWidget,
 )
 
 from animelibrary import locations as storage
@@ -41,12 +41,12 @@ from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_i
 from animelibrary.siglip import ImageTypeDecision, METHOD, PRIOR_METHODS
 from animelibrary.type_jobs import save_type_result
 from animelibrary.indexer import Indexer, ScanControl
-from animelibrary.library import MAX_SEARCH_TAGS, search_tokens
-from animelibrary.library_widgets import AnimeLabelButton, SELECTED_ROLE
+from animelibrary.library import ImageEntry, MAX_SEARCH_TAGS, search_tokens
+from animelibrary.library_widgets import AnimeLabelButton, ImageLabelBar, SELECTED_ROLE
 from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
-from animelibrary.style import DARK
+from animelibrary.style import DARK, apply_theme
 from animelibrary.tagging import TagSuggestion
 from animelibrary.ui import MainWindow
 from test_analysis import document_scores
@@ -95,6 +95,74 @@ class GuiTests(unittest.TestCase):
         event = QMouseEvent(QEvent.Type.MouseButtonRelease, center, center,
                             Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
         button.mouseReleaseEvent(event)
+
+    @staticmethod
+    def _proposal_chips(bar):
+        chips = (bar.row.itemAt(index).widget() for index in range(bar.row.count()))
+        return {chip.property("proposalName"): chip for chip in chips
+                if chip is not None and chip.property("proposalName")}
+
+    def _proposal_action(self, bar, name, *, filter=False):
+        chip = self._proposal_chips(bar)[name]
+        if chip.property("proposalOnly"):
+            if filter:
+                self._right_release(chip)
+            else:
+                chip.click()
+            return
+        self._right_release(chip)
+        menu = next(menu for menu in bar.findChildren(QMenu) if menu.isVisible())
+        label = "Activar o quitar filtro de anime" if filter else "Confirmar propuesta"
+        action = next(action for action in menu.actions() if action.text() == label)
+        menu.hide()
+        action.trigger()
+
+    def test_image_label_bar_unifies_proposals_and_scrolls_without_clipping(self):
+        entry = ImageEntry(1, self.source / "demo.png", "demo.png", 4, 4, "PNG", b"1", 1,
+                           image_type=DIGITAL_ART).with_people(((2, "Lucía"),)).with_labels(
+            (("Naruto", 3), ("Etiqueta con un nombre muy largo", None), *(
+                (f"Etiqueta adicional {index}", None) for index in range(12)
+            ))
+        )
+        duplicate = org.Candidate("naruto", "Naruto", .9, False)
+        proposal = org.Candidate("bleach", "Bleach", .7, False)
+        bar = ImageLabelBar(anime_assignment=True)
+        self.addCleanup(bar.close)
+        self.addCleanup(apply_theme, self.app, "art")
+        bar.resize(260, bar.height())
+        bar.set_entry(entry, (duplicate, proposal))
+        bar.show()
+        filters, proposals, assignments = [], [], []
+        bar.filter_requested.connect(filters.append)
+        bar.proposal_requested.connect(proposals.append)
+        bar.assignment_requested.connect(lambda _, identifier: assignments.append(identifier))
+        for theme in ("art", "real", "both"):
+            with self.subTest(theme=theme):
+                apply_theme(self.app, theme)
+                self.wait_for(lambda: bar.horizontalScrollBar().maximum() > 0, "No hay desplazamiento horizontal")
+                self.app.processEvents()
+                chips = [bar.row.itemAt(index).widget() for index in range(bar.row.count() - 1)]
+                self.assertEqual([chip.text() for chip in chips[:3]], ["Arte digital", "Lucía", "Naruto"])
+                self.assertEqual(sum(chip.text() == "Naruto" for chip in chips), 1)
+                self.assertTrue(all(chip.height() >= chip.sizeHint().height() or not isinstance(chip, QPushButton)
+                                    for chip in chips))
+                self.assertTrue(all(chip.mapTo(bar.viewport(), QPoint(0, chip.height())).y() <= bar.viewport().height()
+                                    for chip in chips))
+                self.assertTrue(all(chip.width() >= chip.sizeHint().width() for chip in chips))
+                bar.horizontalScrollBar().setValue(bar.horizontalScrollBar().maximum())
+                self.assertGreater(bar.horizontalScrollBar().value(), 0)
+        naruto = self._proposal_chips(bar)["Naruto"]
+        self.assertTrue(naruto.property("pendingProposal"))
+        naruto.click()
+        self.wait_for(lambda: filters == ["naruto"], "No se conservó el filtro de la etiqueta")
+        self._proposal_action(bar, "Naruto")
+        self._proposal_action(bar, "Bleach")
+        self.assertEqual(proposals, [duplicate, proposal])
+        self._right_release(naruto)
+        menu = next(menu for menu in bar.findChildren(QMenu) if menu.isVisible())
+        next(action for action in menu.actions() if action.text() == "Asignar anime").trigger()
+        menu.hide()
+        self.assertEqual(assignments, [3])
 
     def test_myboru_welcome_and_upgrade_preserve_local_preferences(self):
         fresh = AppPaths(self.paths.project_root / "instalación nueva")
@@ -764,7 +832,7 @@ class GuiTests(unittest.TestCase):
         grid.setCurrentItem(item)
         grid._select(item, Qt.KeyboardModifier.NoModifier)
         self.assertEqual(organizer.label_bar.row.itemAt(0).widget().text(), "Arte digital")
-        self.assertTrue(organizer.candidate_area.isVisible())
+        self.assertIn("Naruto", self._proposal_chips(organizer.label_bar))
         button = next(widget for widget in organizer.label_bar.content.findChildren(QPushButton)
                       if widget.text() == "cabello azul")
         button.click()
@@ -2373,21 +2441,19 @@ class GuiTests(unittest.TestCase):
             wait_grid("a.png", 3)
             grid.itemActivated.emit(grid.item(0))
             self.wait_for(lambda: not organizer.viewer.surface.picture.isNull(), organizer.status.text)
-            chips = organizer.candidate_area.widget().findChildren(QPushButton)
-            self.assertEqual([chip.text() for chip in chips], ["Adventure Time (100 %)", "Looney Tunes (99 %)"])
-            chip = chips[1]
-            self.assertFalse(chip.actions())
-            self._right_release(chip)
+            bar = organizer.viewer.label_bar
+            self.assertCountEqual(self._proposal_chips(bar), ("Adventure Time", "Looney Tunes"))
+            self._proposal_action(bar, "Looney Tunes", filter=True)
             self.assertIsNone(organizer.active_tag)  # The write happens outside the mouse callback.
             wait_grid("a.png", 2)
             self.assertEqual(organizer.active_tag_button.text(), "Looney Tunes")
-            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[1])
+            self._proposal_action(bar, "Looney Tunes", filter=True)
             wait_grid("a.png", 3)
             self.assertIsNone(organizer.active_tag)
-            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[0])
+            self._proposal_action(bar, "Adventure Time", filter=True)
             wait_grid("a.png", 3)
             self.assertEqual(organizer.active_tag.name, "Adventure Time")
-            self._right_release(organizer.candidate_area.widget().findChildren(QPushButton)[1])
+            self._proposal_action(bar, "Looney Tunes", filter=True)
             wait_grid("a.png", 2)
             self.assertEqual(organizer.active_tag.name, "Looney Tunes")
             organizer.viewer.move.emit(True)
@@ -2458,16 +2524,14 @@ class GuiTests(unittest.TestCase):
             item = grid.item(i)
             modifiers = Qt.KeyboardModifier.ControlModifier if i else Qt.KeyboardModifier.NoModifier
             grid.gesture.emit(item, modifiers)
-        chips = organizer.candidate_area.widget().findChildren(QPushButton)
-        self.assertEqual([chip.text() for chip in chips], ["Naruto (99 %)", "Bleach (64 %)"])
-        chip = chips[0]
+        self.assertCountEqual(self._proposal_chips(organizer.label_bar), ("Naruto", "Bleach"))
         with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
-            chip.click()
+            self._proposal_action(organizer.label_bar, "Naruto")
             self.assertIn("2 imágenes", question.call_args.args[2])
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
-            chip.click()
+            self._proposal_action(organizer.label_bar, "Naruto")
             self.wait_for(lambda: "2 identificadas" in organizer.summary.text(), organizer.status.text)
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM image_tags WHERE source=?", (PIXAI_SOURCE,)).fetchone()[0], 4)

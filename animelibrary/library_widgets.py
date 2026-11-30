@@ -1,4 +1,4 @@
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QModelIndex, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QMimeData, QModelIndex, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
@@ -110,6 +110,8 @@ class ImageLabelBar(QScrollArea):
     person_context_requested = Signal(object, int, object)
     type_requested = Signal(object, str)
     assignment_requested = Signal(object, int)
+    proposal_requested = Signal(object)
+    proposal_filter_requested = Signal(object)
 
     def __init__(self, *, reserve_space=False, anime_assignment=False):
         super().__init__()
@@ -118,7 +120,7 @@ class ImageLabelBar(QScrollArea):
         self.setWidgetResizable(True)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setFixedHeight(52)
+        self.horizontalScrollBar().setAccessibleName("Desplazar etiquetas")
         policy = self.sizePolicy()
         policy.setRetainSizeWhenHidden(reserve_space)
         self.setSizePolicy(policy)
@@ -129,10 +131,37 @@ class ImageLabelBar(QScrollArea):
         self.row.setSpacing(6)
         self.setWidget(self.content)
         self.anime_assignment = anime_assignment
-        self._presentation = (None, (), 0, (), (), "")
+        self._presentation = (None, (), 0, (), (), "", ())
+        self._sample_chip = tag_button("Etiqueta", self)
+        self._sample_chip.hide()
+        self._fit_height()
         self.hide()
 
-    def set_entry(self, entry):
+    def _fit_height(self):
+        if not hasattr(self, "_sample_chip"):
+            return
+        margins = self.row.contentsMargins()
+        height = self._sample_chip.sizeHint().height() + margins.top() + margins.bottom()
+        self.setFixedHeight(height + self.horizontalScrollBar().sizeHint().height() + 2 * self.frameWidth())
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._fit_height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_height()
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and event.angleDelta().y():
+            bar = self.horizontalScrollBar()
+            bar.setValue(bar.value() - event.angleDelta().y())
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def set_entry(self, entry, proposals=()):
         labels = entry.display_labels if entry is not None else ()
         person_count = len(entry.confirmed_people) if entry is not None else 0
         anime = entry.anime_labels if entry is not None and self.anime_assignment else ()
@@ -140,9 +169,11 @@ class ImageLabelBar(QScrollArea):
         stamp = (entry.id, entry.digest) if entry is not None else None
         detail = entry.type_detail if entry is not None else ""
         people = entry.people if entry is not None else ()
-        presentation = (stamp, labels, person_count, people, anime, detail)
+        proposals = tuple(proposals) if entry is not None else ()
+        presentation = (stamp, labels, person_count, people, anime, detail, proposals)
         if presentation == self._presentation:
             return
+        previous_stamp = self._presentation[0]
         self._presentation = presentation
         while self.row.count():
             item = self.row.takeAt(0)
@@ -154,12 +185,13 @@ class ImageLabelBar(QScrollArea):
             return
 
         seen = set()
+        proposed = {normalized_tag(candidate.key): candidate for candidate in proposals}
         for position, label in enumerate(labels):
             key = normalized_tag(label)
-            if position > person_count:
-                if key in seen:
-                    continue
-                seen.add(key)
+            if position > person_count and key in seen:
+                continue
+            seen.add(key)
+            candidate = proposed.pop(key, None)
             if position == 0:
                 widget = TypeBadge(entry.image_type)
                 widget.setToolTip("\n".join(part for part in (detail, "Clic derecho para cambiar el tipo de imagen.") if part))
@@ -173,31 +205,78 @@ class ImageLabelBar(QScrollArea):
                 widget = PersonLabelButton(label)
                 widget.setObjectName("tagButton")
                 widget.setToolTip(f"Filtrar por {label}. Clic derecho para revisar asociaciones.")
-                widget.context_requested.connect(
-                    lambda point, item=entry, value=person_id: self.person_context_requested.emit(item, value, point)
-                )
+                def person_menu(point, item=entry, value=person_id):
+                    self.person_context_requested.emit(item, value, point)
+
+                if candidate:
+                    widget.context_requested.connect(
+                        lambda point, value=candidate, action=person_menu:
+                        self._proposal_menu(value, point, "Revisar asociaciones", lambda: action(point))
+                    )
+                else:
+                    widget.context_requested.connect(person_menu)
                 widget.setAccessibleName(f"Filtrar por persona {label}")
                 widget.clicked.connect(
                     lambda _, value=person_id: QTimer.singleShot(0, self, lambda: self.person_requested.emit(value))
                 )
             else:
                 title = label.replace("_", " ")
-                if key in anime_ids:
+                tag_id = anime_ids.get(key)
+                if tag_id is not None or candidate:
                     widget = AnimeLabelButton(title)
                     widget.setObjectName("tagButton")
-                    widget.setToolTip(f"Clic izquierdo para filtrar por {title}. Clic derecho para asignar este anime a la selección.")
-                    widget.assignment_requested.connect(
-                        lambda item=entry, tag_id=anime_ids[key]: self.assignment_requested.emit(item, tag_id)
-                    )
+                    widget.setToolTip(f"Clic izquierdo para filtrar por {title}. Clic derecho para ver acciones.")
+                    if candidate and (not candidate.manual or tag_id is None):
+                        widget.assignment_requested.connect(
+                            lambda chip=widget, proposed=candidate, item=entry, value=tag_id:
+                            self._proposal_menu(proposed, chip.mapToGlobal(chip.rect().bottomLeft()),
+                                                "Asignar anime" if value is not None else None,
+                                                lambda: self.assignment_requested.emit(item, value))
+                        )
+                    else:
+                        widget.assignment_requested.connect(
+                            lambda item=entry, value=tag_id: self.assignment_requested.emit(item, value)
+                        )
                 else:
                     widget = tag_button(title)
                     widget.setToolTip(f"Filtrar por {title}")
                 widget.setAccessibleName(f"Filtrar por {label}")
                 widget.clicked.connect(lambda _, value=key: self._request(value))
+            if candidate and isinstance(widget, QPushButton):
+                self._style_proposal(widget, candidate)
+            self.row.addWidget(widget)
+        for candidate in proposed.values():
+            widget = AnimeLabelButton(candidate.name)
+            widget.setObjectName("tagButton")
+            widget.setProperty("proposalOnly", True)
+            widget.setToolTip("Clic izquierdo para clasificar. Clic derecho para activar o quitar el filtro.")
+            self._style_proposal(widget, candidate)
+            widget.clicked.connect(lambda _, value=candidate: self.proposal_requested.emit(value))
+            widget.assignment_requested.connect(lambda value=candidate: self.proposal_filter_requested.emit(value))
             self.row.addWidget(widget)
         self.row.addStretch()
-        self.horizontalScrollBar().setValue(0)
+        if previous_stamp != stamp:
+            self.horizontalScrollBar().setValue(0)
         self.show()
+
+    @staticmethod
+    def _style_proposal(widget, candidate):
+        widget.setProperty("proposalName", candidate.name)
+        if candidate.manual:
+            return
+        widget.setProperty("pendingProposal", True)
+        score = f" · {candidate.score:.0%}" if candidate.score is not None else ""
+        widget.setToolTip(f"Propuesta pendiente{score}\n{widget.toolTip()}")
+        widget.setAccessibleDescription("Propuesta pendiente de confirmación")
+
+    def _proposal_menu(self, candidate, point, title=None, action=None):
+        menu = QMenu(self)
+        menu.addAction("Confirmar propuesta", lambda: self.proposal_requested.emit(candidate))
+        menu.addAction("Activar o quitar filtro de anime", lambda: self.proposal_filter_requested.emit(candidate))
+        if title:
+            menu.addAction(title, action)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
 
     def _request(self, key):
         # Applying a filter can rebuild the bar and its buttons.

@@ -135,7 +135,12 @@ class SeriesDialog(QDialog):
         with closing(connect(self.database)) as conn:
             return work(conn)
 
+    def done(self, result):
+        self.timer.stop()
+        super().done(result)
+
     def _query(self):
+        self.timer.stop()
         text = self.input.text()
         self.message.clear()
         if not self.filter_only:
@@ -198,18 +203,6 @@ class SeriesDialog(QDialog):
             self.message.setText(str(error))
             return
         self.accept()
-
-
-class CandidateButton(QPushButton):
-    filter_requested = Signal()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            if self.rect().contains(event.position().toPoint()):
-                self.filter_requested.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
 
 
 class DescriptiveTagDialog(QDialog):
@@ -405,21 +398,11 @@ class OrganizationPane(QWidget):
         self.viewer.label_bar.person_context_requested.connect(self._person_menu)
         self.viewer.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.viewer.label_bar.assignment_requested.connect(self._queue_label_assignment)
+        self.viewer.label_bar.proposal_requested.connect(self._assign_candidate)
+        self.viewer.label_bar.proposal_filter_requested.connect(self._queue_candidate_filter)
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
         outer.addWidget(self.stack, 1)
-        self.candidate_area = QScrollArea()
-        self.candidate_area.setWidgetResizable(True)
-        self.candidate_area.setFrameShape(QScrollArea.Shape.NoFrame)
-        self.candidate_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.candidate_area.setFixedHeight(36)
-        policy = self.candidate_area.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
-        self.candidate_area.setSizePolicy(policy)
-        self._shown_candidates = None
-        self.candidate_area.setAccessibleName("Candidatos para la selección")
-        self.candidate_area.hide()
-        outer.addWidget(self.candidate_area)
         self.status = plain_label()
         self.status.setWordWrap(True)
         self.activity = plain_label()
@@ -585,12 +568,13 @@ class OrganizationPane(QWidget):
         grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
         self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
-        self.label_bar.setFixedHeight(39)
         self.label_bar.filter_requested.connect(self._set_content_tag)
         self.label_bar.person_requested.connect(self.filter_person)
         self.label_bar.person_context_requested.connect(self._person_menu)
         self.label_bar.type_requested.connect(self.quick_type_requested.emit)
         self.label_bar.assignment_requested.connect(self._queue_label_assignment)
+        self.label_bar.proposal_requested.connect(self._assign_candidate)
+        self.label_bar.proposal_filter_requested.connect(self._queue_candidate_filter)
         grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
         self.prev_page = QPushButton("←")
@@ -971,7 +955,9 @@ class OrganizationPane(QWidget):
                         self._back()
                     else:
                         if current.entry != self.current.entry:
-                            self.viewer.open_entry(current.entry)
+                            self.viewer.open_entry(current.entry, proposals=current.candidates if self.anime_enabled else ())
+                        elif current.candidates != self.current.candidates:
+                            self.viewer.set_proposals(current.candidates if self.anime_enabled else ())
                         self.current = current
                 self._results(page, counts, capacity, incremental=affected is not None)
                 self._querying = False
@@ -1051,32 +1037,13 @@ class OrganizationPane(QWidget):
         self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
         self.manual_move.setEnabled(self.grid.isEnabled() and bool(selected))
         visible = self.grid.focused_payload(on_page=True)
-        self.label_bar.set_entry(visible.entry if visible else None)
+        proposals = visible.candidates if visible and self.anime_enabled else ()
+        self.label_bar.set_entry(visible.entry if visible else None, proposals)
         focus = self.current or self.grid.focused_payload()
         if focus:
             self.detail.setPlainText(self._describe(focus))
         else:
             self.detail.clear()
-        candidates = focus.candidates if self.anime_enabled and focus else ()
-        if candidates == self._shown_candidates:
-            return
-        self._shown_candidates = candidates
-        content = QWidget()
-        row = QHBoxLayout(content)
-        row.setContentsMargins(0, 0, 0, 0)
-        for candidate in candidates:
-            chip = CandidateButton(self._candidate_label(candidate))
-            chip.setObjectName("tagButton")
-            chip.clicked.connect(lambda _, value=candidate: self._assign_candidate(value))
-            chip.setToolTip("Clic izquierdo para clasificar. Clic derecho para activar o quitar el filtro.")
-            chip.filter_requested.connect(lambda value=candidate: self._queue_candidate_filter(value))
-            row.addWidget(chip)
-        row.addStretch()
-        if previous := self.candidate_area.takeWidget():
-            previous.hide()
-            previous.deleteLater()
-        self.candidate_area.setWidget(content)
-        self.candidate_area.setVisible(bool(candidates))
 
     def _queue_candidate_filter(self, candidate):
         # Applying a filter rebuilds the candidate widgets after the mouse event has finished.
@@ -1292,7 +1259,7 @@ class OrganizationPane(QWidget):
         self.navigation += 1
         self.current = proposal
         self.stack.setCurrentIndex(1)
-        self.viewer.open_entry(proposal.entry)
+        self.viewer.open_entry(proposal.entry, proposals=proposal.candidates if self.anime_enabled else ())
         self.viewer.setFocus()
         self._details()
 
