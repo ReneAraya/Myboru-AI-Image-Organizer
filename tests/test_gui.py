@@ -35,14 +35,14 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
-from animelibrary.organization_ui import DescriptiveTagDialog
+from animelibrary.organization_ui import DescriptiveTagDialog, OrganizationActions
 from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.siglip import ImageTypeDecision, METHOD, PRIOR_METHODS
 from animelibrary.type_jobs import save_type_result
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import ImageEntry, MAX_SEARCH_TAGS, search_tokens
-from animelibrary.library_widgets import AnimeLabelButton, ImageLabelBar, SELECTED_ROLE
+from animelibrary.library_widgets import AnimeLabelButton, ImageLabelBar, PageNavigator, SELECTED_ROLE
 from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
@@ -1216,7 +1216,7 @@ class GuiTests(unittest.TestCase):
                           organizer.summary.text)
 
         expect({"arte.png"})
-        self.assertTrue(organizer.assign_anime.isVisible())
+        self.assertTrue(organizer.assign_anime.isVisible() or organizer.assign_anime in organizer.toolbar.omitted)
         self.assertTrue(organizer.approve.isEnabled())
         selector = organizer.profile_selector
         self.assertTrue(selector.isVisible())
@@ -1230,11 +1230,13 @@ class GuiTests(unittest.TestCase):
         expect({"foto.png"})
         self.assertTrue(organizer.assign_anime.isHidden())
         self.assertTrue(organizer.approve.isHidden())
+        self.assertNotIn(organizer.assign_anime, organizer.toolbar.omitted)
+        self.assertNotIn(organizer.approve, organizer.toolbar.omitted)
         self.assertTrue(organizer.analyze_button.isVisible())
         self.assertTrue(organizer.active_tag_button.isVisible())
         self.assertTrue(organizer.all_tags.isVisible())
         self.assertTrue(organizer.clear_active_tag.isVisible())
-        self.assertTrue(organizer.manual_move.isVisible())
+        self.assertTrue(organizer.manual_move.isVisible() or organizer.manual_move in organizer.toolbar.omitted)
         self.assertFalse(window._can_organize())
         self.assertTrue(organizer.state_filter.isVisible())
         self.assertEqual(organizer.state_filter.count(), 4)
@@ -1253,7 +1255,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.paths.load_preferences().profile, "both")
         self.assertEqual(self.app.property("myboruTheme"), "both")
         expect({"arte.png", "foto.png"})
-        self.assertTrue(organizer.assign_anime.isVisible())
+        self.assertTrue(organizer.assign_anime.isVisible() or organizer.assign_anime in organizer.toolbar.omitted)
         self.assertTrue(organizer.system_selector.isVisible())
         organizer.system_selector.setCurrentIndex(organizer.system_selector.findData("real"))
         expect({"foto.png"})
@@ -1713,6 +1715,114 @@ class GuiTests(unittest.TestCase):
         self.addCleanup(close, reopened)
         self.assertEqual(reopened.library.thumbnail_size.level.text(), "6 / 6")
         self.assertEqual(reopened.library.grid.gridSize(), grid.gridSize())
+
+    def test_numbered_pages_preserve_gallery_selection_and_clamp_after_filter(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        for folder in (self.source, destination):
+            for index in range(20):
+                with Image.new("RGB", (12, 12), (index, 0, folder == destination)) as image:
+                    image.save(folder / f"{index:02}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            self._index_art(conn, (self.source, destination))
+            for row in conn.execute("SELECT id,name FROM images").fetchall():
+                edit_label(conn, row["id"], "visual", "mantener")
+                if row["name"] in ("00.png", "01.png"):
+                    edit_label(conn, row["id"], "visual", "reducir")
+
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        org_pane, library = window.organization, window.library
+        for pane in (org_pane, library):
+            self.enterContext(patch.object(pane.grid, "visible_capacity", return_value=1))
+        window.resize(1350, 810)
+        window.show()
+        for pane in (library, org_pane):
+            is_library = pane is library
+            with self.subTest(pane=window.tabs.tabText(window.tabs.indexOf(pane))):
+                window.tabs.setCurrentWidget(pane)
+                ready = lambda page: pane.grid.isEnabled() and pane.pager.isEnabled() and pane.pager._current == page
+                self.wait_for(lambda: ready(0) and pane.grid.count() == 1, "No abrió la primera página")
+                tag = pane.add_search_tag if is_library else pane._set_content_tag
+                tag("mantener")
+                self.wait_for(lambda: ready(0) and pane.pager._total == 20, "No se aplicó el filtro")
+                item = pane.grid.item(0)
+                pane.grid.gesture.emit(item, Qt.KeyboardModifier.NoModifier)
+                selected = set(pane.grid.selected)
+                self.assertTrue(selected)
+                self.assertFalse(pane.first_page.isEnabled())
+                pane.last_page.click()
+                self.wait_for(lambda: ready(19), "No abrió la última página")
+                self.assertFalse(pane.last_page.isEnabled())
+                self.assertEqual(set(pane.grid.selected), selected)
+                jump = pane.load_page if is_library else pane.refresh
+                jump(11)
+                self.wait_for(lambda: ready(11), "No abrió la página 12")
+                buttons = [button for button in pane.pager._numbers if button.isVisible()]
+                self.assertEqual([int(button.text()) for button in buttons], list(range(10, 18)))
+                self.assertEqual([button.text() for button in buttons if button.isChecked()], ["12"])
+                next(button for button in buttons if button.text() == "16").click()
+                self.wait_for(lambda: ready(15), "No abrió la página numérica")
+                self.assertEqual(set(pane.grid.selected), selected)
+                tag("reducir")
+                self.wait_for(lambda: pane.grid.isEnabled() and pane.pager._total == 2, "No se redujo el número de páginas")
+                jump(19)
+                self.wait_for(lambda: ready(1), "No se corrigió la página activa")
+                self.assertFalse(pane.last_page.isEnabled())
+
+    def test_paginator_keeps_navigation_at_narrow_width(self):
+        ends = [QPushButton(text) for text in ("«", "‹", "›", "»")]
+        for control in ends:
+            control.setProperty("compact", True)
+        pager = PageNavigator(ends[0], ends[1], QLabel(), ends[2], ends[3])
+        self.addCleanup(pager.close)
+        pager.ensurePolished()
+        pager.update_pages(11, 20)
+        pager.resize(pager.minimumSizeHint().width(), pager.sizeHint().height())
+        pager.show()
+        self.app.processEvents()
+        self.assertEqual([button.text() for button in pager._numbers if button.isVisible()], ["12"])
+        self.assertTrue(all(control.isVisible() and control.isEnabled() for control in ends))
+
+    def test_organization_toolbar_fits_controls_and_reuses_overflow_menus(self):
+        toolbar = OrganizationActions()
+        self.addCleanup(toolbar.close)
+        controls = [QPushButton(text) for text in (
+            "Herramientas", "Etiquetas de selección", "Deshacer…", "Detalles",
+            "Asignar anime…", "Mover", "Aprobar propuestas",
+        )]
+        for button in controls:
+            toolbar.layout().addWidget(button)
+        tools = QMenu(controls[2])
+        tools.addAction("Último movimiento…")
+        controls[2].setMenu(tools)
+        details = controls[3]
+        details.setCheckable(True)
+        toolbar.finish(QLabel("2 seleccionadas"))
+        toolbar.ensurePolished()
+        toolbar.resize(sum(button.sizeHint().width() for button in controls) + toolbar.count.sizeHint().width() + 80,
+                       toolbar.sizeHint().height())
+        toolbar.show()
+        self.app.processEvents()
+        self.assertTrue(all(button.isVisible() for button in controls))
+        self.assertFalse(toolbar.more.isVisible())
+        self.assertLessEqual(toolbar.height(), max(button.sizeHint().height() for button in controls) + 2)
+        toolbar.resize(toolbar.more.sizeHint().width() + toolbar.count.sizeHint().width() + 20,
+                       toolbar.height())
+        self.app.processEvents()
+        self.assertTrue(toolbar.more.isVisible())
+        toolbar._populate_overflow()
+        actions = {action.text(): action for action in toolbar.overflow.actions()}
+        self.assertIs(actions["Deshacer…"].menu(), tools)
+        actions["Detalles"].trigger()
+        self.assertTrue(details.isChecked())
+        toolbar.set_available((controls[4], controls[6]), False)
+        toolbar._populate_overflow()
+        self.assertFalse({"Asignar anime…", "Aprobar propuestas"} &
+                         {action.text() for action in toolbar.overflow.actions()})
+        self.assertTrue(all(button.isHidden() for button in (controls[4], controls[6])))
 
     def test_library_selection_modifiers_and_ids_across_pages(self):
         for number in range(6):
@@ -2211,6 +2321,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(hasattr(library, "category_tabs"))
         window.tabs.setCurrentWidget(organizer)
         self.assertEqual(organizer._destination(), destination)
+        self.app.processEvents()
         toolbar = organizer.findChild(QWidget, "organizationActions")
         action_row = toolbar.layout()
         actions = [widget for i in range(action_row.count())
@@ -2220,8 +2331,10 @@ class GuiTests(unittest.TestCase):
                           "Asignar anime…", "Mover", "Aprobar propuestas"])
         self.assertTrue(all(widget.toolTip() for widget in actions if widget is not organizer.label_tools))
         self.assertTrue(all(button.text() != "Excluir" for button in organizer.findChildren(QPushButton)))
+        shown = [control for control in actions if control.isVisible()]
         self.assertTrue(all(left.geometry().right() < right.geometry().left()
-                            for left, right in zip(actions, actions[1:])))
+                            for left, right in zip(shown, shown[1:])))
+        self.assertEqual(set(shown) | set(toolbar.omitted), set(actions))
         actions[3].click()
         self.assertTrue(organizer.detail.isVisible())
         actions[3].click()

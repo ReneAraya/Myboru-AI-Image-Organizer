@@ -182,6 +182,7 @@ La instalación de dependencias y la descarga manual del modelo pueden requerir 
 - El escaneo y la IA abren los originales en modo lectura. Windows gestiona la fecha de último acceso según la configuración del sistema de archivos. [Comportamiento de NTFS](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior).
 - El indexador reutiliza la huella cuando coinciden tamaño, fechas e identidad del archivo. Lee hasta cuatro archivos nuevos o modificados en paralelo y guarda los lotes confirmados en SQLite. Los cambios en una carpeta ya visitada durante una sesión se detectan en un escaneo nuevo.
 - **Registro del escaneo** se abre bajo demanda y sigue recibiendo eventos cuando está cerrado. **Resumen técnico…** reúne recuentos y tiempos sin nombres ni rutas. El banner global muestra el trabajo en curso y los avisos, que también se pueden volver a abrir desde **Avisos…**. [Diagnóstico y benchmark](docs/rendimiento-3.4.6.md).
+- Organizar reúne etiquetas y propuestas en una fila desplazable. Biblioteca y Organizar comparten la navegación por números de página. [Rendimiento y controles de Myboru 3.4.6.1](docs/rendimiento-3.4.6.1.md).
 
 La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
 

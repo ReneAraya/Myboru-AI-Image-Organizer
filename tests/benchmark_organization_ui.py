@@ -23,7 +23,7 @@ def run_case(code, folder):
     sys.path.insert(0, str(code))
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtCore import QTimer, Qt
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QWidget
 
     from animelibrary.config import AppPaths
     from animelibrary.database import Catalog, UPSERT_IMAGE, connect, initialize
@@ -191,6 +191,10 @@ def run_case(code, folder):
 
         report[name] = dict(selection=select, viewer=opened, filter=changed_filter,
                             move=update(False), delete=update(True))
+        if name == "organizar":
+            toolbar = next(widget for widget in pane.findChildren(QWidget)
+                           if widget.accessibleName() == "Acciones de Organizar")
+            report[name]["layout"] = {"toolbar_height": toolbar.height(), "grid_height": pane.grid.height()}
     timer.stop()
     window.close()
     settle(lambda: not window._busy())

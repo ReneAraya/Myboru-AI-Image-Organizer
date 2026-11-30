@@ -2,12 +2,12 @@ from contextlib import closing
 from pathlib import Path
 from sqlite3 import Error as SqlError
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QFormLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QSizePolicy, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import locations as storage
@@ -18,7 +18,7 @@ from .face_review_ui import PersonFilter
 from .groups_ui import GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import PROFILES
-from .library_widgets import ImageLabelBar, TileGrid, grid_footer
+from .library_widgets import ImageLabelBar, PageNavigator, TileGrid, grid_footer
 from .file_ops import MOVEMENT_LIMIT
 from .people_strip import PeopleStrip
 from .viewer import Viewer
@@ -40,6 +40,85 @@ def plain_label(text=""):
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
+
+
+class OrganizationActions(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("organizationActions")
+        self.setAccessibleName("Acciones de Organizar")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self.controls = ()
+        self.omitted = ()
+        self.unavailable = set()
+
+    def finish(self, count):
+        row = self.layout()
+        self.controls = tuple(row.itemAt(i).widget() for i in range(row.count()))
+        self.count = count
+        self.more = QToolButton(text="Más acciones")
+        self.more.setToolTip("Muestra las acciones de Organizar que no caben en la barra.")
+        self.more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.overflow = QMenu(self.more)
+        self.overflow.aboutToShow.connect(self._populate_overflow)
+        self.more.setMenu(self.overflow)
+        row.addWidget(self.more)
+        row.addStretch()
+        row.addWidget(count)
+        self.more.hide()
+
+    def set_available(self, controls, available):
+        if available:
+            self.unavailable.difference_update(controls)
+        else:
+            self.unavailable.update(controls)
+        self.reflow()
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Show, QEvent.Type.Resize):
+            self.reflow()
+        return result
+
+    def reflow(self):
+        if not self.controls:
+            return
+        candidates = [button for button in self.controls if button not in self.unavailable]
+        spacing = self.layout().spacing()
+        available = self.width() - self.count.sizeHint().width() - spacing
+        widths = [button.sizeHint().width() + spacing for button in candidates]
+        total = sum(widths)
+        visible = len(candidates)
+        if total > available:
+            available -= self.more.sizeHint().width() + spacing
+            while visible > 0 and total > available:
+                visible -= 1
+                total -= widths[visible]
+        shown, omitted = candidates[:visible], candidates[visible:]
+        for button in self.controls:
+            show = button in shown
+            if button.isHidden() == show:
+                button.setVisible(show)
+        self.omitted = tuple(omitted)
+        if self.more.isHidden() == bool(omitted):
+            self.more.setVisible(bool(omitted))
+
+    def _populate_overflow(self):
+        self.overflow.clear()
+        for button in self.omitted:
+            action = self.overflow.addAction(button.text())
+            action.setToolTip(button.toolTip())
+            action.setEnabled(button.isEnabled())
+            if menu := button.menu():
+                action.setMenu(menu)
+            else:
+                action.setCheckable(button.isCheckable())
+                action.setChecked(button.isChecked())
+                action.triggered.connect(lambda checked, control=button: control.click())
 
 
 class SeriesList(QListWidget):
@@ -387,7 +466,8 @@ class OrganizationPane(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._grid_page())
-        outer.addWidget(self._organize_controls())
+        self.toolbar = self._organize_controls()
+        outer.addWidget(self.toolbar)
         self.viewer = Viewer(paths.database, self.views, anime_assignment=True)
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._navigate)
@@ -437,8 +517,8 @@ class OrganizationPane(QWidget):
         self.people_strip.set_scope(show_faces)
         self.face_filter.setVisible(show_faces)
         self.system_selector.setVisible(self.profile == "both")
-        for control in (self.show_drop, self.assign_anime, self.approve):
-            control.setVisible(self.anime_enabled)
+        self.show_drop.setVisible(self.anime_enabled)
+        self.toolbar.set_available((self.assign_anime, self.approve), self.anime_enabled)
         self.drop_panel.setVisible(self.anime_enabled and self.show_drop.isChecked())
         for action in self._anime_actions:
             action.setVisible(self.anime_enabled)
@@ -491,17 +571,8 @@ class OrganizationPane(QWidget):
             return work(conn)
 
     def _organize_controls(self):
-        bar = QScrollArea(widgetResizable=True)
-        bar.setAccessibleName("Acciones de Organizar")
-        bar.setFrameShape(QScrollArea.Shape.NoFrame)
-        bar.setSizeAdjustPolicy(QScrollArea.SizeAdjustPolicy.AdjustToContents)
-        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        bar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        content = QWidget()
-        content.setObjectName("organizationActions")
-        row = QHBoxLayout(content)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        bar = OrganizationActions()
+        row = bar.layout()
         tools = QPushButton("Herramientas")
         tools.setToolTip("Abre la preparación de propuestas del filtro, el historial y la gestión de series.")
         actions = QMenu(tools)
@@ -539,10 +610,8 @@ class OrganizationPane(QWidget):
         self.approve = button("Aprobar propuestas", self._apply, row)
         self.approve.setToolTip("Revisa las propuestas de organización y permite confirmar el movimiento de las imágenes seleccionadas.")
         self.approve.setEnabled(False)
-        row.addStretch()
         self.selection_count = plain_label()
-        row.addWidget(self.selection_count)
-        bar.setWidget(content)
+        bar.finish(self.selection_count)
         return bar
 
     def _grid_page(self):
@@ -577,25 +646,25 @@ class OrganizationPane(QWidget):
         self.label_bar.proposal_filter_requested.connect(self._queue_candidate_filter)
         grid_column.addWidget(self.label_bar)
         self.thumbnail_size = self.sizes.controls()
-        self.prev_page = QPushButton("←")
+        self.prev_page = QPushButton("‹")
         self.prev_page.setAccessibleName("Página anterior")
         self.prev_page.setToolTip("Abre la página anterior de las propuestas filtradas.")
         self.prev_page.clicked.connect(lambda: self.refresh(self.index - 1, reuse_counts=True))
         self.page_label = plain_label()
-        self.next_page = QPushButton("→")
+        self.next_page = QPushButton("›")
         self.next_page.setAccessibleName("Página siguiente")
         self.next_page.setToolTip("Abre la siguiente página de las propuestas filtradas.")
         self.next_page.clicked.connect(lambda: self.refresh(self.index + 1, reuse_counts=True))
-        self.first_page = QPushButton("⇤", accessibleName="Primera página",
+        self.first_page = QPushButton("«", accessibleName="Primera página",
                                      clicked=lambda: self.refresh(0, reuse_counts=True))
-        self.last_page = QPushButton("⇥", accessibleName="Última página",
+        self.last_page = QPushButton("»", accessibleName="Última página",
                                     clicked=lambda: self.refresh(self._last_page_index, reuse_counts=True))
         for control in (self.first_page, self.prev_page, self.next_page, self.last_page):
             control.setToolTip(control.accessibleName())
             control.setProperty("compact", True)
-            control.setEnabled(False)
-        grid_column.addLayout(grid_footer(self.thumbnail_size, self.first_page, self.prev_page,
-                                          self.page_label, self.next_page, self.last_page))
+        self.pager = PageNavigator(self.first_page, self.prev_page, self.page_label, self.next_page, self.last_page)
+        self.pager.requested.connect(lambda page: self.refresh(page, reuse_counts=True))
+        grid_column.addLayout(grid_footer(self.thumbnail_size, self.pager))
         gallery.addLayout(grid_column, 1)
         self.drop_panel = QWidget()
         drop = QVBoxLayout(self.drop_panel)
@@ -916,6 +985,7 @@ class OrganizationPane(QWidget):
                     known[entry.id] = entry
         self.grid.cancel_thumbnails()
         self.grid.setEnabled(False)
+        self.pager.setEnabled(False)
         self.manual_move.setEnabled(False)
         self.approve.setEnabled(False)
         self._querying = True
@@ -996,12 +1066,9 @@ class OrganizationPane(QWidget):
             summary += f" · {total:,} con los filtros activos"
         self.summary.setText(summary.replace(",", "."))
         pages = max(1, (total + capacity - 1) // capacity)
-        self.page_label.setText(f"Página {self.index + 1} / {pages}")
         self._last_page_index = pages - 1
-        self.first_page.setEnabled(self.index > 0)
-        self.prev_page.setEnabled(self.index > 0)
-        self.next_page.setEnabled(self.index < self._last_page_index)
-        self.last_page.setEnabled(self.index < self._last_page_index)
+        self.pager.update_pages(self.index, pages)
+        self.pager.setEnabled(True)
         self.approve.setEnabled(self.anime_enabled and bool(approved))
         self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe, incremental=incremental)
 

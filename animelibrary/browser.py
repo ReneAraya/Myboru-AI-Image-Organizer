@@ -20,7 +20,7 @@ from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
 )
-from .library_widgets import ImageLabelBar, SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
+from .library_widgets import ImageLabelBar, PageNavigator, SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
 from .locations import checked_neighbor, checked_page, verify_entries, visible_selection
 from .people_strip import PeopleStrip
 from .profiles import PROFILES
@@ -265,19 +265,17 @@ class LibraryPane(QWidget):
         results.addWidget(self.label_bar)
         self._sync_selection()
         self.thumbnail_size = self.sizes.controls()
-        self.first_page = QPushButton("Primera")
-        self.first_page.setToolTip("Vuelve a la primera página de la búsqueda actual.")
-        self.prior = QPushButton("←")
-        self.prior.setToolTip("Abre la página anterior de resultados.")
-        self.following = QPushButton("→")
-        self.following.setToolTip("Abre la siguiente página de resultados.")
         self.page_label = QLabel()
-        self.prior.setAccessibleName("Página anterior")
-        self.following.setAccessibleName("Página siguiente")
-        self.first_page.clicked.connect(lambda: self.load_page(0))
-        self.prior.clicked.connect(lambda: self.load_page(self.page_index - 1))
-        self.following.clicked.connect(lambda: self.load_page(self.page_index + 1))
-        results.addLayout(grid_footer(self.thumbnail_size, self.first_page, self.prior, self.page_label, self.following))
+        self.first_page = QPushButton("«", accessibleName="Primera página", clicked=lambda: self.load_page(0))
+        self.prior = QPushButton("‹", accessibleName="Página anterior", clicked=lambda: self.load_page(self.page_index - 1))
+        self.following = QPushButton("›", accessibleName="Página siguiente", clicked=lambda: self.load_page(self.page_index + 1))
+        self.last_page = QPushButton("»", accessibleName="Última página", clicked=lambda: self.load_page(self._last_page_index))
+        for control in (self.first_page, self.prior, self.following, self.last_page):
+            control.setToolTip(control.accessibleName())
+            control.setProperty("compact", True)
+        self.pager = PageNavigator(self.first_page, self.prior, self.page_label, self.following, self.last_page)
+        self.pager.requested.connect(self.load_page)
+        results.addLayout(grid_footer(self.thumbnail_size, self.pager))
         columns.addLayout(results, 1)
         layout.addLayout(columns, 1)
         return widget
@@ -606,8 +604,7 @@ class LibraryPane(QWidget):
         self.count.setText("Buscando imágenes…")
         self.grid.setEnabled(False)
         self._sync_selection()
-        for control in (self.first_page, self.prior, self.following):
-            control.setEnabled(False)
+        self.pager.setEnabled(False)
         picked = tuple(self.grid.selected)
 
         def load(conn):
@@ -643,10 +640,9 @@ class LibraryPane(QWidget):
         else:
             self.count.setText("Sin resultados")
         pages = max(1, (result.total + capacity - 1) // capacity)
-        self.page_label.setText(f"Página {result.index + 1} / {pages}")
-        self.prior.setEnabled(result.index > 0)
-        self.first_page.setEnabled(result.index > 0)
-        self.following.setEnabled(result.index + 1 < pages)
+        self._last_page_index = pages - 1
+        self.pager.update_pages(result.index, pages)
+        self.pager.setEnabled(True)
         self.grid.set_entries(
             result.rows, lambda entry: entry,
             lambda entry: f"{entry.path}\n" + " · ".join(entry.display_labels),

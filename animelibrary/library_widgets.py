@@ -2,7 +2,7 @@ from PySide6.QtCore import QEvent, QItemSelectionModel, QMimeData, QModelIndex, 
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
-    QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
+    QLayout, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
 )
 
 from .background import TaskPool, submit
@@ -352,14 +352,96 @@ class ThumbnailSizeControl(QFrame):
         self.larger.setEnabled(index + 1 < len(TILE_SIZES))
 
 
-def grid_footer(thumbnail_size, *controls):
-    paginator = QWidget()
-    paginator.setObjectName("gridPaginator")
-    pages = QHBoxLayout(paginator)
-    pages.setContentsMargins(6, 0, 6, 0)
-    for control in controls:
-        pages.addWidget(control)
+class PageNavigator(QWidget):
+    requested = Signal(int)
 
+    def __init__(self, first, prior, summary, following, last):
+        super().__init__()
+        self.setObjectName("gridPaginator")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._current, self._total = 0, 1
+        self._ends = (first, prior, following, last)
+        self.summary = summary
+        summary.setParent(self)
+        summary.hide()
+        self._numbers = []
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        row.addStretch()
+        for button in (first, prior):
+            row.addWidget(button)
+        for _ in range(8):
+            button = QPushButton()
+            button.setProperty("compact", True)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _, chip=button: self.requested.emit(int(chip.text()) - 1))
+            self._numbers.append(button)
+            row.addWidget(button)
+        for button in (following, last):
+            row.addWidget(button)
+        row.addStretch()
+        self.update_pages(0, 1)
+
+    def _number_width(self):
+        button = self._numbers[0]
+        return button.fontMetrics().horizontalAdvance(str(self._total)) + 22
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        width = sum(button.sizeHint().width() for button in self._ends)
+        return QSize(width + self._number_width() + 6 * self.layout().spacing(), hint.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_numbers()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_numbers()
+
+    def update_pages(self, current, total):
+        self._current, self._total = current, total
+        summary = f"Página {current + 1} / {total}"
+        self.summary.setText(summary)
+        self.setAccessibleName(summary)
+        first, prior, following, last = self._ends
+        for button, enabled in ((first, current > 0), (prior, current > 0),
+                                (following, current + 1 < total), (last, current + 1 < total)):
+            button.setEnabled(enabled)
+        self._fit_numbers()
+
+    def _fit_numbers(self):
+        current = self._current
+        left = list(range(max(0, current - 2), current))
+        right = list(range(current + 1, min(self._total, current + 6)))
+        spacing = self.layout().spacing()
+        width = self._number_width()
+        ends = sum(button.sizeHint().width() for button in self._ends) + 5 * spacing
+        limit = max(1, (self.width() - ends) // (width + spacing))
+        while len(left) + len(right) + 1 > limit:
+            if len(right) >= len(left):
+                right.pop()
+            else:
+                left.pop(0)
+        numbers = [*left, current, *right]
+        for index, button in enumerate(self._numbers):
+            if index >= len(numbers):
+                button.hide()
+                continue
+            page = numbers[index]
+            text = str(page + 1)
+            button.setFixedWidth(width)
+            button.setText(text)
+            button.setChecked(page == current)
+            button.setEnabled(page != current)
+            button.setAccessibleName(self.summary.text() if page == current else f"Ir a la página {text}")
+            button.setToolTip(button.accessibleName())
+            button.show()
+
+
+def grid_footer(thumbnail_size, paginator):
     row = QGridLayout()
     row.setHorizontalSpacing(0)
     thumbnail_size.ensurePolished()
@@ -367,8 +449,9 @@ def grid_footer(thumbnail_size, *controls):
     for column in (0, 2):
         row.setColumnMinimumWidth(column, side_width)
         row.setColumnStretch(column, 1)
+    row.setColumnStretch(1, 10)
     row.addWidget(thumbnail_size, 0, 0, Qt.AlignmentFlag.AlignLeft)
-    row.addWidget(paginator, 0, 1, Qt.AlignmentFlag.AlignHCenter)
+    row.addWidget(paginator, 0, 1)
     return row
 
 

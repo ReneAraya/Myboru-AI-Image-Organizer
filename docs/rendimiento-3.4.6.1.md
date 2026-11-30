@@ -32,6 +32,12 @@ En Organizar, la cuadrícula y el visor muestran el tipo visual amarillo, las pe
 
 Cuando la fila desborda, la barra horizontal dispone de su propia altura. Se puede arrastrar o usar Mayús más la rueda para recorrer etiquetas largas.
 
+## Paginación y herramientas
+
+Biblioteca y Organizar comparten un paginador con primera, anterior, siguiente y última. Los números permiten saltar hasta dos páginas hacia atrás y cinco hacia delante. La página activa se marca. El total está disponible en la ayuda emergente y en el nombre accesible del paginador. Con poco ancho se reducen los números intermedios. Los saltos aplican el filtro vigente y conservan las selecciones compatibles.
+
+La barra de Organizar toma la altura de sus controles. **Más acciones** muestra los botones que no caben y reutiliza sus menús. Las acciones que el perfil oculta no se ofrecen en ese menú. En la comparación offscreen de 1.180 × 826, la barra pasó de 72 a 26 px y la cuadrícula, con la fila de etiquetas unificada, de 408 a 496 px de alto.
+
 ## Validación manual pendiente
 
 - Etapas visuales de Análisis.
