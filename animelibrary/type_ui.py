@@ -58,8 +58,9 @@ class TypePane(QWidget):
     download_percent = Signal(int)
     model_changed = Signal()
 
-    def __init__(self, paths, can_start, selected_ids, notify):
+    def __init__(self, paths, can_start, selected_ids, notify, *, banners=None):
         super().__init__()
+        self.banners = banners
         self.paths, self.can_start, self.selected_ids, self.notify = paths, can_start, selected_ids, notify
         self.worker = None
         self.installing = self.closing = self.paused = self.cancelling = False
@@ -251,6 +252,9 @@ class TypePane(QWidget):
         self.started = monotonic()
         self.timer.start()
         self.status.setText("Preparando SigLIP 2…")
+        if self.banners is not None:
+            self.banners.resolve("type")
+            self.banners.process("type", "Clasificación visual", "Preparando SigLIP 2", cancel=self._cancel)
         self.bar.setRange(0, max(1, total))
         self.bar.setValue(0)
         self._show_bar()
@@ -293,6 +297,17 @@ class TypePane(QWidget):
                 f" · {progress.review} para revisión · {progress.errors} errores"
             )
         self._show_bar()
+        if self.banners is not None:
+            if progress.status in ("running", "paused"):
+                self.banners.process("type", "Clasificación visual", "SigLIP 2",
+                                     status="cancelling" if self.cancelling else progress.status,
+                                     count=progress.processed, total=progress.total,
+                                     pause=self._resume if progress.status == "paused" else self._pause, cancel=self._cancel)
+            else:
+                self.banners.finish("type")
+                if progress.errors:
+                    self.banners.problem("type", "Clasificación parcial",
+                                         f"{progress.errors} imágenes requieren revisión.", details=self.log.toPlainText)
 
     def _pause(self):
         if self.worker is not None and not self.cancelling:
@@ -317,9 +332,15 @@ class TypePane(QWidget):
         self._stop_time()
         self.status.setText("La clasificación se interrumpió.")
         self.log.appendPlainText(error)
+        if self.banners is not None:
+            self.banners.finish("type")
+            self.banners.problem("type", "Clasificación interrumpida",
+                                 "Consulta el motivo en los detalles.", details=error)
 
     def _finished(self):
         worker, self.worker = self.worker, None
+        if self.banners is not None:
+            self.banners.finish("type")
         if worker is None:
             return
         self._stop_time()

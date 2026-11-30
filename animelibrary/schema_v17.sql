@@ -1,0 +1,1 @@
+ALTER TABLE scans ADD COLUMN performance TEXT NOT NULL DEFAULT '{}';

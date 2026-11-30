@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 from .duplicates import content_digest
 from .headers import read_header
@@ -127,7 +128,7 @@ def open_original(path: Path, *, locked=False, allow_delete=False):
 
 
 def read_image(
-    record: ImageRecord, checkpoint: Callable[[], None]
+    record: ImageRecord, checkpoint: Callable[[], None], *, timings=None
 ) -> tuple[ImageRecord, ScanError | None]:
     header_error = None
     path = record.path
@@ -140,6 +141,7 @@ def read_image(
             if record.size is not None and signature(opened) != signature(record):
                 raise OSError("El archivo cambió antes de abrirlo")
             record = opened
+            header_start = perf_counter()
             try:
                 image_format, width, height = read_header(stream, record.size)
                 record = replace(record, format=image_format, width=width, height=height)
@@ -147,9 +149,29 @@ def read_image(
                 # A parser failure does not prevent hashing an otherwise readable file.
                 message = str(error) or type(error).__name__
                 header_error = ScanError(path, "Cabecera", message)
+            finally:
+                if timings is not None:
+                    timings["headers"] += perf_counter() - header_start
 
             stream.seek(0)
-            digest = content_digest(stream, checkpoint, opened.size)
+            if timings is None:
+                digest = content_digest(stream, checkpoint, opened.size)
+            else:
+                hash_start = perf_counter()
+                waiting = 0.0
+
+                def check():
+                    nonlocal waiting
+                    start = perf_counter()
+                    try:
+                        checkpoint()
+                    finally:
+                        waiting += perf_counter() - start
+
+                try:
+                    digest = content_digest(stream, check, opened.size)
+                finally:
+                    timings["hashing"] += max(0.0, perf_counter() - hash_start - waiting)
             if signature(image_record(path, os.fstat(stream.fileno()))) != signature(record):
                 raise OSError("El archivo cambió durante la lectura")
             if signature(quick_record(path)) != signature(record):

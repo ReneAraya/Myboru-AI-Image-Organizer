@@ -26,6 +26,26 @@ class ScanError:
 
 
 @dataclass(frozen=True, slots=True)
+class ScanMetrics:
+    new: int = 0
+    unchanged: int = 0
+    modified: int = 0
+    discovery: float = 0.0
+    indexing: float = 0.0
+    hashing: float = 0.0
+    headers: float = 0.0
+    sqlite: float = 0.0
+    elapsed: float = 0.0
+
+    def summary(self):
+        return (
+            f"Nuevos {self.new} · Sin cambios {self.unchanged} · Modificados {self.modified}\n"
+            f"Descubrimiento {self.discovery:.2f} s · Indexación {self.indexing:.2f} s · SHA-256 {self.hashing:.2f} s\n"
+            f"Cabeceras {self.headers:.2f} s · SQLite por lotes {self.sqlite:.2f} s · Total {self.elapsed:.2f} s"
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ScanProgress:
     id: int
     roots: tuple[Path, ...]
@@ -38,6 +58,8 @@ class ScanProgress:
     visited: int
     missing: int
     current_directory: Path | None = None
+    phase: str = "discover"
+    metrics: ScanMetrics = ScanMetrics()
 
 
 @dataclass(frozen=True, slots=True)

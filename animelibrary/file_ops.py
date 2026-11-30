@@ -3,7 +3,7 @@ import os
 import sqlite3
 import shutil
 from collections import Counter
-from dataclasses import dataclass, replace, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -24,6 +24,9 @@ from .win_actions import recycle, rename_unique
 
 if os.name == "nt":
     from .winfiles import copy_file_times, delete_locked, rename_locked
+
+
+MOVEMENT_LIMIT = 2000
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +138,8 @@ class FileOperations:
         ids = tuple(dict.fromkeys(image_ids))
         if not ids:
             raise ValueError("Selecciona al menos una imagen.")
+        if kind == "move" and len(ids) > MOVEMENT_LIMIT:
+            raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
         steps = []
         reserved = set()
         for image_id in ids:
@@ -167,9 +172,14 @@ class FileOperations:
 
     def plan_organization(self, targets, root):
         root = organization_root(root, self.excluded)
+        configured = destination_location(self.conn)
+        if configured is not None and configured.path == root:
+            require_online(configured, allow_create=True)
         steps = []
         reserved = set()
-        for target in targets:
+        for index, target in enumerate(targets, 1):
+            if index > MOVEMENT_LIMIT:
+                raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
             row = self._image(target["image_id"])
             if row is None or row["sha256"] != target["digest"]:
                 raise ValueError("Una propuesta cambió desde el análisis.")
@@ -367,6 +377,8 @@ class FileOperations:
 
     def run(self, plan: FilePlan, outside_confirmed: bool, cancelled, progress=lambda *_: None,
             *, checkpoint=lambda: None) -> FileResult:
+        if plan.kind == "move" and plan.resume_id is None and len(plan.steps) > MOVEMENT_LIMIT:
+            raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
         if plan.outside and not outside_confirmed:
             raise ValueError("Confirma expresamente el destino fuera de las raíces seleccionadas.")
         if not plan.eligible and plan.kind != "recycle":

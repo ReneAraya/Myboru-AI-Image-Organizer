@@ -70,10 +70,15 @@ class AiWorker(QThread):
             with exclusive_inference(), closing(connect(self.paths.database)) as conn:
                 self.model_state.emit(source, "Preparando el modelo…")
                 scope = {} if self.selection is None else {"selection": self.selection}
-                InferenceJob(
+                job = InferenceJob(
                     conn, options, bundle, self.control, report, self.message.emit, open_model,
                     ratings_only=self.ratings_only, **scope,
-                ).run(self.resume)
+                )
+                try:
+                    job.run(self.resume)
+                finally:
+                    if job.inference_seconds:
+                        self.message.emit(f"Tiempo de llamadas a {MODEL_NAMES[source]} · {job.inference_seconds:.2f} s")
             self.completed = last_status == "complete"
         except Exception as error:
             message = str(error) or type(error).__name__
@@ -387,8 +392,9 @@ class TagsPane(QWidget):
     changed = Signal()
     idle = Signal()
 
-    def __init__(self, paths, settings):
+    def __init__(self, paths, settings, *, banners=None):
         super().__init__()
+        self.banners = banners
         self.paths, self.settings = paths, settings
         self.can_start = lambda: True
         self.worker = None
@@ -616,6 +622,9 @@ class TagsPane(QWidget):
         else:
             message = "Preparando etiquetado…"
         self.status.setText(message)
+        if self.banners is not None:
+            self.banners.resolve("tags")
+            self.banners.process("tags", "Etiquetado", message, cancel=self._cancel)
         worker = AiWorker(self.paths, resume, self, ratings_only=ratings_only, selection=selection)
         self.worker = worker
         worker.progress.connect(self._show)
@@ -706,15 +715,32 @@ class TagsPane(QWidget):
         value = self.bar.maximum() if progress.status == "complete" else progress.processed
         self.bar.setValue(min(value, self.bar.maximum()))
         self._show_progress_text()
+        if self.banners is not None and self.worker is not None:
+            if progress.status in ("running", "paused"):
+                self.banners.process("tags", "Etiquetado", MODEL_NAMES[PIXAI_SOURCE if self.reanalysis else self.loaded_source],
+                                     status="cancelling" if self.cancelling else progress.status,
+                                     count=progress.processed, total=progress.total,
+                                     pause=self._resume if progress.status == "paused" else self._pause, cancel=self._cancel)
+            else:
+                self.banners.finish("tags")
+                if progress.errors:
+                    self.banners.problem("tags", "Etiquetado con errores",
+                                         f"{progress.errors} imágenes requieren revisión.", details=self.log.toPlainText)
 
     def _problem(self, message):
         self._stop_elapsed_time()
         self._show_progress_text()
         self.status.setText(message)
         self.log.appendPlainText(message)
+        if self.banners is not None:
+            self.banners.finish("tags")
+            self.banners.problem("tags", "Etiquetado interrumpido",
+                                 "Consulta el motivo en los detalles.", details=message)
 
     def _finished(self):
         worker, self.worker = self.worker, None
+        if self.banners is not None:
+            self.banners.finish("tags")
         if worker is None:
             return
         worker.deleteLater()

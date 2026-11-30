@@ -146,12 +146,12 @@ class IndexerTests(unittest.TestCase):
         control = ScanControl()
         reads = 0
 
-        def cancel_during_hash(record, checkpoint):
+        def cancel_during_hash(record, checkpoint, **kwargs):
             nonlocal reads
             reads += 1
             if reads == 2:
                 control.cancel()
-            return read_image(record, checkpoint)
+            return read_image(record, checkpoint, **kwargs)
 
         with patch("animelibrary.indexer.read_image", side_effect=cancel_during_hash):
             result = self.scan(control=control)
@@ -174,8 +174,8 @@ from animelibrary.database import Catalog, connect
 from animelibrary.indexer import Indexer, ScanControl
 
 class ExitDuringScan(Indexer):
-    def _process_file(self, path):
-        super()._process_file(path)
+    def _queue_record(self, record, previous, **result):
+        super()._queue_record(record, previous, **result)
         self._flush()
         os._exit(73)
 

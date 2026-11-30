@@ -5,6 +5,18 @@ DARK = """
 QWidget { color: #e7edf7; font-family: "Segoe UI"; font-size: 10pt; }
 QMainWindow, QDialog, QWidget#workspace { background: #101420; }
 QLabel[muted="true"] { color: #a5b1c8; }
+QFrame#processBanner { background: #181e2d; border: 1px solid #39445b; border-radius: 6px; }
+QFrame#errorBanner { background: #751f34; border: 1px solid #ed8292; border-radius: 6px; }
+QFrame#errorBanner QLabel { color: #fff2f3; }
+QLabel#errorTitle { font-weight: 700; }
+QGroupBox[locationHeading="true"] { font-weight: 700; }
+QLineEdit[highlightedDestination="true"] { border: 2px solid #ed8292; }
+QLabel#analysisStep { padding: 5px; border: 1px solid #39445b; border-radius: 5px; }
+QLabel#analysisStep[phaseState="active"] { color: #f0ebff; background: #2a2340; border-color: #b59af9; }
+QLabel#analysisStep[phaseState="done"] { color: #9de0c4; }
+QLabel#analysisStep[phaseState="skipped"] { color: #a5b1c8; border-style: dashed; }
+QLabel#analysisStep[phaseState="paused"] { color: #f3dc9b; }
+QLabel#analysisStep[phaseState="error"], QLabel#analysisStep[phaseState="cancelled"] { color: #ffaabb; }
 QLabel#statusText { color: #c3b4fa; font-weight: 600; }
 QLabel#imageTypeBadge { color: #37270f; background: #f3dc9b; font-weight: 600; padding: 3px 6px; border-radius: 4px; }
 QToolButton#personPortrait { border: none; padding: 3px; background: transparent; }
@@ -20,6 +32,7 @@ QPushButton {
     background: #222a3c; border: 1px solid #39445b; border-radius: 7px;
     padding: 8px 13px; font-weight: 600;
 }
+QWidget#organizationActions QPushButton, QPushButton[compact="true"] { padding: 4px 8px; }
 QPushButton:hover { background: #2e3850; border-color: #846fbc; }
 QPushButton:pressed { background: #1a2030; }
 QPushButton:focus { border-color: #aa95ef; }

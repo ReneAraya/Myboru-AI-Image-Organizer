@@ -3,7 +3,7 @@
 import json
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from types import SimpleNamespace
 
 from .ai_jobs import InferenceJob
@@ -75,6 +75,9 @@ class AnalysisProgress:
     facial: int = 0
     faces: int = 0
     indexed: int = 0
+    work: tuple[str, ...] = ()
+    steps: tuple[str, ...] = ()
+    model_times: tuple[tuple[str, float], ...] = ()
 
 
 class AnalysisJob:
@@ -96,6 +99,7 @@ class AnalysisJob:
         self.force_type = force if force_type is None else force_type
         self.force_labels = force if force_labels is None else force_labels
         self.global_retry = global_retry
+        self.model_times = {}
         self.table = INFERENCE_TABLES[options.model]
         self.key = bundle.key(options) if bundle is not None else None
 
@@ -175,8 +179,11 @@ class AnalysisJob:
     def _siglip(self):
         scope = "FROM analysis_scope s JOIN images i ON i.id=s.id AND i.sha256=s.digest"
         where = f"WHERE {IN_SCOPE} AND (s.need_type OR (s.need_general AND i.image_type='real_life'))"
-        total = self.conn.execute(f"SELECT count(*) {scope} {where}").fetchone()[0]
-        self._update(phase_total=total)
+        total, types, labels = self.conn.execute(
+            f"SELECT count(*),max(s.need_type),max(s.need_general) {scope} {where}"
+        ).fetchone()
+        work = tuple(name for name, needed in (("type", types), ("labels", labels)) if needed)
+        self._update(phase_total=total, work=work)
         model, cursor, last_report, last_fallback = None, 0, 0.0, ""
         try:
             while rows := self.conn.execute(
@@ -207,10 +214,14 @@ class AnalysisJob:
         decision, label_count, error = None, None, None
         typed = False
         try:
-            decision, scores = model.analyze(
-                Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS),
-                classify=bool(row["need_type"]), tag_real=bool(row["need_general"]),
-            )
+            start = perf_counter()
+            try:
+                decision, scores = model.analyze(
+                    Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS),
+                    classify=bool(row["need_type"]), tag_real=bool(row["need_general"]),
+                )
+            finally:
+                self.model_times["SigLIP 2"] = self.model_times.get("SigLIP 2", 0.0) + perf_counter() - start
             if decision is not None and decision.image_type == UNCLASSIFIED:
                 self.log(f'{row["name"]} · {review_diagnostic(decision)}')
                 if self.force_type and row["image_type"] != UNCLASSIFIED:
@@ -284,7 +295,7 @@ class AnalysisJob:
                 return "partial"
             return "complete"
 
-        self._update(phase="specialist", processed=0, phase_total=0)
+        self._update(phase="specialist", processed=0, phase_total=0, work=("labels",))
         if not self.force_labels:
             self._reuse_specialist()
         initial_errors = self.progress.errors
@@ -295,10 +306,15 @@ class AnalysisJob:
                              phase_total=update.total, processed=update.processed,
                              specialized=update.processed - update.errors, errors=initial_errors + update.errors)
 
-        InferenceJob(
+        inference = InferenceJob(
             self.conn, self.options, self.bundle, self.control, report, self.log, self.make_specialist,
             analysis_scope=True, force=self.force_labels,
-        ).run()
+        )
+        try:
+            inference.run()
+        finally:
+            if inference.inference_seconds:
+                self.model_times[MODEL_NAMES[self.options.model]] = inference.inference_seconds
         changed = self.conn.execute("""SELECT count(*) FROM analysis_scope
             WHERE pending_art_type IS NOT NULL AND failed=0
               AND id IN (SELECT id FROM images WHERE image_type='digital_art')""").fetchone()[0]

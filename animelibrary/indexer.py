@@ -1,21 +1,23 @@
 import os
 import stat
 from collections.abc import Callable, Iterable
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Condition
-from time import monotonic
+from time import monotonic, perf_counter
 
 from .database import Catalog
 from .files import (
-    EXTENSIONS, is_link, native_path, normalize_roots, quick_record,
+    EXTENSIONS, is_link, native_path, normalize_roots, path_key, quick_record,
     read_image, require_plain_directory, within,
 )
 from .locations import guard_scan_directory, membership, refresh_status, registered_descendants
-from .models import ImageRecord, ScanError, ScanProgress
+from .models import ImageRecord, ScanError, ScanMetrics, ScanProgress
 
 
 BATCH_SIZE = 128
+READ_WORKERS = 4
 REPORT_INTERVAL = 0.35
 
 
@@ -83,13 +85,20 @@ class Indexer:
     def run(
         self, roots: Iterable[Path] = (), *, resume_id: int | None = None
     ) -> ScanProgress:
+        self._clock = perf_counter()
+        self._phase = "discover"
+        self._metrics = asdict(ScanMetrics())
         if resume_id is None:
             selected = normalize_roots(roots, self.excluded)
             if not selected:
                 raise ValueError("Selecciona al menos una carpeta.")
             self.scan_id = self.catalog.start(selected)
         else:
-            self.scan_id = self.catalog.resume(resume_id).id
+            prior = self.catalog.resume(resume_id)
+            self.scan_id = prior.id
+            self._metrics = asdict(prior.metrics)
+        self._prior_elapsed = self._metrics["elapsed"]
+        self._reader = ThreadPoolExecutor(max_workers=READ_WORKERS, thread_name_prefix="scan-read")
 
         try:
             self._publish()
@@ -103,6 +112,7 @@ class Indexer:
             for root in self.catalog.progress(self.scan_id).roots:
                 self._validate_root(root)
 
+            self._phase = "save"
             self._checkpoint()
             self._flush()
             refresh_status(self.catalog.conn)
@@ -111,8 +121,12 @@ class Indexer:
             self._flush()
             self.catalog.set_status(self.scan_id, "cancelled")
         except Exception:
+            self.control.cancel()
             self.catalog.set_status(self.scan_id, "interrupted")
+            self._publish()
             raise
+        finally:
+            self._reader.shutdown(cancel_futures=True)
 
         self._directory = None
         return self._publish()
@@ -127,6 +141,17 @@ class Indexer:
 
     def _visit(self, directory: Path) -> bool:
         failed = False
+        started, processing = perf_counter(), 0.0
+        batch = []
+
+        def process():
+            nonlocal processing
+            before = perf_counter()
+            try:
+                self._process_batch(batch)
+            finally:
+                processing += perf_counter() - before
+
         try:
             if self.source_only:
                 location = membership(self.catalog.conn, directory / "_")
@@ -154,16 +179,71 @@ class Indexer:
                     if stat.S_ISDIR(info.st_mode):
                         self._directories.append(path)
                     elif stat.S_ISREG(info.st_mode) and path.suffix.lower() in EXTENSIONS:
-                        self._process_file(path)
+                        batch.append((path, info))
+                        if len(batch) == BATCH_SIZE:
+                            process()
+                            batch.clear()
+                if batch:
+                    process()
         except OSError as error:
             self._errors.append(ScanError(directory, "Carpeta", str(error)))
             failed = True
+        finally:
+            self._metrics["discovery"] += max(0.0, perf_counter() - started - processing)
         return failed
 
-    def _process_file(self, path: Path) -> None:
-        previous = self.catalog.previous(path)
+    def _process_batch(self, paths):
+        self._phase = "index"
+        start = perf_counter()
+        try:
+            lookup = perf_counter()
+            records = self.catalog.previous_many([path for path, _ in paths])
+            self._metrics["sqlite"] += perf_counter() - lookup
+            entries = [(path, records.get(path_key(path)), info) for path, info in paths]
+            if len(entries) < 2 * READ_WORKERS:
+                for path, previous, info in entries:
+                    self._checkpoint()
+                    self._process_file(path, previous, info)
+            else:
+                for offset in range(0, len(entries), READ_WORKERS):
+                    self._read_block(entries[offset:offset + READ_WORKERS])
+        finally:
+            self._metrics["indexing"] += perf_counter() - start
+            self._phase = "discover"
+
+    @staticmethod
+    def _compare_attributes(previous, info):
+        return (previous is not None and previous["sha256"] is not None and
+                (info.st_size, info.st_mtime_ns) == (previous["size"], previous["modified_ns"]))
+
+    def _read_block(self, entries):
+        needs_read = [path for path, previous, info in entries if not self._compare_attributes(previous, info)]
+        futures = {}
+        if len(needs_read) >= 2:
+            futures = {path: self._reader.submit(self._read_original, path) for path in needs_read}
+        for path, previous, info in entries:
+            self._checkpoint()
+            future = futures.get(path)
+            if future is None:
+                self._process_file(path, previous, info)
+                continue
+            while not wait((future,), timeout=REPORT_INTERVAL).done:
+                self._checkpoint()
+            record, error, timings = future.result()
+            self.control.check_cancel()
+            self._metrics["headers"] += timings["headers"]
+            self._metrics["hashing"] += timings["hashing"]
+            self._queue_record(record, previous, unchanged=False, error=error)
+
+    def _read_original(self, path):
+        timings = {"headers": 0.0, "hashing": 0.0}
+        record, error = read_image(ImageRecord(path), lambda: self.control.checkpoint(lambda: None), timings=timings)
+        return record, error, timings
+
+    def _process_file(self, path: Path, previous, directory_info) -> None:
         record = ImageRecord(path)
-        if previous is not None and previous["sha256"] is not None:
+        # Directory metadata can prove a change. A match still needs the authoritative handle signature.
+        if self._compare_attributes(previous, directory_info):
             try:
                 record = quick_record(path)
             except OSError as error:
@@ -171,18 +251,26 @@ class Indexer:
                 self._images.append((record, previous))
                 return
 
-        if self.catalog.unchanged(record, previous):
+        unchanged = self.catalog.unchanged(record, previous)
+        error = None
+        if unchanged:
             record = replace(
                 record, format=previous["format"], width=previous["width"],
                 height=previous["height"], digest=previous["sha256"],
                 header_error=previous["header_error"],
             )
             if record.header_error is not None:
-                self._errors.append(ScanError(path, "Cabecera", record.header_error))
+                error = ScanError(path, "Cabecera", record.header_error)
         else:
-            record, error = read_image(record, self._checkpoint)
-            if error is not None:
-                self._errors.append(error)
+            record, error = read_image(record, self._checkpoint, timings=self._metrics)
+        self._queue_record(record, previous, unchanged=unchanged, error=error)
+
+    def _queue_record(self, record, previous, *, unchanged, error):
+        if error is not None:
+            self._errors.append(error)
+        if previous is None or previous["seen_run"] != self.scan_id:
+            category = "unchanged" if unchanged else "new" if previous is None else "modified"
+            self._metrics[category] += 1
         self._images.append((record, previous))
 
     def _checkpoint(self) -> None:
@@ -195,7 +283,10 @@ class Indexer:
 
     def _flush(self) -> None:
         if self._directories or self._images or self._errors:
-            self.catalog.save_batch(self.scan_id, self._directories, self._images, self._errors)
+            before = perf_counter()
+            self.catalog.save_batch(self.scan_id, self._directories, self._images, self._errors,
+                                    metrics=self._performance())
+            self._metrics["sqlite"] += perf_counter() - before
             self._directories.clear()
             self._images.clear()
             self._errors.clear()
@@ -208,8 +299,15 @@ class Indexer:
         self._flush()
         self._publish()
 
+    def _performance(self):
+        self._metrics["elapsed"] = self._prior_elapsed + perf_counter() - self._clock
+        return ScanMetrics(**self._metrics)
+
     def _publish(self, *, paused=False) -> ScanProgress:
-        progress = self.catalog.progress(self.scan_id, self._directory)
+        metrics = self._performance()
+        progress = replace(self.catalog.progress(self.scan_id, self._directory), phase=self._phase, metrics=metrics)
+        if paused or progress.status != "running":
+            self.catalog.save_performance(self.scan_id, metrics)
         if paused:
             progress = replace(progress, status="paused")
         self._last_report = monotonic()

@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import perf_counter
 
 from PySide6.QtCore import QFile, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QMovie
@@ -91,6 +92,12 @@ class ThumbnailCache:
         self._lock = Lock()
         self._entries: OrderedDict[str, int] | None = None
         self._bytes = 0
+        self._generated = 0
+        self._generation_seconds = 0.0
+
+    def performance(self):
+        with self._lock:
+            return self._generated, self._generation_seconds
 
     def _open(self):
         require_plain_directory(self.folder.parent)
@@ -143,13 +150,16 @@ class ThumbnailCache:
 
         if not allow_source:
             raise OSError("La ubicación no está disponible y no hay una miniatura guardada.")
+        start = perf_counter()
         image = preview(path, (THUMBNAIL_SIZE, THUMBNAIL_SIZE))
-        try:
-            with self._lock:
+        with self._lock:
+            try:
                 if self._entries is not None and key not in self._entries:
                     self._save(target, image)
-        except (OSError, ValueError):
-            pass
+            except (OSError, ValueError):
+                pass
+            self._generated += 1
+            self._generation_seconds += perf_counter() - start
         return image
 
     def _save(self, target: Path, image: QImage):

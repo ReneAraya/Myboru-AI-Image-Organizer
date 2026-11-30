@@ -24,9 +24,11 @@ from .face_assignment_ui import AssociationDialog
 from .face_ui import FacePane
 from .file_ui import FileActions
 from .files import path_key
-from .image_types import REAL_LIFE
+from .image_types import DIGITAL_ART, REAL_LIFE
 from .locations_ui import LocationsPane
 from .models import CollectionStats, ScanProgress
+from .navigation_icons import navigation_icon
+from .operation_banners import OperationBanners, show_details
 from .organization_ui import OrganizationPane
 from .profiles import ART, Preferences
 from .profiles_ui import ProfilePane
@@ -112,13 +114,15 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
 
         self.tabs = QTabWidget()
+        self.banners = OperationBanners(self)
         self.library = LibraryPane(paths, open_locations=self._open_locations, profile=self.preferences.profile)
         self.library.can_classify = lambda: self._can_edit_locations() and not self.locations.editing
         self.library.image_types_changed.connect(self._image_types_changed)
         self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
-        self.tags = TagsPane(paths, self.ai_settings)
+        self.tags = TagsPane(paths, self.ai_settings, banners=self.banners)
         self.type_classification = TypePane(
             paths, self._can_classify_types, self._maintenance_selection, self.ai_settings.notify_completion,
+            banners=self.banners,
         )
         self.type_classification.changed.connect(self._image_types_changed)
         self.type_classification.idle.connect(self._close_when_idle)
@@ -128,7 +132,7 @@ class MainWindow(QMainWindow):
         self.faces.person_requested.connect(self._show_person_photos)
         self.analysis = AnalysisPane(
             paths, self.ai_settings, self._can_classify_types, self._maintenance_selection,
-            lambda: self.preferences.art_enabled, lambda: self.type_classification.device.currentData(), self.faces,
+            lambda: self.preferences.art_enabled, lambda: self.type_classification.device.currentData(), self.faces, self.banners,
         )
         self.analysis.add_label_tools(self.tags)
         self.analysis.changed.connect(self._analysis_finished)
@@ -146,7 +150,7 @@ class MainWindow(QMainWindow):
         self.library.attach_file_actions(self.file_actions)
         self.organization = OrganizationPane(
             paths, self.library.cache, self.library.sizes, self.file_actions, self._can_organize, self.library._build_context_menu,
-            open_locations=self._open_locations, profile=self.preferences.profile,
+            profile=self.preferences.profile,
         )
         self.organization.profile_requested.connect(self._request_profile)
         self.organization.group_review_requested.connect(self.faces.review)
@@ -217,7 +221,10 @@ class MainWindow(QMainWindow):
         self.catalog_data.replaced.connect(self.close)
         self.settings_tabs.addTab(self.catalog_data, "Datos de la biblioteca")
         self.tabs.addTab(self.settings_tabs, "Configuración")
+        for index in range(self.tabs.count()):
+            self.tabs.setTabIcon(index, navigation_icon(index))
         layout.addWidget(self.tabs, 1)
+        layout.addWidget(self.banners)
         self.setCentralWidget(workspace)
 
         self._locations_changed()
@@ -313,7 +320,9 @@ class MainWindow(QMainWindow):
         except (OSError, SqlError):
             return
         if latest is not None:
-            self.latest = latest
+            if self.latest is None or (latest.id, latest.metrics) != (self.latest.id, self.latest.metrics):
+                self._log("Escaneo desde Análisis")
+                self._log(self._scan_metrics_text(latest))
             self._show_progress(latest)
             self._sync_buttons()
 
@@ -431,7 +440,21 @@ class MainWindow(QMainWindow):
     def _open_locations(self):
         self.tabs.setCurrentWidget(self.locations)
 
+    def _open_art_destination(self):
+        self._open_locations()
+        self.locations.focus_destination(DIGITAL_ART)
+
     def _locations_changed(self):
+        art = self.locations.destination_for(DIGITAL_ART)
+        if art and art.status != "available" and not art.create_on_move:
+            self.banners.problem(
+                "art-destination", "Destino de Arte digital no disponible",
+                "La carpeta configurada no se encuentra o no se puede abrir. El traslado a ese destino está detenido.",
+                details=art.detail or "Comprueba la carpeta de destino configurada.",
+                solution=("Abrir Ubicaciones", self._open_art_destination),
+            )
+        else:
+            self.banners.resolve("art-destination")
         available = sum(row.status == "available" for row in self.locations.sources)
         total = len(self.locations.sources)
         self.scan_locations.setText(f"Orígenes disponibles · {available} de {total}")
@@ -544,9 +567,15 @@ class MainWindow(QMainWindow):
         self.directory_text.hide()
         layout.addWidget(self.directory_text)
 
-        log_label = QLabel("Registro del escaneo")
-        log_label.setObjectName("sectionTitle")
-        layout.addWidget(log_label)
+        log_header = QHBoxLayout()
+        self.scan_log_toggle = QPushButton("Registro del escaneo", checkable=True)
+        self.scan_log_toggle.setToolTip("Expande o contrae el registro local del escaneo.")
+        log_header.addWidget(self.scan_log_toggle)
+        self.scan_report = QPushButton("Resumen técnico…", clicked=self._show_scan_report)
+        self.scan_report.setEnabled(False)
+        log_header.addWidget(self.scan_report)
+        log_header.addStretch()
+        layout.addLayout(log_header)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(400)
@@ -555,7 +584,29 @@ class MainWindow(QMainWindow):
         self.log.setMinimumHeight(76)
         self.log.setMaximumHeight(140)
         layout.addWidget(self.log)
+        self.log.hide()
+        self.scan_log_toggle.toggled.connect(self.log.setVisible)
         return panel
+
+    def _open_scan_log(self):
+        self._open_locations()
+        self.scan_log_toggle.setChecked(True)
+        self.locations.scroll.ensureWidgetVisible(self.log)
+
+    def _show_scan_report(self):
+        if self.latest is None:
+            return
+        result = self.latest
+        generated, seconds = self.library.cache.performance()
+        text = (f"{self._scan_metrics_text(result)}\n"
+                f"Miniaturas del visor y cuadrículas en esta sesión {generated} · {seconds:.2f} s de trabajo\n"
+                "La indexación por sí sola no genera miniaturas ni ejecuta inferencias.")
+        show_details(self, "Resumen técnico del escaneo", text)
+
+    @staticmethod
+    def _scan_metrics_text(result):
+        return (f"Descubiertos {result.found} · Indexados {result.indexed} · Errores {result.errors}\n"
+                f"{result.metrics.summary()}")
 
     def _stats_tab(self) -> QWidget:
         tab = QWidget()
@@ -657,10 +708,12 @@ class MainWindow(QMainWindow):
         else:
             self._log("Reanudando el escaneo guardado.")
         self.status_text.setText("Preparando escaneo…")
+        self.banners.resolve("scan")
+        self._scan_banner("Preparando ubicaciones")
         worker = ScanWorker(self.paths, roots, resume_id, self)
         self.scan_worker = worker
         worker.progress.connect(self._show_progress)
-        worker.log_entry.connect(self._log)
+        worker.log_entry.connect(self._scan_log_entry)
         worker.failed.connect(self._show_scan_error)
         worker.finished.connect(self._scan_finished)
         self._sync_buttons()
@@ -672,6 +725,7 @@ class MainWindow(QMainWindow):
             self.scan_worker.control.pause()
             self.status_text.setText("Pausado")
             self._log("Pausa solicitada.")
+            self._scan_banner("Esperando el siguiente punto seguro")
             self._sync_buttons()
 
     def _resume(self) -> None:
@@ -680,6 +734,7 @@ class MainWindow(QMainWindow):
             self.scan_worker.control.resume()
             self.status_text.setText("Escaneando")
             self._log("Escaneo reanudado.")
+            self._scan_banner("Reanudando indexación")
             self._sync_buttons()
         elif self.latest is not None and self.latest.status in RESUMABLE:
             self._launch(self.latest.id)
@@ -688,8 +743,20 @@ class MainWindow(QMainWindow):
         if self.scan_worker is not None:
             self._cancelling = True
             self.status_text.setText("Guardando avance…")
+            self._scan_banner("Guardando avance")
             self.scan_worker.control.cancel()
             self._sync_buttons()
+
+    def _scan_banner(self, stage, count=None):
+        status = "cancelling" if self._cancelling else "paused" if self._paused else "running"
+        self.banners.process("scan", "Escaneo", stage, status=status, count=count,
+                             pause=self._resume if self._paused else self._pause, cancel=self._cancel)
+
+    def _scan_log_entry(self, entry):
+        self._log(entry)
+        self.banners.problem("scan", "El escaneo encontró errores",
+                             "Algunas entradas requieren revisión. El registro conserva los detalles.",
+                             details=self._open_scan_log)
 
     def _show_progress(self, progress: ScanProgress) -> None:
         if self.scan_worker is not None:
@@ -699,7 +766,19 @@ class MainWindow(QMainWindow):
                 self._log(STATUS[progress.status])
                 if progress.missing:
                     self._log(f"Archivos marcados como desaparecidos: {number(progress.missing)}.")
+            if progress.status in ("complete", "cancelled", "interrupted", "incomplete"):
+                self._log(self._scan_metrics_text(progress))
+                self.banners.finish("scan")
+                if progress.status == "incomplete":
+                    self.banners.problem("scan", "Escaneo incompleto",
+                                         "Hay carpetas pendientes. Revisa el registro antes de reanudar.",
+                                         details=self._open_scan_log)
+            else:
+                stage = {"discover": "Descubriendo archivos", "index": "Indexando y verificando cambios",
+                         "save": "Guardando resultados"}[progress.phase]
+                self._scan_banner(stage, progress.found)
         self.latest = progress
+        self.scan_report.setEnabled(True)
         status = STATUS[progress.status]
         if progress.status == "running":
             if self._cancelling:
@@ -712,10 +791,9 @@ class MainWindow(QMainWindow):
         )):
             metric.update_value(value)
 
-        percent = 100 if progress.status == "complete" else min(
-            99, progress.visited * 100 // max(progress.queued, 1)
-        )
-        self.progress_bar.setValue(percent)
+        indeterminate = progress.status == "running" and not self.banners.motion_reduced
+        self.progress_bar.setRange(0, 0 if indeterminate else 100)
+        self.progress_bar.setValue(100 if progress.status == "complete" else 0)
         self.progress_bar.setFormat(
             f"Carpetas visitadas · {number(progress.visited)} / {number(progress.queued)}"
         )
@@ -727,12 +805,16 @@ class MainWindow(QMainWindow):
     def _show_scan_error(self, error: str) -> None:
         self.status_text.setText("El escaneo se interrumpió")
         self._log(f"Error del escaneo · {error}")
+        self.banners.finish("scan")
+        self.banners.problem("scan", "Escaneo interrumpido", "El avance guardado se puede reanudar.",
+                             details=self._open_scan_log)
 
     def _scan_finished(self) -> None:
         worker, self.scan_worker = self.scan_worker, None
         if worker is None:
             return
         worker.deleteLater()
+        self.banners.finish("scan")
         self._paused = self._cancelling = False
         self._sync_buttons()
         if not self._closing:

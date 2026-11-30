@@ -10,7 +10,9 @@ from PySide6.QtWidgets import (
 
 from .ai_model import ModelUnavailable, load_options
 from .analysis_jobs import AnalysisProgress
-from .analysis_plan import AnalysisPlan, run_plan
+from .analysis_plan import AnalysisPlan, initial_steps, run_plan
+from .analysis_steps import AnalysisSteps
+from .operation_banners import show_details
 from .database import connect
 from .indexer import ScanCancelled, ScanControl
 from .model_registry import model_bundle, open_model
@@ -82,10 +84,10 @@ class AnalysisPane(QWidget):
     changed = Signal()
     idle = Signal()
 
-    def __init__(self, paths, settings, can_start, selected_ids, art_enabled, device, faces):
+    def __init__(self, paths, settings, can_start, selected_ids, art_enabled, device, faces, banners):
         super().__init__()
         self.paths, self.settings, self.can_start, self.selected_ids = paths, settings, can_start, selected_ids
-        self.art_enabled, self.device, self.faces = art_enabled, device, faces
+        self.art_enabled, self.device, self.faces, self.banners = art_enabled, device, faces, banners
         self.worker = self.progress = self.started = None
         self.seconds = 0.0
         self.closing = self.cancelling = False
@@ -136,13 +138,17 @@ class AnalysisPane(QWidget):
         self.pause = QPushButton("Pausar", clicked=lambda: self.worker.control.pause())
         self.resume = QPushButton("Reanudar", clicked=lambda: self.worker.control.resume())
         self.cancel = QPushButton("Cancelar", clicked=self._cancel)
-        self._row(layout, (self.pause, self.resume, self.cancel))
+        self.technical = QPushButton("Resumen técnico…", clicked=self._technical_report)
+        self.technical.setEnabled(False)
+        self._row(layout, (self.pause, self.resume, self.cancel, self.technical))
         self.status = QLabel(wordWrap=True)
         self.status.setObjectName("statusText")
         layout.addWidget(self.status)
         self.bar = QProgressBar()
         self.bar.setAccessibleName("Progreso y tiempo del análisis de imágenes")
         layout.addWidget(self.bar)
+        self.steps = AnalysisSteps(banners.motion_reduced)
+        layout.addWidget(self.steps)
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setMaximumBlockCount(300)
         self.log.setPlaceholderText("Avisos y errores de imágenes.")
@@ -242,12 +248,16 @@ class AnalysisPane(QWidget):
 
     def _start_worker(self, plan):
         self.progress, self.seconds = None, 0.0
+        self.technical.setEnabled(False)
         self.cancelling = False
         self.started = None if plan.needs_confirmation else monotonic()
         if self.started is not None:
             self.timer.start()
         self.log.clear()
         self.status.setText("Buscando imágenes elegibles…")
+        self.steps.update_steps(tuple(initial_steps(plan).values()))
+        self.banners.resolve("analysis")
+        self.banners.process("analysis", "Análisis", "Preparando selección", cancel=self._cancel)
         worker = AnalysisWorker(self.paths, plan, self.art_enabled(), self.device(),
                                 self.faces.device.currentData(), self)
         self.worker = worker
@@ -306,19 +316,25 @@ class AnalysisPane(QWidget):
         elapsed = self.seconds if self.started is None else self.seconds + monotonic() - self.started
         hours, rest = divmod(int(elapsed), 3600)
         minutes, seconds = divmod(rest, 60)
-        self.bar.setRange(0, max(1, total))
+        indeterminate = not total and self.worker is not None and self.started is not None and not self.banners.motion_reduced
+        self.bar.setRange(0, 0 if indeterminate else max(1, total))
         self.bar.setValue(processed)
         elapsed_text = f"{hours:02}:{minutes:02}:{seconds:02}"
-        self.bar.setFormat(f"{processed} / {total} · {elapsed_text}")
+        self.bar.setFormat(f"{processed} / {total} · {elapsed_text}" if total else elapsed_text)
 
     def _progress(self, progress):
         self.progress = progress
+        self.steps.update_steps(progress.steps or self.steps.current, progress.status)
         if progress.status == "running" and self.started is None:
             self.started = monotonic()
             self.timer.start()
         elif progress.status != "running":
             self._pause_clock()
         if progress.phase == "done":
+            self.banners.finish("analysis")
+            self.technical.setEnabled(True)
+            if progress.errors or progress.status == "partial":
+                self._notice("Análisis con incidencias", "Algunas imágenes o etapas requieren revisión.")
             if progress.status == "empty":
                 message = "0 imágenes elegibles para estas operaciones."
             else:
@@ -334,24 +350,54 @@ class AnalysisPane(QWidget):
         else:
             phase = {"siglip": "SigLIP 2 · Tipo y etiquetas generales",
                      "specialist": "Etiquetado de Arte digital", "faces": "Detección y reconocimiento facial",
+                     "save": "Guardando y finalizando resultados",
                      "index": f"Buscando en rutas de origen · {progress.indexed} imágenes indexadas"}[progress.phase]
             message = ("En pausa · " if progress.status == "paused" else "") + phase
+            if self.worker is not None:
+                paused = progress.status == "paused"
+                self.banners.process("analysis", "Análisis", phase,
+                                     status="cancelling" if self.cancelling else progress.status,
+                                     count=progress.processed if progress.phase_total else None,
+                                     total=progress.phase_total, pause=self.worker.control.resume if paused else self.worker.control.pause,
+                                     cancel=self._cancel)
         self.status.setText(message)
         self._show_bar()
         self._buttons()
 
+    def _technical_report(self):
+        progress = self.progress
+        if progress is None:
+            return
+        counts = (f"Imágenes indexadas {progress.indexed} · Tipos evaluados {progress.typed} · "
+                  f"Etiquetas generales {progress.general_labels} · Especialista {progress.specialized} · "
+                  f"Imágenes con análisis facial {progress.facial} · Errores {progress.errors}")
+        timings = "\n".join(f"{model} · {seconds:.2f} s" for model, seconds in progress.model_times)
+        text = f"{counts}\nTiempo activo de la operación {self.seconds:.2f} s"
+        if timings:
+            text += "\n\nTiempo por modelo\n" + timings
+        show_details(self, "Resumen técnico del análisis", text)
+
+    def _notice(self, title, message):
+        self.banners.problem("analysis", title, message,
+                             details=lambda: show_details(self, title, self.log.toPlainText()))
+
     def _failed(self, error):
         self.status.setText(error)
         self.log.appendPlainText(error)
+        self.steps.update_steps(tuple("error" if state in ("active", "paused") else state for state in self.steps.current))
+        self.banners.finish("analysis")
+        self._notice("Análisis interrumpido", "Consulta el registro para ver la etapa y el motivo.")
 
     def _cancel(self):
         if self.worker is not None:
             self.cancelling = True
             self.worker.cancel()
+            self.banners.process("analysis", "Análisis", "Guardando avance", status="cancelling")
             self._buttons()
 
     def _finished(self):
         worker, self.worker = self.worker, None
+        self.banners.finish("analysis")
         self._pause_clock()
         self._show_bar()
         self._buttons()

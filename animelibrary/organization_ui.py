@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import locations as storage
@@ -19,7 +19,7 @@ from .groups_ui import GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import PROFILES
 from .library_widgets import ImageLabelBar, TileGrid, grid_footer
-from .file_ui import ORGANIZATION_BATCH
+from .file_ops import MOVEMENT_LIMIT
 from .people_strip import PeopleStrip
 from .viewer import Viewer
 
@@ -280,19 +280,18 @@ class OrganizationPane(QWidget):
     idle = Signal()
     availability_changed = Signal(bool)
 
-    def __init__(self, paths, cache, sizes, actions, can_edit, context_menu, *, open_locations, profile="art"):
+    def __init__(self, paths, cache, sizes, actions, can_edit, context_menu, *, profile="art"):
         super().__init__()
         self.paths, self.cache, self.sizes = paths, cache, sizes
         self.actions, self.can_edit = actions, can_edit
         self.context_menu = context_menu
-        self.open_locations = open_locations
         self.profile = profile
         self.both_view = "both"
         self.pool, self.views = TaskPool(self), TaskPool(self)
         self.pool.setMaxThreadCount(1)
         self.views.setMaxThreadCount(1)
         self.generation = self.navigation = 0
-        self.index = 0
+        self.index = self._last_page_index = 0
         self._page_size = self._displayed_size = None
         self.counts = None
         self.active_tag = None
@@ -311,9 +310,8 @@ class OrganizationPane(QWidget):
         self.suggestion_timer.setInterval(160)
         self.suggestion_timer.timeout.connect(self._load_drop_targets)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 11, 12, 10)
-        outer.setSpacing(9)
-        outer.addLayout(self._organize_controls())
+        outer.setContentsMargins(6, 5, 6, 5)
+        outer.setSpacing(4)
 
         filters = QHBoxLayout()
         self.state_filter = QComboBox()
@@ -374,7 +372,7 @@ class OrganizationPane(QWidget):
         system_row.addWidget(self.system_selector)
         self.pending_types = QCheckBox("Ver imágenes sin clasificar")
         self.pending_types.setToolTip("Consulta los tipos pendientes en las ubicaciones de origen.")
-        self.pending_types.toggled.connect(self._update_profile_scope)
+        self.pending_types.toggled.connect(self._pending_scope_changed)
         system_row.addWidget(self.pending_types)
         self.content_filter_button = QPushButton()
         self.content_filter_button.setObjectName("searchChip")
@@ -396,6 +394,7 @@ class OrganizationPane(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._grid_page())
+        outer.addWidget(self._organize_controls())
         self.viewer = Viewer(paths.database, self.views, anime_assignment=True)
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._navigate)
@@ -412,10 +411,7 @@ class OrganizationPane(QWidget):
         self.candidate_area.setWidgetResizable(True)
         self.candidate_area.setFrameShape(QScrollArea.Shape.NoFrame)
         self.candidate_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.candidate_area.setFixedHeight(46)
-        candidate_policy = self.candidate_area.sizePolicy()
-        candidate_policy.setRetainSizeWhenHidden(True)
-        self.candidate_area.setSizePolicy(candidate_policy)
+        self.candidate_area.setFixedHeight(36)
         self.candidate_area.setAccessibleName("Candidatos para la selección")
         self.candidate_area.hide()
         outer.addWidget(self.candidate_area)
@@ -423,9 +419,6 @@ class OrganizationPane(QWidget):
         self.status.setWordWrap(True)
         self.activity = plain_label()
         self.activity.setMinimumWidth(155)
-        policy = self.activity.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
-        self.activity.setSizePolicy(policy)
         self.activity.hide()
         status_row = QHBoxLayout()
         status_row.addWidget(self.status, 1)
@@ -443,9 +436,11 @@ class OrganizationPane(QWidget):
 
     @property
     def image_types(self):
+        if self.pending_types.isChecked():
+            return (UNCLASSIFIED,)
         if self.group_id is not None:
             return REAL_LIFE, UNCLASSIFIED
-        return (UNCLASSIFIED,) if self.pending_types.isChecked() else PROFILE_TYPES[self.system]
+        return PROFILE_TYPES[self.system]
 
     def _profile_controls(self):
         show_faces = self.system in ("real", "both")
@@ -454,9 +449,6 @@ class OrganizationPane(QWidget):
         self.people_strip.set_scope(show_faces)
         self.face_filter.setVisible(show_faces)
         self.system_selector.setVisible(self.profile == "both")
-        self.real_destination_row.setVisible(show_faces)
-        self.root.setVisible(self.system != "real")
-        self.art_root_label.setVisible(self.system != "real")
         for control in (self.show_drop, self.assign_anime, self.approve):
             control.setVisible(self.anime_enabled)
         self.drop_panel.setVisible(self.anime_enabled and self.show_drop.isChecked())
@@ -468,7 +460,7 @@ class OrganizationPane(QWidget):
             else "Analiza la selección o las imágenes que coinciden con los filtros."
         )
         self._sync_tag_filters()
-        self.profile_note.setVisible(self.group_id is not None or self.pending_types.isChecked())
+        self.profile_note.setVisible(self.group_id is not None and not self.pending_types.isChecked())
         self.profile_note.setText(
             "Grupo facial activo · imágenes de Vida real y Sin clasificar."
             if self.group_id is not None else "Consulta de imágenes sin clasificar fuera del filtro del perfil."
@@ -493,6 +485,12 @@ class OrganizationPane(QWidget):
         self.both_view = self.system_selector.currentData()
         self._update_profile_scope()
 
+    def _pending_scope_changed(self, checked):
+        if checked:
+            with QSignalBlocker(self.state_filter):
+                self.state_filter.setCurrentIndex(0)
+        self._update_profile_scope()
+
     def _update_profile_scope(self):
         self._profile_controls()
         self._back()
@@ -505,16 +503,17 @@ class OrganizationPane(QWidget):
             return work(conn)
 
     def _organize_controls(self):
-        layout = QVBoxLayout()
-        root_row = QHBoxLayout()
-        self.art_root_label = plain_label("Destino Arte digital")
-        root_row.addWidget(self.art_root_label)
-        self.root = QLineEdit(str(self._destination() or ""))
-        self.root.setReadOnly(True)
-        self.root.setPlaceholderText("Destino por configurar")
-        self.root.setAccessibleName("Carpeta raíz configurada")
-        root_row.addWidget(self.root, 1)
-        button("Cambiar ubicación…", self.open_locations, root_row).setToolTip("Abre Ubicaciones para elegir la carpeta raíz de organización.")
+        bar = QScrollArea(widgetResizable=True)
+        bar.setAccessibleName("Acciones de Organizar")
+        bar.setFrameShape(QScrollArea.Shape.NoFrame)
+        bar.setSizeAdjustPolicy(QScrollArea.SizeAdjustPolicy.AdjustToContents)
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        bar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("organizationActions")
+        row = QHBoxLayout(content)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         tools = QPushButton("Herramientas")
         tools.setToolTip("Abre la preparación de propuestas del filtro, el historial y la gestión de series.")
         actions = QMenu(tools)
@@ -526,9 +525,9 @@ class OrganizationPane(QWidget):
         self._anime_actions = actions.actions()
         actions.addAction("Historial de movimientos…", self.actions.history).setToolTip("Consulta las operaciones registradas y el resultado de cada archivo.")
         tools.setMenu(actions)
-        root_row.addWidget(tools)
+        row.addWidget(tools)
         self.label_tools = QPushButton("Etiquetas de selección")
-        root_row.addWidget(self.label_tools)
+        row.addWidget(self.label_tools)
         undo = QPushButton("Deshacer…")
         undo.setToolTip("Elige si quieres revertir un movimiento o una clasificación manual.")
         menu = QMenu(undo)
@@ -539,24 +538,30 @@ class OrganizationPane(QWidget):
         self._anime_actions.append(undo_anime)
         menu.addAction("Último cambio rápido de tipo…", self.undo_type_requested.emit)
         undo.setMenu(menu)
-        root_row.addWidget(undo)
-        layout.addLayout(root_row)
-        self.real_destination_row = QWidget()
-        real_row = QHBoxLayout(self.real_destination_row)
-        real_row.setContentsMargins(0, 0, 0, 0)
-        real_row.addWidget(plain_label("Destino Vida real"))
-        self.real_root = QLineEdit(str(self._db(lambda conn: storage.destination(conn, REAL_LIFE)) or ""))
-        self.real_root.setReadOnly(True)
-        self.real_root.setPlaceholderText("Destino por configurar")
-        self.real_root.setAccessibleName("Destino de Vida real configurado")
-        real_row.addWidget(self.real_root, 1)
-        layout.addWidget(self.real_destination_row)
-        return layout
+        row.addWidget(undo)
+        details = QPushButton("Detalles", checkable=True)
+        details.setToolTip("Muestra la ruta, la propuesta y los avisos de la imagen seleccionada.")
+        details.toggled.connect(self.detail.setVisible)
+        row.addWidget(details)
+        self.assign_anime = button("Asignar anime…", self._assign, row)
+        self.assign_anime.setToolTip("Elige el anime para las imágenes seleccionadas.")
+        self.manual_move = button("Mover", self._move_selected, row)
+        self.manual_move.setToolTip("Elige una carpeta para mover las imágenes seleccionadas.")
+        self.manual_move.setEnabled(False)
+        self.approve = button("Aprobar propuestas", self._apply, row)
+        self.approve.setToolTip("Revisa las propuestas de organización y permite confirmar el movimiento de las imágenes seleccionadas.")
+        self.approve.setEnabled(False)
+        row.addStretch()
+        self.selection_count = plain_label()
+        row.addWidget(self.selection_count)
+        bar.setWidget(content)
+        return bar
 
     def _grid_page(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
         gallery = QHBoxLayout()
         self.grid = TileGrid(self.cache, self.sizes, drag=True)
         self.grid.setAccessibleName("Imágenes pendientes de mover")
@@ -566,6 +571,7 @@ class OrganizationPane(QWidget):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         grid_column = QVBoxLayout()
+        grid_column.setSpacing(3)
         self.people_strip = PeopleStrip(self.paths.database, self.pool, groups=True, drag_source=self.grid)
         self.people_strip.requested.connect(self._filter_portrait)
         self.people_strip.review_requested.connect(self._review_portrait)
@@ -573,7 +579,8 @@ class OrganizationPane(QWidget):
         self.people_strip.mode_changed.connect(self._sync_tag_filters)
         grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
-        self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
+        self.label_bar = ImageLabelBar(anime_assignment=True)
+        self.label_bar.setFixedHeight(39)
         self.label_bar.filter_requested.connect(self._set_content_tag)
         self.label_bar.person_requested.connect(self.filter_person)
         self.label_bar.person_context_requested.connect(self._person_menu)
@@ -590,7 +597,16 @@ class OrganizationPane(QWidget):
         self.next_page.setAccessibleName("Página siguiente")
         self.next_page.setToolTip("Abre la siguiente página de las propuestas filtradas.")
         self.next_page.clicked.connect(lambda: self.refresh(self.index + 1, reuse_counts=True))
-        grid_column.addLayout(grid_footer(self.thumbnail_size, self.prev_page, self.page_label, self.next_page))
+        self.first_page = QPushButton("⇤", accessibleName="Primera página",
+                                     clicked=lambda: self.refresh(0, reuse_counts=True))
+        self.last_page = QPushButton("⇥", accessibleName="Última página",
+                                    clicked=lambda: self.refresh(self._last_page_index, reuse_counts=True))
+        for control in (self.first_page, self.prev_page, self.next_page, self.last_page):
+            control.setToolTip(control.accessibleName())
+            control.setProperty("compact", True)
+            control.setEnabled(False)
+        grid_column.addLayout(grid_footer(self.thumbnail_size, self.first_page, self.prev_page,
+                                          self.page_label, self.next_page, self.last_page))
         gallery.addLayout(grid_column, 1)
         self.drop_panel = QWidget()
         drop = QVBoxLayout(self.drop_panel)
@@ -615,24 +631,6 @@ class OrganizationPane(QWidget):
         self.detail.setFixedHeight(95)
         self.detail.hide()
         layout.addWidget(self.detail)
-        row = QHBoxLayout()
-        self.selection_count = plain_label()
-        row.addWidget(self.selection_count)
-        row.addStretch()
-        details = QPushButton("Detalles")
-        details.setToolTip("Muestra la ruta, la propuesta y los avisos de la imagen seleccionada.")
-        details.setCheckable(True)
-        details.toggled.connect(self.detail.setVisible)
-        row.addWidget(details)
-        self.assign_anime = button("Asignar anime…", self._assign, row)
-        self.assign_anime.setToolTip("Elige el anime con el que quieres clasificar las imágenes seleccionadas.")
-        self.manual_move = button("Mover", self._move_selected, row)
-        self.manual_move.setToolTip("Mueve las imágenes seleccionadas a la carpeta que elijas.")
-        self.manual_move.setEnabled(False)
-        self.approve = button("Aprobar propuestas", self._apply, row)
-        self.approve.setToolTip("Revisa las propuestas de organización y permite confirmar el movimiento de las imágenes seleccionadas.")
-        self.approve.setEnabled(False)
-        layout.addLayout(row)
         return widget
 
 
@@ -669,9 +667,6 @@ class OrganizationPane(QWidget):
     def location_changed(self):
         if self.closed:
             return
-        target = self._destination()
-        self.root.setText(str(target or ""))
-        self.real_root.setText(str(self._db(lambda conn: storage.destination(conn, REAL_LIFE)) or ""))
         self.people_strip.refresh()
         picked = tuple(self.grid.selected)
         if picked:
@@ -999,8 +994,11 @@ class OrganizationPane(QWidget):
         self.summary.setText(summary.replace(",", "."))
         pages = max(1, (total + capacity - 1) // capacity)
         self.page_label.setText(f"Página {self.index + 1} / {pages}")
+        self._last_page_index = pages - 1
+        self.first_page.setEnabled(self.index > 0)
         self.prev_page.setEnabled(self.index > 0)
-        self.next_page.setEnabled(self.index + 1 < pages)
+        self.next_page.setEnabled(self.index < self._last_page_index)
+        self.last_page.setEnabled(self.index < self._last_page_index)
         self.approve.setEnabled(self.anime_enabled and bool(approved))
         self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe)
 
@@ -1228,9 +1226,7 @@ class OrganizationPane(QWidget):
         self._write(lambda conn: org.bulk_approval(conn, root, **filters), confirm)
 
     def _selected_root(self):
-        target = self._db(lambda conn: next(
-            (item for item in storage.configured(conn) if item.role == "destination"), None,
-        ))
+        target = self._db(storage.destination_location)
         if target is None:
             self._error("Configura una carpeta de destino en Ubicaciones.")
             return None
@@ -1268,7 +1264,7 @@ class OrganizationPane(QWidget):
             if proposal is not None:
                 self.actions.organize(root, proposal=proposal, approved=self._assignment_approved)
             else:
-                self.status.setText(f"La vista previa admite hasta {ORGANIZATION_BATCH} imágenes aprobadas por lote.")
+                self.status.setText(f"La vista previa admite hasta {MOVEMENT_LIMIT} imágenes aprobadas por lote.")
                 self.actions.organize(root)
 
     def _open(self, proposal):

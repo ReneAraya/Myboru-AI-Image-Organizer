@@ -3,6 +3,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 
 from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
 from .analysis_store import activate_specialist, archive_specialist, record_labels
@@ -106,6 +107,7 @@ class InferenceJob:
                     SELECT 1 FROM analysis_scope s WHERE s.id=i.id AND s.digest=i.sha256 AND s.failed=0
                 )"""
         self.device = ""
+        self.inference_seconds = 0.0
         self.pending_types = 0
 
     def _start(self, resume: bool) -> sqlite3.Row | None:
@@ -284,6 +286,7 @@ class InferenceJob:
                     self._report()
                 for row in rows:
                     check()
+                    started = perf_counter()
                     try:
                         labels, uncertain = model.predict(
                             Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS)
@@ -293,6 +296,8 @@ class InferenceJob:
                         raise
                     except Exception as error:
                         results.append(Result(row, [], True, str(error) or type(error).__name__))
+                    finally:
+                        self.inference_seconds += perf_counter() - started
                     self.device = model.device
                     current_id = row["id"]
                 self._flush(results)

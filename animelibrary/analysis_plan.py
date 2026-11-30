@@ -45,6 +45,14 @@ class PlanCounts:
     use_specialist: bool
 
 
+def initial_steps(plan):
+    operations = (
+        ("discover", plan.scan_sources), ("index", plan.scan_sources),
+        ("type", plan.run_type), ("labels", plan.run_labels), ("faces", plan.faces), ("save", True),
+    )
+    return {name: "pending" if enabled else "skipped" for name, enabled in operations}
+
+
 def _select(conn, plan):
     conn.execute("""CREATE TEMP TABLE IF NOT EXISTS unified_selection (
         id INTEGER PRIMARY KEY, digest BLOB NOT NULL, image_type TEXT NOT NULL, organization_state INTEGER NOT NULL
@@ -85,19 +93,57 @@ def _index_sources(conn, paths, control, report, log):
 
     def progress(state):
         status = {"paused": "paused", "cancelled": "cancelled"}.get(state.status, "running")
+        work = ("discover", "index") if state.phase == "index" or state.indexed else ("discover",)
         report(AnalysisProgress(0, phase="index", status=status, processed=state.visited,
-                                phase_total=state.queued, indexed=state.indexed, errors=state.errors))
+                                indexed=state.indexed, errors=state.errors, work=work))
 
     result = Indexer(catalog, paths.data, control, progress, source_only=True).run(sources, resume_id=resume_id)
+    log(result.metrics.summary())
     if result.errors:
         log(f"La búsqueda en rutas de origen registró {result.errors} errores. Consulta Ubicaciones.")
-    control.check_cancel()
+    return result
 
 
 def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundle,
              make_siglip, make_specialist, art_enabled, prefer_cuda=False, analyze_faces=analyze_selection):
+    stages = initial_steps(plan)
+    model_times = {}
+    scan_errors = 0
+    indexed = 0
+
+    def mark(names, state):
+        for name in names:
+            stages[name] = state
+
+    def snapshot(state):
+        return replace(state, steps=tuple(stages.values()), model_times=tuple(model_times.items()), indexed=indexed or state.indexed)
+
+    def finish(state):
+        if state.status != "cancelled":
+            mark((name for name, value in stages.items() if value == "pending"), "skipped")
+        if model_times:
+            log("Tiempo de llamadas a modelos · " + " · ".join(
+                f"{name} {elapsed:.2f} s" for name, elapsed in model_times.items()
+            ))
+        return snapshot(state)
+
     if plan.scan_sources:
-        _index_sources(conn, paths, control, report, log)
+        def scan_progress(state):
+            mark(state.work, "cancelled" if state.status == "cancelled" else "active")
+            report(snapshot(state))
+
+        mark(("discover",), "active")
+        report(snapshot(AnalysisProgress(0, phase="index")))
+        scan = _index_sources(conn, paths, control, scan_progress, log)
+        if scan is None:
+            mark(("discover", "index"), "skipped")
+        else:
+            scan_errors, indexed = scan.errors, scan.indexed
+            mark(("discover", "index"), {
+                "complete": "done", "cancelled": "cancelled", "incomplete": "error",
+            }.get(scan.status, "error"))
+            if scan.status == "cancelled":
+                return finish(AnalysisProgress(0, phase="done", status="cancelled", errors=scan_errors))
     control.check_cancel()
     _select(conn, plan)
     job = AnalysisJob(
@@ -124,15 +170,27 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
     preview = PlanCounts(eligible, *counts, visual_total, facial, bool(hints[0]),
                          bool(plan.run_labels and art_enabled and hints[1]))
     if plan.needs_confirmation and not confirm(preview):
-        return AnalysisProgress(eligible, phase="done", status="cancelled" if eligible else "empty")
+        return finish(AnalysisProgress(eligible, phase="done", status="cancelled" if eligible else "empty",
+                                        errors=scan_errors))
     if not eligible:
-        return AnalysisProgress(0, phase="done", status="empty")
-    progress = AnalysisProgress(eligible, phase="done", status="complete")
-
+        if indexed:
+            mark(("save",), "done")
+        return finish(AnalysisProgress(0, phase="done", status="empty", errors=scan_errors))
+    progress = AnalysisProgress(eligible, phase="done", status="complete", errors=scan_errors)
     if visual_total:
+        work = ()
+        prior_errors = 0
+
         def visual_progress(state):
-            if state.phase != "done":
-                report(replace(state, total=eligible))
+            nonlocal work, prior_errors
+            if state.phase == "done":
+                return
+            if state.work != work:
+                mark((name for name in work if name not in state.work), "error" if state.errors > prior_errors else "done")
+                work, prior_errors = state.work, state.errors
+            mark(work, "active")
+            report(snapshot(replace(state, total=eligible, errors=state.errors + scan_errors)))
+
         job.report = visual_progress
         try:
             with exclusive_inference():
@@ -141,32 +199,54 @@ def run_plan(conn, paths, plan, control, report, log, confirm, *, options, bundl
             log(str(error))
             progress = replace(job.progress, total=eligible, phase="done", status="partial",
                                errors=job.progress.errors + 1)
-    if progress.status == "cancelled" or not plan.faces:
-        return progress
+        model_times.update(job.model_times)
+        if progress.status == "cancelled":
+            mark(work, "cancelled")
+        else:
+            mark(work, "error" if progress.errors > prior_errors else "done")
+            if progress.pending_art:
+                mark(("labels",), "error")
+        progress = replace(progress, errors=progress.errors + scan_errors)
+        if progress.status == "cancelled":
+            return finish(progress)
 
-    face_total, targets = scope_targets(conn, MODEL)
-    if not face_total:
-        return progress
-    last_report = 0.0
+    face_total, targets = scope_targets(conn, MODEL) if plan.faces else (0, ())
+    if face_total:
+        last_report = 0.0
+        mark(("faces",), "active")
 
-    def facial_progress(state):
-        nonlocal last_report
-        now = monotonic()
-        if state.status != "running" or state.processed == 0 or now - last_report >= .15:
-            status = "running" if state.status == "complete" else state.status
-            report(replace(progress, phase="faces", status=status, phase_total=face_total,
-                           processed=state.processed, facial=state.analyzed, faces=state.faces,
-                           errors=progress.errors + state.errors))
-            last_report = now
+        def facial_progress(state):
+            nonlocal last_report
+            now = monotonic()
+            if state.status != "running" or state.processed == 0 or now - last_report >= .15:
+                status = "running" if state.status == "complete" else state.status
+                report(snapshot(replace(progress, phase="faces", status=status, phase_total=face_total,
+                                        processed=state.processed, facial=state.analyzed, faces=state.faces,
+                                        errors=progress.errors + state.errors)))
+                last_report = now
 
-    try:
-        result = analyze_faces(conn, paths, targets, control, facial_progress, log, prefer_cuda=prefer_cuda,
-                               total=face_total)
-    except ModelUnavailable as error:
-        log(str(error))
-        return replace(progress, phase="done", status="partial", errors=progress.errors + 1)
-    cancelled = result.status == "cancelled"
-    return replace(progress, phase="done", status="cancelled" if cancelled else progress.status,
-                   phase_total=face_total if cancelled else eligible,
-                   processed=result.processed if cancelled else eligible,
-                   facial=result.analyzed, faces=result.faces, errors=progress.errors + result.errors)
+        try:
+            result = analyze_faces(conn, paths, targets, control, facial_progress, log, prefer_cuda=prefer_cuda,
+                                   total=face_total)
+        except ModelUnavailable as error:
+            log(str(error))
+            mark(("faces",), "error")
+            progress = replace(progress, status="partial", errors=progress.errors + 1)
+        else:
+            for name, seconds in (("YuNet", result.detection_seconds), ("SFace", result.extraction_seconds)):
+                if seconds:
+                    model_times[name] = seconds
+            cancelled = result.status == "cancelled"
+            mark(("faces",), "cancelled" if cancelled else "error" if result.errors else "done")
+            progress = replace(progress, status="cancelled" if cancelled else progress.status,
+                               phase_total=face_total if cancelled else eligible,
+                               processed=result.processed if cancelled else eligible,
+                               facial=result.analyzed, faces=result.faces, errors=progress.errors + result.errors)
+            if cancelled:
+                return finish(progress)
+
+    mark(("save",), "active")
+    report(snapshot(replace(progress, phase="save", status="running", phase_total=0, processed=0)))
+    conn.commit()
+    mark(("save",), "done")
+    return finish(replace(progress, phase="done"))

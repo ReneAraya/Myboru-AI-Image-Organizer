@@ -3,7 +3,7 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 
 from .database import IDENTITY_FIELDS
 from .image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED
@@ -100,6 +100,7 @@ class TypeJob:
         last_report = monotonic()
         cursor, model, fallback = 0, None, ""
         categories = Counter()
+        inference_seconds = 0.0
 
         def checkpoint():
             paused = False
@@ -123,10 +124,13 @@ class TypeJob:
                     if model is None:
                         model = self.make_model()
                     decision, error = None, None
+                    started = perf_counter()
                     try:
                         decision = model.predict(Path(row["path"]), tuple(row[field] for field in IDENTITY_FIELDS))
                     except (OSError, ValueError) as exc:
                         error = str(exc) or type(exc).__name__
+                    finally:
+                        inference_seconds += perf_counter() - started
                     if model.fallback and model.fallback != fallback:
                         fallback = model.fallback
                         self.log(fallback)
@@ -155,6 +159,8 @@ class TypeJob:
         finally:
             if model is not None:
                 model.close()
+            if inference_seconds:
+                self.log(f"Tiempo de llamadas a SigLIP 2 · {inference_seconds:.2f} s")
         if categories:
             self.log("Categorías asignadas · " + " · ".join(
                 f"{title}: {categories[key]}" for key, title in CATEGORY_TITLES.items() if categories[key]

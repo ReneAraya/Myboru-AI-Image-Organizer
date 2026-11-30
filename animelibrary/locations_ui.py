@@ -155,7 +155,9 @@ class LocationsPane(QWidget):
         outer.addWidget(self.scroll)
 
         layout = QVBoxLayout(content)
-        sources = QGroupBox("Carpetas de origen · Imágenes sin ordenar")
+        layout.setSpacing(8)
+        sources = QGroupBox("Carpetas de origen")
+        sources.setProperty("locationHeading", True)
         source_box = QVBoxLayout(sources)
         self.root_list = QListWidget()
         self.root_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -226,6 +228,7 @@ class LocationsPane(QWidget):
     def _destination_controls(self, layout, kind):
         title = TYPE_LABELS[kind]
         box = QGroupBox(f"Destino {title}")
+        box.setProperty("locationHeading", True)
         content = QVBoxLayout(box)
         status = QLabel(wordWrap=True)
         status.setTextFormat(Qt.TextFormat.PlainText)
@@ -262,6 +265,21 @@ class LocationsPane(QWidget):
 
     def destination_for(self, kind):
         return next((row for row in self.destinations if row.destination_type == kind), None)
+
+    def focus_destination(self, kind):
+        field = self.destination_fields[kind].path
+        self.scroll.ensureWidgetVisible(field, 24, 24)
+        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        field.selectAll()
+
+        def highlight(value):
+            field.setProperty("highlightedDestination", value)
+            field.style().unpolish(field)
+            field.style().polish(field)
+            field.update()
+
+        highlight(True)
+        QTimer.singleShot(3000, field, lambda: highlight(False))
 
     def busy(self):
         return self.editing or self.checking or bool(self.pool.activeThreadCount())

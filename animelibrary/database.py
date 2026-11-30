@@ -1,17 +1,19 @@
 import json
 import os
 import sqlite3
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import asdict
 from contextlib import closing
 from pathlib import Path
 
 from .files import path_key, signature
-from .models import CollectionStats, ImageRecord, ScanError, ScanProgress
+from .models import CollectionStats, ImageRecord, ScanError, ScanMetrics, ScanProgress
 from .tag_store import CATALOG_START, ensure_tag
 from .tagging import normalized_tag
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 RESUMABLE = ("running", "cancelled", "interrupted", "incomplete")
 IDENTITY_FIELDS = ("size", "modified_ns", "created_ns", "changed_ns", "device", "inode")
 
@@ -49,7 +51,9 @@ def initialize(path: Path) -> None:
         if version == SCHEMA_VERSION:
             return
 
-        scripts = ["schema_v16.sql"]
+        scripts = ["schema_v17.sql"]
+        if version < 16:
+            scripts.insert(0, "schema_v16.sql")
         if version < 15 or not conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='manual_type_changes'"
         ).fetchone():
@@ -103,6 +107,7 @@ def initialize(path: Path) -> None:
 class Catalog:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
+        self.has_performance = any(row["name"] == "performance" for row in conn.execute("PRAGMA table_info(scans)"))
 
     def recover_interrupted(self) -> None:
         with self.conn:
@@ -119,7 +124,13 @@ class Catalog:
             status=row["status"], found=row["found"], indexed=row["indexed"],
             duplicates=row["duplicates"], errors=row["errors"], queued=row["queued"],
             visited=row["visited"], missing=row["missing"], current_directory=directory,
+            metrics=ScanMetrics(**json.loads(row["performance"])) if self.has_performance else ScanMetrics(),
         )
+
+    def save_performance(self, scan_id, metrics):
+        if self.has_performance:
+            with self.conn:
+                self.conn.execute("UPDATE scans SET performance=? WHERE id=?", (json.dumps(asdict(metrics)), scan_id))
 
     def start(self, roots: tuple[Path, ...]) -> int:
         with self.conn:
@@ -197,13 +208,13 @@ class Catalog:
                 )
         return bool(changed)
 
-    def previous(self, path: Path) -> sqlite3.Row | None:
-        return self.conn.execute(
-            """SELECT seen_run, size, modified_ns, created_ns, changed_ns, device, inode,
+    def previous_many(self, paths: list[Path]) -> dict[str, sqlite3.Row]:
+        return {row["path_key"]: row for row in self.conn.execute(
+            """SELECT i.path_key, seen_run, size, modified_ns, created_ns, changed_ns, device, inode,
                       format, width, height, sha256, header_error
-               FROM images WHERE path_key = ?""",
-            (path_key(path),),
-        ).fetchone()
+               FROM json_each(?) keys JOIN images i ON i.path_key=keys.value""",
+            (json.dumps([path_key(path) for path in paths]),),
+        )}
 
     @staticmethod
     def unchanged(record: ImageRecord, previous: sqlite3.Row | None) -> bool:
@@ -218,6 +229,8 @@ class Catalog:
         directories: list[Path],
         images: list[tuple[ImageRecord, sqlite3.Row | None]],
         errors: list[ScanError],
+        *,
+        metrics: ScanMetrics | None = None,
     ) -> None:
         found = indexed = duplicates = 0
         with self.conn:
@@ -225,6 +238,20 @@ class Catalog:
                 "INSERT OR IGNORE INTO scan_directories(scan_id, path_key, path) VALUES (?, ?, ?)",
                 ((scan_id, path_key(path), str(path)) for path in directories),
             ).rowcount
+            hashes = {
+                digest for record, previous in images
+                for digest in (record.digest, previous["sha256"] if previous is not None else None)
+                if digest is not None
+            }
+            peers = Counter()
+            if hashes:
+                placeholders = ",".join("?" for _ in hashes)
+                peers.update(dict(self.conn.execute(
+                    f"""SELECT sha256,count(*) FROM images WHERE seen_run=? AND sha256 IN ({placeholders})
+                        GROUP BY sha256""", (scan_id, *hashes),
+                )))
+            same = []
+            changed = []
             for record, previous in images:
                 seen = previous is not None and previous["seen_run"] == scan_id
                 old_hash = previous["sha256"] if seen else None
@@ -236,17 +263,31 @@ class Catalog:
                     self.conn.execute("UPDATE images SET seen_run=? WHERE path_key=?", (scan_id, key))
                     if not seen:
                         indexed += 1
-                        duplicates += self.has_peer(scan_id, previous["sha256"], key)
+                        digest = previous["sha256"]
+                        duplicates += peers[digest] > 0
+                        peers[digest] += 1
                     continue
                 if old_hash != record.digest:
                     indexed += int(record.digest is not None) - int(old_hash is not None)
-                    duplicates += self.has_peer(scan_id, record.digest, key)
-                    duplicates -= self.has_peer(scan_id, old_hash, key)
-                self.conn.execute(UPSERT_IMAGE + ", location_detached=0", (
-                    key, str(record.path), record.path.name, str(record.path.parent),
-                    record.path.suffix.lower(), *signature(record), record.format,
-                    record.width, record.height, record.digest, record.header_error, scan_id,
-                ))
+                    if record.digest is not None:
+                        duplicates += peers[record.digest] > 0
+                        peers[record.digest] += 1
+                    if old_hash is not None:
+                        duplicates -= peers[old_hash] > 1
+                        peers[old_hash] -= 1
+                names = (str(record.path), record.path.name, str(record.path.parent), record.path.suffix.lower())
+                if self.unchanged(record, previous) and record.digest == previous["sha256"]:
+                    same.append((*names, scan_id, key))
+                else:
+                    changed.append((
+                        key, *names, *signature(record), record.format, record.width, record.height,
+                        record.digest, record.header_error, scan_id,
+                    ))
+            self.conn.executemany(
+                """UPDATE images SET path=?,name=?,directory=?,extension=?,seen_run=?,present=1,
+                   location_detached=0 WHERE path_key=?""", same,
+            )
+            self.conn.executemany(UPSERT_IMAGE + ", location_detached=0", changed)
 
             error_count = self.conn.executemany(
                 """INSERT OR IGNORE INTO scan_errors(scan_id, path_key, path, kind, message)
@@ -262,14 +303,8 @@ class Catalog:
                    WHERE id = ?""",
                 (found, indexed, duplicates, error_count, queued, scan_id),
             )
-
-    def has_peer(self, scan_id: int, digest: bytes | None, key: str) -> int:
-        if digest is None:
-            return 0
-        return int(self.conn.execute(
-            """SELECT 1 FROM images WHERE seen_run = ? AND sha256 = ? AND path_key != ?
-               LIMIT 1""", (scan_id, digest, key),
-        ).fetchone() is not None)
+            if self.has_performance and metrics is not None:
+                self.conn.execute("UPDATE scans SET performance=? WHERE id=?", (json.dumps(asdict(metrics)), scan_id))
 
     def complete(self, scan_id: int, check_cancel: Callable[[], None], *, source_only=False) -> None:
         row = self.conn.execute("SELECT failed FROM scans WHERE id = ?", (scan_id,)).fetchone()

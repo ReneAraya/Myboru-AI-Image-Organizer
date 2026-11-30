@@ -5,18 +5,15 @@ from threading import Event
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QTableView, QToolButton, QVBoxLayout,
+    QLineEdit, QMessageBox, QPushButton, QTableView, QToolButton, QVBoxLayout,
 )
 
 from .background import TaskPool, submit
 from .database import connect
-from .file_ops import FileOperations, FileResult, move_destination
+from .file_ops import MOVEMENT_LIMIT, FileOperations, FileResult, move_destination
 from .indexer import ScanControl
 from .organization import approved_targets, assign, group_reorganization_targets, series_for_image_label
 from .win_actions import require_recycle_bin
-
-
-ORGANIZATION_BATCH = 500
 
 
 TITLES = {"move": "Mover imágenes", "undo": "Deshacer operación", "recycle": "Enviar a la Papelera"}
@@ -176,35 +173,6 @@ class ResultDialog(QDialog):
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
 
 
-class OrganizationProgress(QDialog):
-    def __init__(self, count, pause, cancel, parent):
-        super().__init__(parent)
-        self.setWindowTitle("Organizar por anime")
-        self.setWindowModality(Qt.WindowModality.WindowModal)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Moviendo imágenes confirmadas…"))
-        self.bar = QProgressBar()
-        self.bar.setRange(0, count)
-        self.bar.setValue(0)
-        layout.addWidget(self.bar)
-        controls = QHBoxLayout()
-        self.pause = QPushButton("Pausar")
-        self.pause.setToolTip("Pausa o reanuda el lote en el siguiente punto seguro.")
-        self.pause.setCheckable(True)
-        self.pause.toggled.connect(pause)
-        self.pause.toggled.connect(lambda checked: self.pause.setText("Reanudar" if checked else "Pausar"))
-        controls.addWidget(self.pause)
-        button = QPushButton("Cancelar lote")
-        button.setToolTip("Detiene el lote y conserva los archivos ya procesados.")
-        button.clicked.connect(self.reject)
-        self.rejected.connect(cancel)
-        controls.addWidget(button)
-        layout.addLayout(controls)
-
-    def setValue(self, value):
-        self.bar.setValue(value)
-
-
 class HistoryDialog(QDialog):
     def __init__(self, database, parent):
         super().__init__(parent)
@@ -306,7 +274,8 @@ class FileActions(QObject):
         self.closing = False
         self.cancelled = Event()
         self.control = ScanControl()
-        self._progress_dialog = None
+        self._movement = None
+        self._paused = False
         self.progress.connect(self._show_progress, Qt.ConnectionType.QueuedConnection)
         self._recycle_failures = None
         self._recycle_details = QToolButton()
@@ -374,7 +343,7 @@ class FileActions(QObject):
     def organize(self, root, *, proposal=None, approved=None):
         if proposal is None:
             self._prepare(lambda service: service.plan_organization(
-                approved_targets(service.conn, root, ORGANIZATION_BATCH), root
+                approved_targets(service.conn, root, MOVEMENT_LIMIT), root
             ))
             return
 
@@ -410,7 +379,7 @@ class FileActions(QObject):
 
     def reorganize_group(self, root, group_id):
         def plan(service):
-            targets = tuple(group_reorganization_targets(service.conn, root, group_id, ORGANIZATION_BATCH))
+            targets = tuple(group_reorganization_targets(service.conn, root, group_id, MOVEMENT_LIMIT))
             if not targets:
                 raise ValueError("No hay imágenes disponibles de este grupo por reorganizar en el destino.")
             return service.plan_organization(targets, root)
@@ -465,13 +434,11 @@ class FileActions(QObject):
         if self.closing:
             self._finish()
             return
-        self.cancelled.clear()
         self.window.statusBar().showMessage("Enviando imágenes a la Papelera…")
-        submit(self.pool, lambda: self._work(
-            (), lambda service: service.run(plan, True, self.cancelled.is_set)
-        ), self._recycle_result, self._recycle_error)
+        self._execute(plan, authorized=True, ready=self._recycle_result, failed=self._recycle_error)
 
     def _recycle_result(self, result):
+        self._finish_progress()
         completed = {row["image_id"] for row in result.rows if row["state"] == "complete"}
         if completed:
             self.recycled.emit(completed)
@@ -486,6 +453,8 @@ class FileActions(QObject):
                 message = f"{message} Sin enviar {remaining}. {Path(first['origin']).name} · {detail}"
                 self._recycle_failures = FileResult(result.operation_id, result.state, failures)
                 self._recycle_details.show()
+                self.window.banners.problem("files", "Envío a la Papelera parcial",
+                                             f"{remaining} sin enviar.", details=self._show_recycle_failures)
             self.window.statusBar().showMessage(message, 10000 if remaining else 5000)
         self._finish()
 
@@ -497,7 +466,10 @@ class FileActions(QObject):
             dialog.show()
 
     def _recycle_error(self, message):
+        self._finish_progress()
         if not self.closing:
+            self.window.banners.problem("files", "Envío a la Papelera detenido",
+                                         "Consulta el motivo en los detalles.", details=message)
             self.window.statusBar().showMessage(f"No se pudo enviar a la Papelera. {message}", 10000)
         self._finish()
 
@@ -521,16 +493,14 @@ class FileActions(QObject):
         restored = {row["image_id"] for row in result.rows if row["state"] == "complete"}
         self.changed.emit(restored)
         if not self.closing:
-            problem = next((row["detail"] for row in result.rows if row["state"] != "complete"), None)
-            summary = f"Imágenes restauradas {len(restored)} de {len(result.rows)}."
-            if problem:
-                summary += f" {problem}"
-            self.window.statusBar().showMessage(summary, 10000)
+            self._result_notice(result, restored=True)
         self._finish()
 
     def _undo_error(self, message):
         self._finish_progress()
         if not self.closing:
+            self.window.banners.problem("files", "No se pudo deshacer",
+                                         "Consulta el motivo en los detalles.", details=message)
             self.window.statusBar().showMessage(f"No se pudo deshacer. {message}", 10000)
         self._finish()
 
@@ -555,7 +525,13 @@ class FileActions(QObject):
             return
         roots = tuple(self.roots())
         self.active = True
-        submit(self.pool, lambda: self._work(roots, action), ready or self._preview, failed or self._error)
+        self.window.banners.process("files", "Archivos", "Preparando vista previa")
+
+        def prepared(plan):
+            self.window.banners.finish("files")
+            (ready or self._preview)(plan)
+
+        submit(self.pool, lambda: self._work(roots, action), prepared, failed or self._error)
 
     def _preview(self, plan):
         if self.closing:
@@ -570,35 +546,39 @@ class FileActions(QObject):
     def _execute(self, plan, *, authorized, ready=None, failed=None):
         self.cancelled.clear()
         self.control = ScanControl()
-        if plan.organization_root:
-            self._progress_dialog = OrganizationProgress(len(plan.steps), self._pause, self._cancel, self.window)
-        else:
-            self._progress_dialog = QProgressDialog("Procesando imágenes…", "Cancelar", 0, len(plan.steps), self.window)
-            self._progress_dialog.setWindowTitle(TITLES[plan.kind])
-            self._progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
-            self._progress_dialog.setMinimumDuration(0)
-            self._progress_dialog.setAutoClose(False)
-            self._progress_dialog.setAutoReset(False)
-            self._progress_dialog.canceled.connect(self._cancel)
-        self._progress_dialog.show()
+        self._paused = False
+        self._movement = ("Organizar por anime" if plan.organization_root else TITLES[plan.kind], 0, len(plan.steps))
+        self.window.banners.resolve("files")
+        self._movement_progress()
         submit(self.pool, lambda: self._work(
             (), lambda service: service.run(plan, authorized, self.cancelled.is_set, self.progress.emit,
                                              checkpoint=lambda: self.control.checkpoint(lambda: None))
         ), ready or self._result, failed or self._error)
 
-    def _pause(self, pause):
-        if pause:
+    def _pause(self):
+        self._paused = not self._paused
+        if self._paused:
             self.control.pause()
         else:
             self.control.resume()
+        self._movement_progress()
 
     def _cancel(self):
         self.cancelled.set()
         self.control.cancel()
+        self._movement_progress()
 
     def _show_progress(self, index, total):
-        if self._progress_dialog and not self.cancelled.is_set():
-            self._progress_dialog.setValue(index)
+        if self._movement is not None:
+            self._movement = (self._movement[0], index, total)
+            self._movement_progress()
+
+    def _movement_progress(self):
+        if self._movement is not None and not self.closing:
+            title, index, total = self._movement
+            status = "cancelling" if self.cancelled.is_set() else "paused" if self._paused else "running"
+            self.window.banners.process("files", title, "Procesando archivos", status=status,
+                                        count=index, total=total, pause=self._pause, cancel=self._cancel)
 
     def _result(self, result):
         self._finish_progress()
@@ -606,22 +586,42 @@ class FileActions(QObject):
             row["image_id"] for row in result.rows if row["state"] in ("complete", "attention")
         })
         if not self.closing:
-            ResultDialog(result, self.window).exec()
+            self._result_notice(result)
         self._finish()
+
+    def _result_notice(self, result, *, restored=False):
+        done = sum(row["state"] == "complete" for row in result.rows)
+        remaining = len(result.rows) - done
+        if remaining or result.state == "cancelled":
+            title = "Operación cancelada" if result.state == "cancelled" else "Operación de archivos parcial"
+            completed = "completada" if done == 1 else "completadas"
+            pending = "pendiente o con error" if remaining == 1 else "pendientes o con errores"
+            self.window.banners.problem("files", title, f"{done} {completed} · {remaining} {pending}.",
+                                         details=lambda: self._result_details(result))
+        else:
+            images = "imagen" if done == 1 else "imágenes"
+            message = (f"Imágenes restauradas {done} de {len(result.rows)}." if restored else
+                       f"Operación completada · {done} {images}.")
+            self.window.statusBar().showMessage(message, 5500)
+
+    def _result_details(self, result):
+        dialog = ResultDialog(result, self.window)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
 
     def _error(self, message):
         self._finish_progress()
         if not self.closing:
-            QMessageBox.warning(self.window, "Archivos", message)
+            self.window.banners.problem("files", "Operación de archivos detenida",
+                                        "Consulta el motivo antes de volver a intentarlo.", details=message)
         self._finish()
 
     def _finish_progress(self):
-        if self._progress_dialog:
-            self._progress_dialog.close()
-            self._progress_dialog.deleteLater()
-            self._progress_dialog = None
+        self._movement = None
+        self.window.banners.finish("files")
 
     def _finish(self):
+        self.window.banners.finish("files")
         self.active = False
         self.idle.emit()
 

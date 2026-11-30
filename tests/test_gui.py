@@ -19,7 +19,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QTableView,
+    QMessageBox, QProgressBar, QPushButton, QTableView, QWidget,
 )
 
 from animelibrary import locations as storage
@@ -2096,21 +2096,21 @@ class GuiTests(unittest.TestCase):
         self.assertNotIn("Sin identificar", [window.tabs.tabText(i) for i in range(window.tabs.count())])
         self.assertFalse(hasattr(library, "category_tabs"))
         window.tabs.setCurrentWidget(organizer)
-        self.assertEqual(organizer.root.text(), str(destination))
-        page = organizer.grid.parentWidget()
-        action_row = page.layout().itemAt(page.layout().count() - 1).layout()
+        self.assertEqual(organizer._destination(), destination)
+        toolbar = organizer.findChild(QWidget, "organizationActions")
+        action_row = toolbar.layout()
         actions = [widget for i in range(action_row.count())
                    if isinstance(widget := action_row.itemAt(i).widget(), QPushButton)]
         self.assertEqual([widget.text() for widget in actions],
-                         ["Detalles", "Asignar anime…", "Mover", "Aprobar propuestas"])
-        self.assertTrue(all(widget.toolTip() for widget in actions))
+                         ["Herramientas", "Etiquetas de selección", "Deshacer…", "Detalles",
+                          "Asignar anime…", "Mover", "Aprobar propuestas"])
+        self.assertTrue(all(widget.toolTip() for widget in actions if widget is not organizer.label_tools))
         self.assertTrue(all(button.text() != "Excluir" for button in organizer.findChildren(QPushButton)))
         self.assertTrue(all(left.geometry().right() < right.geometry().left()
                             for left, right in zip(actions, actions[1:])))
-        self.assertEqual(actions[-1].geometry().right(), page.rect().right())
-        actions[0].click()
+        actions[3].click()
         self.assertTrue(organizer.detail.isVisible())
-        actions[0].click()
+        actions[3].click()
         self.assertTrue(organizer.detail.isHidden())
         organizer._analyze()
         self.wait_for(lambda: organizer.grid.isEnabled() and "2 identificadas" in organizer.summary.text(), organizer.status.text)
@@ -2154,11 +2154,11 @@ class GuiTests(unittest.TestCase):
         self.wait_for(lambda: organizer.grid.isEnabled() and organizer.grid.count() == 4, organizer.summary.text)
         organizer.grid.select_page()
         with patch.object(organizer.actions, "move") as move:
-            actions[2].click()
+            organizer.manual_move.click()
             move.assert_called_once()
             self.assertEqual(set(move.call_args.args[0]), set(ids.values()))
         with patch.object(organizer, "_choose", return_value=None) as choose:
-            actions[1].click()
+            organizer.assign_anime.click()
             choose.assert_called_once()
         with patch("animelibrary.organization_ui.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
             organizer._approve_filter()
@@ -2576,12 +2576,12 @@ class GuiTests(unittest.TestCase):
         began = Event()
         release = Event()
 
-        def delayed_read(record, checkpoint):
+        def delayed_read(record, checkpoint, **kwargs):
             began.set()
             while not release.is_set():
                 checkpoint()
                 release.wait(0.01)
-            return read_image(record, checkpoint)
+            return read_image(record, checkpoint, **kwargs)
 
         with patch("animelibrary.indexer.read_image", side_effect=delayed_read):
             try:

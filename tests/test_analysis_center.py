@@ -95,7 +95,11 @@ class AnalysisCenterTests(FaceFixture):
         self.assertEqual({name for name, _, _ in visual.calls}, {"retrato.png", "arte.png"})
         self.assertEqual(art.call_count, 1)
         self.assertEqual(previews, [])
-        self.assertTrue({"index", "siglip", "specialist", "faces"} <= {item.phase for item in states})
+        self.assertTrue({"index", "siglip", "specialist", "faces", "save"} <= {item.phase for item in states})
+        self.assertEqual(result.steps, ("done",) * 6)
+        self.assertTrue({"SigLIP 2", "YuNet", "SFace"}.issubset(dict(result.model_times)))
+        before_save = next(item for item in states if item.phase == "save")
+        self.assertEqual(before_save.steps[-1], "active")
         self.assertIn(("index", "paused"), {(item.phase, item.status) for item in states})
         self.assertEqual(conn.execute("SELECT present FROM images WHERE name='destino.png'").fetchone()[0], 1)
         self.assertEqual(dict(conn.execute("SELECT name,image_type FROM images")),
