@@ -405,36 +405,55 @@ class TileGrid(QListWidget):
                         if self.item(i).data(ENTRY_ROLE).id in self.selected), 0)
         return (index * old_size + row) // new_size
 
-    def set_entries(self, rows, entry_of, tooltip):
+    def set_entries(self, rows, entry_of, tooltip, *, incremental=False):
         self.cancel_thumbnails()
         generation = self._generation
         focused = self.currentItem()
         focused_id = focused.data(ENTRY_ROLE).id if focused else None
         scroll = self.verticalScrollBar().value()
         icons = {}
-        for index in range(self.count()):
+        retained = {}
+        wanted = {entry_of(payload).id for payload in rows} if incremental else set()
+        for index in reversed(range(self.count())):
             old = self.item(index)
             entry = old.data(ENTRY_ROLE)
             if entry.digest and not old.icon().isNull():
                 icons[entry.id, entry.digest] = old.icon()
-        self.clear()
+            if incremental:
+                if entry.id in wanted:
+                    retained[entry.id] = old
+                else:
+                    self.takeItem(index)
+        if not incremental:
+            self.clear()
         self.setEnabled(True)
         for row, payload in enumerate(rows):
             entry = entry_of(payload)
-            item = QListWidgetItem(entry.name)
-            item.setData(Qt.ItemDataRole.AccessibleTextRole, entry.name)
-            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, " · ".join(entry.display_labels))
-            item.setData(Qt.ItemDataRole.UserRole, payload)
-            item.setData(ENTRY_ROLE, entry)
-            item.setToolTip(tooltip(payload))
+            item = retained.get(entry.id)
+            if item is None:
+                item = QListWidgetItem()
+                self.insertItem(row, item)
+            elif self.row(item) != row:
+                self.insertItem(row, self.takeItem(self.row(item)))
+            previous = item.data(ENTRY_ROLE)
+            if (item.data(Qt.ItemDataRole.UserRole) != payload or previous is None or
+                    (previous.labels, previous.anime_labels, previous.people) !=
+                    (entry.labels, entry.anime_labels, entry.people)):
+                item.setText(entry.name)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, entry.name)
+                item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, " · ".join(entry.display_labels))
+                item.setData(Qt.ItemDataRole.UserRole, payload)
+                item.setData(ENTRY_ROLE, entry)
+                item.setData(THUMBNAIL_ERROR_ROLE, None)
+                item.setToolTip(tooltip(payload))
             if entry.id in self.selected:
                 self.selected[entry.id] = payload
-            self.addItem(item)
-            if entry.id == focused_id:
+            if entry.id == focused_id and self.currentItem() is not item:
                 self.setCurrentItem(item)
             if icon := icons.get((entry.id, entry.digest)):
                 item.setIcon(icon)
                 continue
+            item.setIcon(QIcon())
             submit(
                 self.pool, lambda source=entry: self.cache.get(source.path, source.digest),
                 lambda image, index=row: self._thumbnail(generation, index, image),

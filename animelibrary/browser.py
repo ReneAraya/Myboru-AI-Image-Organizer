@@ -920,7 +920,7 @@ class LibraryPane(QWidget):
         )
 
     def busy(self) -> bool:
-        return self.grid.busy() or any(pool.activeThreadCount() for pool in (self._query_pool, self._view_pool))
+        return self.grid.busy() or self.viewer.editor.busy() or any(pool.activeThreadCount() for pool in (self._query_pool, self._view_pool))
 
     def stop(self):
         self._closed = True

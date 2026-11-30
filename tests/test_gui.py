@@ -586,6 +586,7 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
             library._open_item(library.grid.item(0))
             editor = library.viewer.editor
+            self.wait_for(lambda: editor.labels.count() > 0, "No se cargaron las etiquetas del visor")
             self.assertEqual(editor.labels.item(0).text(), "Sin clasificar")
             self.assertEqual(editor.labels.itemWidget(editor.labels.item(0)).objectName(), "imageTypeBadge")
             self.assertEqual(editor.labels.count(), 1)
@@ -596,6 +597,7 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: not library._loading and library.grid.count() == 1, library.count.text)
             library._open_item(library.grid.item(0))
             editor.set_entry(replace(library.viewer.entry, confirmed_people=("María", "Carlos")))
+            self.wait_for(lambda: editor.labels.count() >= 3, "No se cargaron los nombres de personas")
             self.assertEqual([editor.labels.item(row).text() for row in range(3)], ["Vida real", "María", "Carlos"])
         self.assertEqual({path: path.read_bytes() for path in fixtures}, originals)
 
@@ -665,6 +667,47 @@ class GuiTests(unittest.TestCase):
         content.click()
         self.wait_for(lambda: library.query.text == "shared green_eyes", library.count.text)
         self.assertEqual(library.view_query.text, library.query.text)
+
+    def test_viewer_discards_old_label_load_and_reuses_current_snapshot(self):
+        for name in ("a", "b"):
+            with Image.new("RGB", (16, 16), "blue") as image:
+                image.save(self.source / f"{name}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "destination", self.source, self.paths.data)
+            self._index_art(conn, [self.source])
+            for row in conn.execute("SELECT id,name FROM images").fetchall():
+                edit_label(conn, row["id"], "visual", f"etiqueta_{row['name'][0]}")
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library = window.library
+        self.wait_for(lambda: not library._loading and library.grid.count() == 2, library.count.text)
+        first, second = (library.grid.item(i).data(Qt.ItemDataRole.UserRole) for i in range(2))
+        editor = library.viewer.editor
+        entered, release = Event(), Event()
+        original = editor._read_snapshot
+
+        def slow(entry):
+            if entry.id == first.id:
+                entered.set()
+                release.wait(5)
+            return original(entry)
+
+        with patch.object(editor, "_read_snapshot", side_effect=slow) as read:
+            try:
+                library._open_entry(first)
+                self.assertTrue(entered.wait(2))
+                library._open_entry(second)
+                self.assertTrue(all(label.name != "etiqueta_a" for label, _ in editor.buttons))
+            finally:
+                release.set()
+            self.wait_for(lambda: bool(editor.buttons), "No se mostraron etiquetas de la segunda imagen")
+            self.assertEqual([label.name for label, _ in editor.buttons], ["etiqueta_b"])
+            self.assertEqual(read.call_count, 2)
+            library._open_entry(second)
+            self.assertEqual([label.name for label, _ in editor.buttons], ["etiqueta_b"])
+            self.assertEqual(read.call_count, 2)
 
     def test_viewer_label_bar_preserves_hd_preview_zoom_and_gif(self):
         with Image.new("RGB", (2560, 1440), "blue") as hd:
@@ -1286,15 +1329,15 @@ class GuiTests(unittest.TestCase):
         self.wait_for(lambda: not library._loading and library.count.text() == "2 resultados", library.count.text)
         library._open_item(library.grid.item(0))
         viewer = library.viewer
-        self.assertEqual(viewer.editor.rating_label.text(), "General · PixAI v1.0")
+        self.wait_for(lambda: viewer.editor.rating_label.text() == "General · PixAI v1.0", viewer.status.text)
         viewer.move.emit(True)
         self.wait_for(lambda: viewer.entry.name == "c.png", viewer.status.text)
-        self.assertEqual(viewer.editor.rating_label.text(), "Sensitive · PixAI v1.0")
+        self.wait_for(lambda: viewer.editor.rating_label.text() == "Sensitive · PixAI v1.0", viewer.status.text)
         viewer.move.emit(False)
         self.wait_for(lambda: viewer.entry.name == "a.png", viewer.status.text)
 
         viewer.editor._set_rating("e")
-        self.assertEqual(viewer.editor.rating_label.text(), "Explicit · Manual")
+        self.wait_for(lambda: viewer.editor.rating_label.text() == "Explicit · Manual", viewer.status.text)
         self.assertTrue(viewer.editor.reset_rating.isEnabled())
         viewer.back.emit()
         self.wait_for(lambda: not library._loading and library.count.text() == "1 resultado", library.count.text)
@@ -1304,9 +1347,9 @@ class GuiTests(unittest.TestCase):
         self.wait_for(lambda: not library._loading and library.count.text() == "2 resultados", library.count.text)
         self.assertEqual(library.grid.item(0).text(), "a.png")
         library._open_item(library.grid.item(0))
-        self.assertEqual(viewer.editor.rating_label.text(), "Explicit · Manual")
+        self.wait_for(lambda: viewer.editor.rating_label.text() == "Explicit · Manual", viewer.status.text)
         viewer.editor._set_rating(None)
-        self.assertEqual(viewer.editor.rating_label.text(), "General · PixAI v1.0")
+        self.wait_for(lambda: viewer.editor.rating_label.text() == "General · PixAI v1.0", viewer.status.text)
         viewer.back.emit()
         self.wait_for(lambda: not library._loading and library.count.text() == "1 resultado", library.count.text)
         self.assertEqual(library.grid.item(0).text(), "b.png")
@@ -1338,6 +1381,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(library.grid.item(0).data(Qt.ItemDataRole.AccessibleDescriptionRole), "Vida real · retrato")
         library._open_item(library.grid.item(0))
         viewer = library.viewer
+        self.wait_for(lambda: bool(viewer.editor.buttons), "No se cargaron las etiquetas del retrato")
         self.assertEqual([label.name for label, _ in viewer.editor.buttons], ["retrato"])
         self.assertEqual(viewer.editor.rating_label.text(), "Sin clasificar")
         self.assertIn("Análisis general pendiente", viewer.label_bar.row.itemAt(0).widget().toolTip())
@@ -1405,6 +1449,7 @@ class GuiTests(unittest.TestCase):
             pane.grid.itemActivated.emit(item)
             viewer = pane.viewer
             self.assertEqual(viewer.entry.name, name)
+            self.wait_for(lambda: viewer.editor.diagnostic is not None, "No se cargó el diagnóstico")
             self.assertTrue(viewer.editor.diagnostic_button.isVisible())
             contents = []
 
@@ -1695,6 +1740,7 @@ class GuiTests(unittest.TestCase):
         self.addCleanup(close)
         self.wait_for(lambda: library.grid.count() == 1 and not library._loading, library.count.text)
         library.grid.itemActivated.emit(library.grid.item(0))
+        self.wait_for(lambda: len(library.viewer.editor.buttons) == 11, "No se cargaron las etiquetas del visor")
         buttons = {label.name: button for label, button in library.viewer.editor.buttons}
         self.assertEqual(len(buttons), 11)
         self.assertNotIn("%", buttons["term_00"].toolTip())
@@ -2717,7 +2763,7 @@ class GuiTests(unittest.TestCase):
                             if fatal:
                                 raise RuntimeError("Interrupción sintética")
 
-                        return SimpleNamespace(run=run)
+                        return SimpleNamespace(run=run, inference_seconds=0.0)
 
                     with patch("animelibrary.ai_ui.load_options", return_value=AiOptions(model=source)), patch(
                         "animelibrary.ai_ui.InferenceJob", side_effect=job
@@ -2765,7 +2811,7 @@ class GuiTests(unittest.TestCase):
                     raise TimeoutError("Prueba de etiquetado agotada")
                 report(InferenceProgress(1, "complete", 2, 2, 0, "CPU"))
 
-            return SimpleNamespace(run=run)
+            return SimpleNamespace(run=run, inference_seconds=0.0)
 
         with patch("animelibrary.ai_ui.installed_bundle", return_value=object()), patch(
             "animelibrary.ai_ui.InferenceJob", side_effect=job
@@ -2882,7 +2928,7 @@ class GuiTests(unittest.TestCase):
                     raise TimeoutError("La prueba no terminó el etiquetado")
                 report(InferenceProgress(1, "complete", 400, 400, 0, "CPU"))
 
-            return SimpleNamespace(run=run)
+            return SimpleNamespace(run=run, inference_seconds=0.0)
 
         with patch("animelibrary.ai_ui.monotonic", side_effect=lambda: stamp), patch(
             "animelibrary.ai_ui.installed_bundle", return_value=object()

@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 from dataclasses import dataclass
@@ -325,6 +326,17 @@ def membership(conn, path):
            ORDER BY (role='pending'),length(lower_key) DESC,(role='retired'),id DESC LIMIT 1""", (key, key),
     ).fetchone()
     return _location(row) if row else None
+
+
+def memberships(conn, keys):
+    if not keys:
+        return {}
+    return {row["member_key"]: _location(row) for row in conn.execute(
+        """SELECT k.value AS member_key,l.* FROM json_each(?) k JOIN locations l ON l.id=(
+               SELECT id FROM locations WHERE k.value>=lower_key AND k.value<upper_key
+               ORDER BY (role='pending'),length(lower_key) DESC,(role='retired'),id DESC LIMIT 1
+           )""", (json.dumps(tuple(keys)),),
+    )}
 
 
 def require_online(location, *, allow_create=False):

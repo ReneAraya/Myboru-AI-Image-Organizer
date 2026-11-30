@@ -9,7 +9,7 @@ from pathlib import Path, PureWindowsPath
 from .face_store import people_for_images
 from .files import native_path, path_key, require_plain_directory
 from .library import ImageEntry, location_filter
-from .locations import ACTIVE_IMAGES, STATUS, membership, verify_entries
+from .locations import ACTIVE_IMAGES, STATUS, memberships, verify_entries
 from .analysis_store import GENERAL_LABEL_COUNT, VISUAL_REVIEW_NEEDED
 from .image_types import ANIME_TYPES, REAL_LIFE, UNCLASSIFIED, type_filter
 from .siglip_assets import MODEL_ID, MODEL_REVISION
@@ -519,7 +519,7 @@ def view_totals(conn, *, active_tag=None, content_tag=None, image_types=(), pers
     ).fetchone())
 
 
-def _proposal(conn, row, root, labels=(), people=()):
+def _proposal(conn, row, root, labels=(), people=(), checks=None):
     origin = Path(row["path"])
     entry = ImageEntry(row["id"], origin, row["name"], row["width"], row["height"],
                        row["format"], row["sha256"], row["id"], row["availability"], row["location_id"],
@@ -532,19 +532,26 @@ def _proposal(conn, row, root, labels=(), people=()):
     elif targets is not None:
         if path_key(targets) == path_key(origin):
             issue = "Ya ubicada"
-        elif (storage := membership(conn, targets)) and storage.status != "available" and not storage.create_on_move:
-            issue = STATUS[storage.status]
         else:
-            try:
-                require_plain_directory(targets.parent)
-                occupied = os.path.lexists(native_path(targets))
-            except FileNotFoundError:
-                occupied = False
-            except OSError:
-                occupied = False
-                issue = "La carpeta de destino no es accesible o requiere revisión."
-            if occupied or conn.execute("SELECT 1 FROM images WHERE path_key=?", (path_key(targets),)).fetchone():
-                issue = "Nombre ocupado. Se propondrá un nombre único."
+            key = path_key(targets)
+            locations, occupied, directories = checks if checks is not None else _target_checks(conn, {key})
+            storage = locations.get(key)
+            if storage and storage.status != "available" and not storage.create_on_move:
+                issue = STATUS[storage.status]
+            else:
+                if targets.parent not in directories:
+                    try:
+                        require_plain_directory(targets.parent)
+                        directories[targets.parent] = "available"
+                    except FileNotFoundError:
+                        directories[targets.parent] = "missing"
+                    except OSError:
+                        directories[targets.parent] = "error"
+                status = directories[targets.parent]
+                if status == "error":
+                    issue = "La carpeta de destino no es accesible o requiere revisión."
+                if key in occupied or (status == "available" and os.path.lexists(native_path(targets))):
+                    issue = "Nombre ocupado. Se propondrá un nombre único."
     candidates = tuple(sorted(
         (Candidate(name, anime_name(name), score, bool(manual))
          for name, score, manual in json.loads(row["candidates"])),
@@ -554,8 +561,17 @@ def _proposal(conn, row, root, labels=(), people=()):
                     bool(row["approved"]), bool(row["excluded"]), issue, targets)
 
 
+def _target_checks(conn, keys):
+    locations = memberships(conn, keys)
+    occupied = {row[0] for row in conn.execute(
+        "SELECT path_key FROM images WHERE path_key IN (SELECT value FROM json_each(?))",
+        (json.dumps(tuple(keys)),),
+    )} if keys else set()
+    return locations, occupied, {}
+
+
 def page(conn, index, root, *, state=None, location="source", active_tag=None, content_tag=None,
-         size=None, image_types=(), view_states=False, person_id=None, group_id=None, face_filter=None):
+         size=None, image_types=(), view_states=False, person_id=None, group_id=None, face_filter=None, known=None):
     size = PAGE_SIZE if size is None else size
     where, args = _filters(state, location, active_tag=active_tag, content_tag=content_tag,
                            image_types=image_types, view_states=view_states, person_id=person_id, group_id=group_id,
@@ -569,10 +585,22 @@ def page(conn, index, root, *, state=None, location="source", active_tag=None, c
         query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
         rows = conn.execute(query + where + " ORDER BY i.id LIMIT ? OFFSET ?",
                             (*args, size, index * size)).fetchall()
-        ids = tuple(row["id"] for row in rows)
+        reused = {}
+        for row in rows:
+            entry = known and known.get(row["id"])
+            if entry and (entry.digest, entry.image_type, str(entry.path)) == (row["sha256"], row["image_type"], row["path"]):
+                reused[entry.id] = entry
+        ids = tuple(row["id"] for row in rows if row["id"] not in reused)
         labels = display_labels_for_images(conn, ids)
         people = people_for_images(conn, ids)
-    proposals = tuple(_proposal(conn, row, root, labels.get(row["id"], ()), people.get(row["id"], ()))
+        for identifier, entry in reused.items():
+            anime = dict(entry.anime_labels)
+            labels[identifier] = tuple((name, anime.get(name)) for name in entry.labels)
+            people[identifier] = entry.people
+        targets = {path_key(root / row["folder"] / row["name"]) for row in rows
+                   if root and row["tag_id"] is not None and row["folder"] and row["availability"] == "available"}
+        checks = _target_checks(conn, targets)
+    proposals = tuple(_proposal(conn, row, root, labels.get(row["id"], ()), people.get(row["id"], ()), checks)
                       for row in rows)
     return proposals, total, index
 

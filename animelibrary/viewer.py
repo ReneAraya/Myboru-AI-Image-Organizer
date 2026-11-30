@@ -243,5 +243,5 @@ class Viewer(QWidget):
             self._stream = None
         self.surface.replace(QImage(), reset=True)
         self.entry = None
-        self.label_bar.set_entry(None)
+        self.editor.set_entry(None)
         self.mark_face_button.hide()

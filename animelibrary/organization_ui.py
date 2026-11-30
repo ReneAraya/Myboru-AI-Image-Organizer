@@ -399,6 +399,7 @@ class OrganizationPane(QWidget):
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._navigate)
         self.viewer.tags_changed.connect(self._viewer_tags_changed)
+        self.viewer.editor.labels_loaded.connect(self._show_characters)
         self.viewer.label_bar.filter_requested.connect(self._set_content_tag)
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
         self.viewer.label_bar.person_context_requested.connect(self._person_menu)
@@ -412,6 +413,10 @@ class OrganizationPane(QWidget):
         self.candidate_area.setFrameShape(QScrollArea.Shape.NoFrame)
         self.candidate_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.candidate_area.setFixedHeight(36)
+        policy = self.candidate_area.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.candidate_area.setSizePolicy(policy)
+        self._shown_candidates = None
         self.candidate_area.setAccessibleName("Candidatos para la selección")
         self.candidate_area.hide()
         outer.addWidget(self.candidate_area)
@@ -579,7 +584,7 @@ class OrganizationPane(QWidget):
         self.people_strip.mode_changed.connect(self._sync_tag_filters)
         grid_column.addWidget(self.people_strip)
         grid_column.addWidget(self.grid, 1)
-        self.label_bar = ImageLabelBar(anime_assignment=True)
+        self.label_bar = ImageLabelBar(reserve_space=True, anime_assignment=True)
         self.label_bar.setFixedHeight(39)
         self.label_bar.filter_requested.connect(self._set_content_tag)
         self.label_bar.person_requested.connect(self.filter_person)
@@ -645,7 +650,7 @@ class OrganizationPane(QWidget):
             self._load_drop_targets()
 
     def busy(self):
-        return self.writing or self.grid.busy() or any(
+        return self.writing or self.grid.busy() or self.viewer.editor.busy() or any(
             pool.activeThreadCount() for pool in (self.pool, self.views)
         )
 
@@ -904,7 +909,7 @@ class OrganizationPane(QWidget):
         self._page_size = capacity
         self.refresh(index, reuse_counts=True)
 
-    def refresh(self, index=None, *, reuse_counts=False):
+    def refresh(self, index=None, *, reuse_counts=False, affected=None):
         if self.closed:
             return
         if self._page_size is None:
@@ -915,10 +920,16 @@ class OrganizationPane(QWidget):
         counts = self.counts
         self.generation += 1
         token = self.generation
-        root, filters = self._destination(), self._filters()
+        filters = self._filters()
         index = self.index if index is None else index
         anchor = self.current.entry.id if self.current and not self.recycling_view else None
         picked = tuple(self.grid.selected)
+        known = {}
+        if affected is not None and not self._querying:
+            for row in range(self.grid.count()):
+                entry = self.grid.item(row).data(USER).entry
+                if entry.id not in affected:
+                    known[entry.id] = entry
         self.grid.cancel_thumbnails()
         self.grid.setEnabled(False)
         self.manual_move.setEnabled(False)
@@ -927,6 +938,9 @@ class OrganizationPane(QWidget):
         self._sync_activity()
 
         def work(conn):
+            if token != self.generation:
+                return None
+            root = storage.destination(conn)
             current = org.proposal_by_id(conn, anchor, root, **filters) if anchor is not None else None
             changed = False
             if current:
@@ -934,7 +948,7 @@ class OrganizationPane(QWidget):
                 if invalid:
                     current = None
             rows, total, position, updated = storage.checked_page(
-                conn, lambda: org.page(conn, index, root, size=capacity, **filters), lambda proposal: proposal.entry,
+                conn, lambda: org.page(conn, index, root, size=capacity, known=known, **filters), lambda proposal: proposal.entry,
             )
             changed |= updated
             totals = counts
@@ -946,6 +960,9 @@ class OrganizationPane(QWidget):
             return (rows, total, position), totals, current, changed, invalid
 
         def ready(result):
+            if result is None:
+                self.idle.emit()
+                return
             page, counts, current, changed, invalid = result
             if not self.closed and token == self.generation:
                 self.grid.forget(invalid)
@@ -956,7 +973,7 @@ class OrganizationPane(QWidget):
                         if current.entry != self.current.entry:
                             self.viewer.open_entry(current.entry)
                         self.current = current
-                self._results(page, counts, capacity)
+                self._results(page, counts, capacity, incremental=affected is not None)
                 self._querying = False
                 self._sync_activity()
             if changed and not self.closed:
@@ -974,7 +991,7 @@ class OrganizationPane(QWidget):
 
         submit(self.pool, lambda: self._db(work), ready, failed)
 
-    def _results(self, page, counts, capacity):
+    def _results(self, page, counts, capacity, *, incremental=False):
         rows, total, self.index = page
         self._displayed_size = capacity
         visible, identified, review, unknown, approved = counts
@@ -1000,7 +1017,7 @@ class OrganizationPane(QWidget):
         self.next_page.setEnabled(self.index < self._last_page_index)
         self.last_page.setEnabled(self.index < self._last_page_index)
         self.approve.setEnabled(self.anime_enabled and bool(approved))
-        self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe)
+        self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe, incremental=incremental)
 
     def _describe(self, proposal):
         lines = [str(proposal.entry.path), " · ".join(proposal.entry.display_labels)]
@@ -1040,10 +1057,13 @@ class OrganizationPane(QWidget):
             self.detail.setPlainText(self._describe(focus))
         else:
             self.detail.clear()
+        candidates = focus.candidates if self.anime_enabled and focus else ()
+        if candidates == self._shown_candidates:
+            return
+        self._shown_candidates = candidates
         content = QWidget()
         row = QHBoxLayout(content)
         row.setContentsMargins(0, 0, 0, 0)
-        candidates = focus.candidates if self.anime_enabled and focus else ()
         for candidate in candidates:
             chip = CandidateButton(self._candidate_label(candidate))
             chip.setObjectName("tagButton")
@@ -1275,9 +1295,11 @@ class OrganizationPane(QWidget):
         self.viewer.open_entry(proposal.entry)
         self.viewer.setFocus()
         self._details()
-        if self.anime_enabled and proposal.state != org.IDENTIFIED:
-            characters = self._db(lambda conn: org.characters(conn, proposal.entry.id))
-            self.status.setText("Personajes etiquetados · " + ", ".join(characters) if characters else "")
+
+    def _show_characters(self, entry, labels):
+        if self.current and self.current.entry.id == entry.id and self.anime_enabled and self.current.state != org.IDENTIFIED:
+            characters = sorted({org.anime_name(label.name) for label in labels if label.kind == "character"})
+            self.status.setText("Personajes etiquetados · " + ", ".join(characters[:8]) if characters else "")
 
     def _back(self):
         self.recycling_view = False
@@ -1301,9 +1323,10 @@ class OrganizationPane(QWidget):
             return
         self.navigation += 1
         token = self.navigation
-        root, filters = self._destination(), self._filters()
+        filters = self._filters()
 
         def lookup(conn):
+            root = storage.destination(conn)
             def adjacent(direction):
                 return storage.checked_neighbor(
                     conn, lambda candidate: org.neighbor(conn, (candidate or anchor).entry.id, direction, root, **filters),
@@ -1328,7 +1351,7 @@ class OrganizationPane(QWidget):
                 if error:
                     self._error(error)
             if after_recycle and not self.closed and not self.recycling_view and self.isVisible():
-                self.refresh()
+                self.refresh(affected={anchor.entry.id})
             if changed and not self.closed:
                 self.availability_changed.emit(not after_recycle)
             self.idle.emit()
@@ -1373,8 +1396,5 @@ class OrganizationPane(QWidget):
                 self._navigate(True, after_recycle=True)
                 return
             self._back()
-        if recycled:
-            if self.isVisible():
-                self.refresh()
-        else:
-            self.invalidate()
+        if self.isVisible():
+            self.refresh(affected=ids)

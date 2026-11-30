@@ -422,8 +422,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_open_editors(self):
         for pane in (self.library, self.organization):
-            if pane.viewer.entry is not None:
-                pane.viewer.editor.set_entry(pane.viewer.entry)
+            pane.viewer.editor.invalidate()
 
     def _catalog_cleaned(self, mode):
         if mode != "wd" or self.ai_settings.active_source == AI_SOURCE:
@@ -507,7 +506,7 @@ class MainWindow(QMainWindow):
         if ids and not self._closing:
             self.library.files_changed(ids, recycled=recycled)
             self.organization.files_changed(ids, recycled=recycled)
-            self.locations.refresh(force=True, notify=not recycled)
+            self.locations.refresh(force=True, notify=False)
             self.refresh_stats()
 
     def _scan_panel(self) -> QGroupBox:

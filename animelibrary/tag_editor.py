@@ -1,9 +1,9 @@
 import json
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import replace
-from sqlite3 import Error as SqlError
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QAbstractItemView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from .analysis_store import GENERAL_LABEL_COUNT
+from .background import TaskPool, submit
 from .content_rating import LEVELS, rating_for, set_rating
 from .database import connect
 from .general_labels import SOURCE as GENERAL_SOURCE
@@ -52,13 +53,18 @@ class TagEditor(QWidget):
     changed = Signal()
     search_tag = Signal(str)
     presentation_changed = Signal(object)
+    labels_loaded = Signal(object, object)
 
     def __init__(self, database, parent=None, *, content_rating=False):
         super().__init__(parent)
         self.database = database
         self.content_rating = content_rating
         self.entry = None
-        self.pending = False
+        self.pool = TaskPool(self)
+        self.pool.setMaxThreadCount(1)
+        self._generation = 0
+        self._snapshots = OrderedDict()
+        self.pending = self._loaded = False
         self.diagnostic = None
         self.active_tags = set()
         self.buttons = []
@@ -140,6 +146,14 @@ class TagEditor(QWidget):
         self.entry = entry
         self._refresh()
 
+    def invalidate(self):
+        self._snapshots.clear()
+        if self.entry is not None:
+            self._refresh()
+
+    def busy(self):
+        return bool(self.pool.activeThreadCount())
+
     def _add_read_only_label(self, text, object_name, detail=""):
         badge = QLabel(text)
         badge.setObjectName(object_name)
@@ -211,105 +225,155 @@ class TagEditor(QWidget):
         dialog.setInformativeText("\n".join(summary))
 
     def _refresh(self):
+        self._generation += 1
+        token, entry = self._generation, self.entry
+        self.pool.clear()
         self.labels.clear()
         self.buttons.clear()
-        self.pending = False
+        self.pending = self._loaded = False
         self.diagnostic = None
-        rating = None
-        presentation = self.entry
-        if self.entry is not None:
-            try:
-                with closing(connect(self.database)) as conn:
-                    image_type = conn.execute(
-                        f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,
-                                   p.scores,p.analyzed_at,p.status AS prediction_status,p.image_type AS predicted_type,
-                                   CASE WHEN i.image_type='real_life' THEN {GENERAL_LABEL_COUNT} END AS general_count
-                            FROM images i LEFT JOIN image_type_predictions p
-                            ON p.image_id=i.id AND p.digest=i.sha256
-                            WHERE i.id=? AND i.sha256=?""", (self.entry.id, self.entry.digest),
-                    ).fetchone()
-                    kind = image_type["image_type"] if image_type is not None else self.entry.image_type
-                    entries = labels_for(conn, self.entry.id, descriptive=True)
-                    self.pending = kind in (REAL_LIFE, UNCLASSIFIED) and visual_identification_state(
-                        conn, self.entry.id
-                    ) == REVIEW
-                    if kind != REAL_LIFE and not self.pending:
-                        self.pending = needs_review(conn, self.entry.id)
-                    if self.content_rating:
-                        rating = rating_for(conn, self.entry.id)
-                detail = ""
-                if image_type is not None:
-                    reason = None
-                    message = image_type["message"]
-                    if image_type["prediction_status"] == "review" and message:
-                        reason = message.split(" Candidata ", 1)[0]
-                        if reason.startswith("La puntuación de la categoría es insuficiente."):
-                            reason = "No hay evidencia suficiente para decidir el tipo visual."
-                    self.diagnostic = (image_type, reason)
-                    if image_type["image_type_source"] == "manual":
-                        detail = "Tipo visual confirmado manualmente."
-                    elif kind == image_type["predicted_type"] and image_type["prediction_status"] in ("classified", "review"):
-                        detail = reason or CATEGORY_TITLES.get(image_type["category"], "")
-                    if kind == REAL_LIFE:
-                        count = image_type["general_count"]
-                        general = ("Análisis general pendiente." if count is None else
-                                   "Análisis general completado sin etiquetas descriptivas suficientes." if count == 0 else
-                                   f"Análisis general completado · {count} etiquetas.")
-                        detail = "\n".join(part for part in (detail, general) if part)
-                presentation = replace(self.entry, image_type=kind, type_detail=detail).with_labels(
-                    (label.name, label.id if label.kind == "anime" else None) for label in entries
-                )
-                kind_title, *people = image_label_names(kind, (), confirmed_people=self.entry.confirmed_people)
-                self._add_read_only_label(kind_title, "imageTypeBadge", detail)
-                for name in people:
-                    self._add_read_only_label(name, "confirmedPersonLabel")
-                for label in entries:
-                    if normalized_tag(label.name) in TYPE_TAG_KEYS:
-                        continue
-                    row = QWidget()
-                    line = QHBoxLayout(row)
-                    line.setContentsMargins(1, 1, 1, 1)
-                    line.setSpacing(4)
-                    button = tag_button(label.name if len(label.name) <= 28 else label.name[:26] + "…")
-                    button.setCheckable(True)
-                    button.setAccessibleName(f"Buscar {label.name}")
-                    sources = ["SigLIP 2 · Etiqueta general" if source == GENERAL_SOURCE else MODEL_NAMES.get(source, source)
-                               for source, _, _, _ in label.origins]
-                    if label.manual:
-                        sources.insert(0, "Confirmada")
-                    button.setToolTip("\n".join([label.name, KIND_NAMES[label.kind], *sources]))
-                    button.clicked.connect(lambda _, value=label.name: self.search_tag.emit(value))
-                    more = QToolButton()
-                    more.setText("⋯")
-                    more.setToolTip("Abre las acciones para gestionar esta etiqueta.")
-                    more.setAccessibleName(f"Gestionar etiqueta {label.name}")
-                    more.clicked.connect(lambda _, value=label, anchor=more: self._tag_menu(value, anchor))
-                    line.addWidget(button, 1)
-                    line.addWidget(more)
-                    item = QListWidgetItem()
-                    item.setSizeHint(row.sizeHint())
-                    self.labels.addItem(item)
-                    self.labels.setItemWidget(item, row)
-                    self.buttons.append((label, button))
-                self.set_active_tags(self.active_tags)
-            except (OSError, ValueError, SqlError) as error:
+        self.presentation_changed.emit(entry)
+        self.diagnostic_button.setVisible(entry is not None)
+        self.diagnostic_button.setEnabled(False)
+        self.review.setText("Marcar para revisión")
+        self._show_rating(None)
+        self._sync()
+        if entry is None:
+            return
+
+        stamp = (entry.id, entry.digest)
+        fingerprint = (entry.image_type, entry.labels, entry.people)
+        cached = self._snapshots.get(stamp)
+
+        def ready(snapshot):
+            if token != self._generation:
+                return
+            self._snapshots[stamp] = fingerprint, snapshot
+            self._snapshots.move_to_end(stamp)
+            if len(self._snapshots) > 16:
+                self._snapshots.popitem(last=False)
+            self._render_snapshot(entry, snapshot, token)
+
+        def failed(error):
+            if token == self._generation:
                 self.labels.addItem(f"No se pudieron cargar etiquetas. {error}")
+
+        if cached is not None and cached[0] == fingerprint:
+            ready(cached[1])
+        else:
+            submit(self.pool, lambda: self._read_snapshot(entry), ready, failed)
+
+    def _read_snapshot(self, entry):
+        with closing(connect(self.database)) as conn:
+            conn.execute("BEGIN")
+            image_type = conn.execute(
+                f"""SELECT i.image_type,i.image_type_source,p.category,p.message,p.method,p.score,p.margin,
+                           p.scores,p.analyzed_at,p.status AS prediction_status,p.image_type AS predicted_type,
+                           CASE WHEN i.image_type='real_life' THEN {GENERAL_LABEL_COUNT} END AS general_count
+                    FROM images i LEFT JOIN image_type_predictions p
+                    ON p.image_id=i.id AND p.digest=i.sha256
+                    WHERE i.id=? AND i.sha256=?""", (entry.id, entry.digest),
+            ).fetchone()
+            if image_type is None:
+                return None, (), False, None
+            kind = image_type["image_type"]
+            entries = labels_for(conn, entry.id, descriptive=True)
+            pending = kind in (REAL_LIFE, UNCLASSIFIED) and visual_identification_state(conn, entry.id) == REVIEW
+            if kind != REAL_LIFE and not pending:
+                pending = needs_review(conn, entry.id)
+            rating = rating_for(conn, entry.id) if self.content_rating else None
+        return image_type, entries, pending, rating
+
+    def _show_rating(self, rating):
         if self.content_rating:
-            manual = rating is not None and rating.source == "manual"
-            self.reset_rating.setEnabled(manual)
+            self.reset_rating.setEnabled(rating is not None and rating.source == "manual")
             if rating is None:
                 self.rating_label.setText("Sin clasificar")
             else:
-                source = "Manual" if manual else MODEL_NAMES[rating.source]
+                source = "Manual" if rating.source == "manual" else MODEL_NAMES[rating.source]
                 self.rating_label.setText(f"{LEVELS[rating.code]} · {source}")
-        self.diagnostic_button.setVisible(self.entry is not None)
+
+    def _render_snapshot(self, entry, snapshot, token):
+        image_type, entries, self.pending, rating = snapshot
+        if image_type is None:
+            return
+        self._loaded = True
+        kind = image_type["image_type"]
+        detail = ""
+        reason = None
+        message = image_type["message"]
+        if image_type["prediction_status"] == "review" and message:
+            reason = message.split(" Candidata ", 1)[0]
+            if reason.startswith("La puntuación de la categoría es insuficiente."):
+                reason = "No hay evidencia suficiente para decidir el tipo visual."
+        self.diagnostic = (image_type, reason)
+        self.diagnostic_button.setEnabled(True)
+        if image_type["image_type_source"] == "manual":
+            detail = "Tipo visual confirmado manualmente."
+        elif kind == image_type["predicted_type"] and image_type["prediction_status"] in ("classified", "review"):
+            detail = reason or CATEGORY_TITLES.get(image_type["category"], "")
+        if kind == REAL_LIFE:
+            count = image_type["general_count"]
+            general = ("Análisis general pendiente." if count is None else
+                       "Análisis general completado sin etiquetas descriptivas suficientes." if count == 0 else
+                       f"Análisis general completado · {count} etiquetas.")
+            detail = "\n".join(part for part in (detail, general) if part)
+        presentation = replace(entry, image_type=kind, type_detail=detail).with_labels(
+            (label.name, label.id if label.kind == "anime" else None) for label in entries
+        )
+        kind_title, *people = image_label_names(kind, (), confirmed_people=entry.confirmed_people)
+        self._add_read_only_label(kind_title, "imageTypeBadge", detail)
+        for name in people:
+            self._add_read_only_label(name, "confirmedPersonLabel")
+        self._show_rating(rating)
         self.review.setText("Marcar como revisada" if self.pending else "Marcar para revisión")
         self._sync()
         self.presentation_changed.emit(presentation)
+        self.labels_loaded.emit(entry, entries)
+        visible = tuple(label for label in entries if normalized_tag(label.name) not in TYPE_TAG_KEYS)
+
+        def append(offset=0):
+            if token != self._generation:
+                return
+            for label in visible[offset:offset + 12]:
+                self._add_editable_label(label)
+            if offset + 12 < len(visible):
+                QTimer.singleShot(0, self, lambda: append(offset + 12))
+
+        append()
+
+    def _add_editable_label(self, label):
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(1, 1, 1, 1)
+        line.setSpacing(4)
+        button = tag_button(label.name if len(label.name) <= 28 else label.name[:26] + "…")
+        button.setCheckable(True)
+        button.setChecked(normalized_tag(label.name) in self.active_tags)
+        button.setAccessibleName(f"Buscar {label.name}")
+        sources = ["SigLIP 2 · Etiqueta general" if source == GENERAL_SOURCE else MODEL_NAMES.get(source, source)
+                   for source, _, _, _ in label.origins]
+        if label.manual:
+            sources.insert(0, "Confirmada")
+        button.setToolTip("\n".join([label.name, KIND_NAMES[label.kind], *sources]))
+        button.clicked.connect(lambda _, value=label.name: self.search_tag.emit(value))
+        more = QToolButton()
+        more.setText("⋯")
+        more.setToolTip("Abre las acciones para gestionar esta etiqueta.")
+        more.setAccessibleName(f"Gestionar etiqueta {label.name}")
+        more.clicked.connect(lambda _, value=label, anchor=more: self._tag_menu(value, anchor))
+        line.addWidget(button, 1)
+        line.addWidget(more)
+        item = QListWidgetItem()
+        item.setSizeHint(row.sizeHint())
+        self.labels.addItem(item)
+        self.labels.setItemWidget(item, row)
+        self.buttons.append((label, button))
+
 
     def _sync(self):
         self.add_button.setEnabled(self.entry is not None)
-        self.review.setEnabled(self.entry is not None)
+        self.review.setEnabled(self.entry is not None and self._loaded)
         if self.content_rating:
             self.rating_button.setEnabled(self.entry is not None)
 
@@ -325,7 +389,7 @@ class TagEditor(QWidget):
         except Exception as error:
             QMessageBox.warning(self, "Etiquetas", str(error))
             return
-        self._refresh()
+        self.invalidate()
         self.changed.emit()
 
     def _edit(self, label):
