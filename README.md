@@ -186,6 +186,7 @@ La instalación de dependencias y la descarga manual del modelo pueden requerir 
 - El análisis reutiliza inferencias de copias exactas verificadas y reduce el coste de cargar SigLIP 2. [Mediciones offline de Myboru 3.4.7](docs/rendimiento-3.4.7.md).
 - **Resumen técnico…** en Análisis desglosa el tiempo completo, incluso al cancelar. **Guardar informe…** exporta métricas agregadas. [Diagnóstico de Análisis 3.4.7.1](docs/diagnostico-analisis-3.4.7.1.md).
 - La reconstrucción acotada de propuestas consulta las imágenes afectadas y escribe solo los cambios. [Mediciones SQLite de Myboru 3.4.7.2](docs/propuestas-sqlite-3.4.7.2.md).
+- La evaluación de lotes FP32 compara rendimiento, memoria y etiquetas de PixAI en CUDA. [Benchmark de PixAI 3.4.8](docs/lotes-pixai-3.4.8.md).
 
 La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
 
