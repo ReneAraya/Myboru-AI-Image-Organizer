@@ -169,7 +169,7 @@ def run_model(kind, device, paths, images, clock, stack):
     return backend, vram, result
 
 
-def run_catalog(paths, images, clock, stack, device, source, interrupt):
+def run_catalog(paths, images, clock, stack, device, source, interrupt, catalog_series):
     from animelibrary import ai_jobs, analysis_jobs
     from animelibrary.ai_model import AiOptions
     from animelibrary.analysis_plan import AnalysisPlan, run_plan
@@ -180,11 +180,15 @@ def run_catalog(paths, images, clock, stack, device, source, interrupt):
     from animelibrary.model_registry import model_bundle, open_model
     from animelibrary.siglip import SiglipModel
     from animelibrary.siglip_assets import installed_siglip
+    from animelibrary.tag_store import ensure_tag
 
     initialize(paths.database)
     conn = stack.enter_context(closing(connect(paths.database)))
     source_root = images[0].parent
     configure(conn, "source", source_root, paths.data)
+    with conn:
+        for number in range(catalog_series):
+            ensure_tag(conn, "anime", f"serie_catalogo_{number:04}")
     clock.measure("index", Indexer(Catalog(conn), paths.data, ScanControl()).run, (source_root,))
     ids = tuple(row["id"] for row in conn.execute("SELECT id FROM images ORDER BY name"))
     set_image_type(conn, ids[::3], DIGITAL_ART)
@@ -244,7 +248,10 @@ def run_catalog(paths, images, clock, stack, device, source, interrupt):
         ))
         output[row["name"]] = {"type": row["image_type"], "labels": tags}
     timing = getattr(first, "timing", None)
-    return {"model_seconds": dict(first.model_times), "status": first.status, "errors": first.errors,
+    reviews = [tuple(row) for row in conn.execute(
+        "SELECT image_id,state,tag_id,candidates,crossover,approved,excluded FROM organization_review ORDER BY image_id"
+    )]
+    return {"reviews": reviews, "model_seconds": dict(first.model_times), "status": first.status, "errors": first.errors,
             "reused_status": reused.status, "sql_statements": statements, "progress_events": callbacks,
             "cancelled_after": cancelled_after, "timing": asdict(timing) if timing else None,
             "results": output}
@@ -295,6 +302,7 @@ def main():
     parser.add_argument("--device", choices=("auto", "cpu"), default="auto")
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--copies", action="store_true")
+    parser.add_argument("--catalog-series", type=int, default=0)
     parser.add_argument("--interrupt", action="store_true")
     parser.add_argument("--source", default="wd-swinv2-v3", choices=("wd-swinv2-v3", "pixai-v1.0"))
     parser.add_argument("--code", type=Path, default=ROOT)
@@ -302,6 +310,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.count <= 24:
         parser.error("Se requieren de 1 a 24 imágenes temporales.")
+    if not 0 <= args.catalog_series <= 5000:
+        parser.error("El catálogo sintético admite de 0 a 5000 series adicionales.")
     if not args.worker:
         environment = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                            HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1")
@@ -331,7 +341,8 @@ def main():
                 os.environ["PYTHONPATH"] = os.pathsep.join(
                     (str(root), os.environ["PYTHONPATH"]) if os.environ.get("PYTHONPATH") else (str(root),)
                 )
-                report = run_catalog(paths, images, clock, stack, args.device, args.source, args.interrupt)
+                report = run_catalog(paths, images, clock, stack, args.device, args.source, args.interrupt,
+                                     args.catalog_series)
             elif args.mode == "overhead":
                 report = run_overhead(paths, images, args.device)
             else:

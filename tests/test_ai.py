@@ -92,10 +92,17 @@ class AiTests(unittest.TestCase):
         InferenceJob(self.conn, options, bundle, control, status.append, events.append, FakeModel).run()
         self.assertEqual((status[-1].status, status[-1].processed), ("cancelled", 1))
         self.assertEqual(labels_for(self.conn, ids[0])[0].name, "blue_eyes")
+        with closing(connect(self.paths.database)) as reopened:
+            first = reopened.execute("SELECT image_id,digest,state FROM organization_review").fetchall()
+            self.assertEqual([tuple(row) for row in first], [(ids[0], (1).to_bytes(32, "little"), 2)])
 
         InferenceJob(self.conn, options, bundle, ScanControl(), status.append, events.append, FakeModel).run(True)
         self.assertEqual((status[-1].status, status[-1].processed, status[-1].errors), ("complete", 4, 1))
         self.assertEqual(calls, ["1.png", "2.png", "3.png", "4.png"])
+        with closing(connect(self.paths.database)) as reopened:
+            self.assertEqual([row[0] for row in reopened.execute(
+                "SELECT image_id FROM organization_review ORDER BY image_id")], ids[:3])
+            self.assertEqual(reopened.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertTrue(needs_review(self.conn, ids[0]))
         self.assertIn("Fallo simulado", events[-1])
 

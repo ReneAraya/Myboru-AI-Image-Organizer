@@ -272,24 +272,26 @@ def remove_group(conn, group_id):
 
 
 ANALYZE = """
-WITH targets AS (
+WITH targets AS {scope_hint} (
     SELECT id,sha256 FROM images WHERE present=1 AND sha256 IS NOT NULL {target_filter}
-), current_models AS (
-    SELECT i.id, :pixai AS source, p.uncertain FROM targets i JOIN pixai_inference p
+), aliases AS {alias_hint} (
+    SELECT source_id,canonical_id FROM organization_anime_map
+), current_models AS {scope_hint} (
+    SELECT i.id, :pixai AS source, p.uncertain FROM targets i {scope_join} pixai_inference p
         ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
     UNION ALL
-    SELECT i.id, :wd, w.uncertain FROM targets i JOIN tag_inference w
+    SELECT i.id, :wd, w.uncertain FROM targets i {scope_join} tag_inference w
         ON w.image_id=i.id AND w.digest=i.sha256 AND w.state='done'
-), raw AS (
+), raw AS {scope_hint} (
     SELECT v.image_id, m.canonical_id AS tag_id, v.source, v.confidence
-    FROM organization_anime_map m JOIN visible_tags v ON m.source_id=v.tag_id
-    JOIN targets i ON i.id=v.image_id
-    WHERE (v.source='manual' AND NOT EXISTS (
-        SELECT 1 FROM organization_assignments old
-        WHERE old.image_id=i.id AND old.tag_id=v.tag_id AND old.digest != i.sha256
-    )) OR (v.confidence BETWEEN :candidate AND 1 AND v.confidence>0 AND EXISTS (
-        SELECT 1 FROM current_models model WHERE model.id=i.id AND model.source=v.source
-    ))
+    FROM targets i {scope_join} visible_tags v {scope_join} aliases m
+    WHERE v.image_id=i.id AND m.source_id=v.tag_id
+        AND ((v.source='manual' AND NOT EXISTS (
+            SELECT 1 FROM organization_assignments old
+            WHERE old.image_id=i.id AND old.tag_id=v.tag_id AND old.digest != i.sha256
+        )) OR (v.confidence BETWEEN :candidate AND 1 AND v.confidence>0 AND EXISTS (
+            SELECT 1 FROM current_models model WHERE model.id=i.id AND model.source=v.source
+        )))
 ), chosen AS (
     SELECT image_id, coalesce(max(CASE WHEN source=:pixai THEN source END),
                              max(CASE WHEN source=:wd THEN source END)) AS source
@@ -304,15 +306,15 @@ WITH targets AS (
     SELECT r.image_id, sum(manual) AS confirmed, count(*) AS alternatives,
         max(CASE WHEN manual THEN tag_id END) AS confirmed_tag,
         max(tag_id) AS sole_tag, max(score) AS best,
-        json_group_array(json_array(t.name,score,manual)) AS candidates
+        json_group_array(json_array(t.name,score,manual) ORDER BY r.tag_id) AS candidates
     FROM relevant r JOIN tags t ON t.id=r.tag_id GROUP BY r.image_id
 ), crossovers AS (
-    SELECT DISTINCT v.image_id FROM tag_names n JOIN tags t ON t.id=n.tag_id
-    JOIN visible_tags v ON v.tag_id=t.id
-    JOIN targets i ON i.id=v.image_id
+    SELECT DISTINCT v.image_id FROM targets i
+    {scope_join} visible_tags v ON v.image_id=i.id
+    {scope_join} tags t ON t.id=v.tag_id AND t.kind='visual'
+    {scope_join} tag_names n ON n.tag_id=t.id AND n.name_key='crossover'
     LEFT JOIN chosen c ON c.image_id=i.id
-    WHERE n.name_key='crossover' AND t.kind='visual'
-        AND (v.source='manual' OR EXISTS (
+    WHERE (v.source='manual' OR EXISTS (
             SELECT 1 FROM current_models model WHERE model.id=i.id AND model.source=v.source
                 AND model.source=coalesce(c.source,:pixai)
         ))
@@ -324,7 +326,8 @@ SELECT i.id,i.sha256,
          WHEN e.alternatives IS NULL THEN 2
          WHEN e.best>=:confidence AND coalesce(model.uncertain,0)=0 THEN 0
          ELSE 1 END,
-    CASE WHEN a.tag_id IS NOT NULL THEN coalesce(am.canonical_id,a.tag_id)
+    CASE WHEN a.tag_id IS NOT NULL THEN coalesce(
+             (SELECT canonical_id FROM aliases WHERE source_id=a.tag_id), a.tag_id)
          WHEN e.confirmed=1 THEN e.confirmed_tag
          WHEN e.alternatives=1 THEN e.sole_tag END,
     coalesce(e.candidates,'[]'), x.image_id IS NOT NULL
@@ -334,32 +337,54 @@ LEFT JOIN chosen c ON c.image_id=i.id
 LEFT JOIN organization_assignments a ON a.image_id=i.id AND a.digest=i.sha256
     AND EXISTS (SELECT 1 FROM visible_tags v WHERE v.image_id=a.image_id
                 AND v.tag_id=a.tag_id AND v.source='manual')
-LEFT JOIN organization_anime_map am ON am.source_id=a.tag_id
 LEFT JOIN crossovers x ON x.image_id=i.id
 LEFT JOIN current_models model ON model.id=i.id AND model.source=c.source
+WHERE 1
+ON CONFLICT(image_id) DO UPDATE SET
+    digest=excluded.digest,
+    state=excluded.state,
+    tag_id=excluded.tag_id,
+    candidates=excluded.candidates,
+    crossover=excluded.crossover,
+    approved=CASE WHEN organization_review.digest=excluded.digest AND excluded.state=0
+                       AND organization_review.tag_id=excluded.tag_id
+                  THEN organization_review.approved ELSE 0 END,
+    excluded=CASE WHEN organization_review.digest=excluded.digest
+                  THEN organization_review.excluded ELSE 0 END
+WHERE organization_review.digest IS NOT excluded.digest
+   OR organization_review.state IS NOT excluded.state
+   OR organization_review.tag_id IS NOT excluded.tag_id
+   OR organization_review.candidates IS NOT excluded.candidates
+   OR organization_review.crossover IS NOT excluded.crossover
+   OR (organization_review.approved=1 AND excluded.state!=0)
 """
 
 
 def rebuild_reviews(conn, image_ids=None):
-    """Rebuild derived proposals in the caller's transaction."""
+    """Refresh derived proposals in the caller's transaction using the affected images."""
+    if image_ids is not None and not image_ids:
+        return
     scope = " IN (SELECT value FROM json_each(:ids))" if image_ids is not None else ""
     target_filter = "AND id" + scope if scope else ""
     review_filter = " AND image_id" + scope if scope else ""
     arguments = {**dict(settings(conn)), "pixai": PIXAI_SOURCE, "wd": AI_SOURCE,
                  "ids": json.dumps(image_ids) if scope else None}
+    # An unavailable original no longer has a proposal. For active images the UPSERT
+    # carries forward the decisions tied to the same digest and skips unchanged rows.
     conn.execute(
-        """CREATE TEMP TABLE organization_marks AS
-           SELECT image_id,digest,tag_id,approved,excluded FROM organization_review
-           WHERE (approved=1 OR excluded=1)""" + review_filter, arguments,
+        """DELETE FROM organization_review WHERE NOT EXISTS (
+               SELECT 1 FROM images i WHERE i.id=organization_review.image_id
+                   AND i.present=1 AND i.sha256 IS NOT NULL
+           )""" + review_filter, arguments,
     )
-    conn.execute("DELETE FROM organization_review WHERE 1=1" + review_filter, arguments)
-    conn.execute(ANALYZE.format(target_filter=target_filter), arguments)
-    conn.execute(
-        """UPDATE organization_review AS r SET excluded=m.excluded,
-           approved=(m.approved=1 AND r.state=0 AND r.tag_id=m.tag_id)
-           FROM organization_marks m WHERE m.image_id=r.image_id AND m.digest=r.digest"""
+    # For a small scope drive joins from the affected rows. A full rebuild can
+    # still let SQLite choose the most selective index for each join.
+    query = ANALYZE.format(
+        target_filter=target_filter, scope_join="CROSS JOIN" if scope else "JOIN",
+        scope_hint="MATERIALIZED" if scope else "",
+        alias_hint="NOT MATERIALIZED" if scope else "MATERIALIZED",
     )
-    conn.execute("DROP TABLE organization_marks")
+    conn.execute(query, arguments)
     for tag in conn.execute(
         "SELECT DISTINCT t.id,t.name FROM organization_review r JOIN tags t ON t.id=r.tag_id"
         " WHERE NOT EXISTS (SELECT 1 FROM anime_folders f WHERE f.tag_id=t.id)"

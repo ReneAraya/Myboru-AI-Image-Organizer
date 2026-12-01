@@ -199,6 +199,50 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual({label.name for label in labels_for(self.conn, unknown.id)}, {"sousou_no_frieren", "blue_eyes"})
         self.assertEqual(self.conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], original_inference)
 
+    def test_incremental_proposals_keep_decisions_and_rollback_with_labels(self):
+        paths = [self.image(self.source, f"{number}.png", (number, 20, 0)) for number in range(5)]
+        indexed = self.index()
+        active, changed, stale, missing, unrelated = (indexed[path]["id"] for path in paths)
+        for identifier in (active, changed, stale, missing, unrelated):
+            edit_label(self.conn, identifier, "anime", "naruto")
+        org.analyze(self.conn)
+
+        def reviews(conn):
+            return {row["image_id"]: tuple(row) for row in conn.execute("SELECT * FROM organization_review")}
+
+        with self.conn:
+            self.conn.execute("UPDATE organization_review SET approved=1,excluded=1")
+            self.conn.execute("UPDATE images SET present=0 WHERE id=?", (missing,))
+        original = reviews(self.conn)
+        with self.assertRaisesRegex(RuntimeError, "interrupción de prueba"):
+            with self.conn:
+                extra = ensure_tag(self.conn, "anime", "bleach")
+                self.conn.execute("INSERT INTO image_tags VALUES (?,?,'manual',NULL)", (changed, extra))
+                org.rebuild_reviews(self.conn, (changed, missing))
+                self.assertNotIn(missing, reviews(self.conn))
+                raise RuntimeError("interrupción de prueba")
+        with closing(connect(self.paths.database)) as reopened:
+            self.assertEqual(reviews(reopened), original)
+            self.assertEqual(reopened.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(reopened.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+        edit_label(self.conn, changed, "anime", "bleach")
+        with self.conn:
+            old = original[stale]
+            self.conn.execute("UPDATE images SET sha256=? WHERE id=?", (b"x" * 32, stale))
+            self.conn.execute("INSERT OR REPLACE INTO organization_review VALUES (?,?,?,?,?,?,?,?)", old)
+            org.rebuild_reviews(self.conn, (active, changed, stale, missing, active))
+        with closing(connect(self.paths.database)) as reopened:
+            after = reviews(reopened)
+            self.assertEqual(after[active], original[active])
+            self.assertEqual(after[changed][2], org.REVIEW)
+            self.assertEqual(after[changed][-2:], (0, 1))
+            self.assertEqual(after[stale][-2:], (0, 0))
+            self.assertEqual(after[unrelated], original[unrelated])
+            self.assertNotIn(missing, after)
+            self.assertEqual(reopened.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual({label.name for label in labels_for(self.conn, changed)}, {"naruto", "bleach"})
+
     def test_model_precedence_and_crossover_scope(self):
         examples = ("conflicto", "wd", "foto", "manual", "stale")
         paths = [self.image(self.source, f"{name}.png", (n, 20, 0)) for n, name in enumerate(examples)]
