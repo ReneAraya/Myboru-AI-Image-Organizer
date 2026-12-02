@@ -135,11 +135,12 @@ def _pixai_lines(report):
     if gpu is not None:
         state, samples, values = gpu
         lines.append(f"Telemetría NVIDIA · {state} · {samples} sondeos (cada {GPU_INTERVAL_S} s aprox.)")
-        titles = {**GPU_FIELDS, "other_compute": "Otros procesos de cómputo visibles"}
+        titles = {**GPU_FIELDS, "other_compute": "Otros procesos con contexto NVIDIA"}
         lines.extend(f"  {titles[name]} · {count} muestras · mín {low:.1f} · media {mean:.1f} · máx {high:.1f}"
                      for name, count, low, mean, high in values)
         missing = titles.keys() - {row[0] for row in values}
         if missing:
             lines.append("Sin lecturas · " + ", ".join(titles[key] for key in titles if key in missing))
-        lines.append("La utilización y VRAM corresponden a la GPU completa. El controlador puede omitir procesos gráficos.")
+        lines.append("La utilización y VRAM corresponden a la GPU completa. Un contexto puede estar inactivo. "
+                     "El contador no mide actividad ni VRAM por proceso.")
     return lines

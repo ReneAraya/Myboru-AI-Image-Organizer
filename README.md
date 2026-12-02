@@ -190,6 +190,7 @@ La instalación de dependencias y la descarga manual del modelo pueden requerir 
 - La reconstrucción acotada de propuestas consulta las imágenes afectadas y escribe solo los cambios. [Mediciones SQLite de Myboru 3.4.7.2](docs/propuestas-sqlite-3.4.7.2.md).
 - La evaluación de lotes FP32 compara rendimiento, memoria y etiquetas de PixAI en CUDA. [Benchmark de PixAI 3.4.8](docs/lotes-pixai-3.4.8.md).
 - [Diagnóstico y benchmark de PixAI 3.4.9](docs/diagnostico-pixai-3.4.9.md).
+- [PixAI en RTX 2060, limitación de potencia y alternativas FP32/FP16](docs/diagnostico-pixai-3.4.10.md).
 
 La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
 

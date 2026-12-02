@@ -156,6 +156,13 @@ class AnalysisTimingTests(unittest.TestCase):
         self.assertIn(("other_compute", 1, 1, 1.0, 1), values)
         self.assertNotIn("power.draw", {value[0] for value in values})
         self.assertNotIn("987652", str(values))
+        trace = AnalysisTiming()
+        trace.pixai = PixaiDiagnostics()
+        trace.pixai.gpu = sampler
+        result = format_report(trace.snapshot(), "complete")
+        self.assertIn("Otros procesos con contexto NVIDIA", result)
+        self.assertIn("Un contexto puede estar inactivo", result)
+        self.assertNotIn("987652", result)
 
     def test_report_marks_partial_and_keeps_ui_time_out_of_wall_percentages(self):
         clock = Clock()
