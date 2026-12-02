@@ -9,7 +9,7 @@ from animelibrary import catalog_admin, database
 from animelibrary import locations as storage
 from animelibrary.config import AppPaths
 from animelibrary.database import SCHEMA_VERSION, Catalog, connect, initialize
-from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
+from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type, undo_type_change
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import Query, ordered_count, page
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag
@@ -153,6 +153,42 @@ class ImageTypeTests(unittest.TestCase):
             self.assertEqual({entry.id for entry in review.rows}, {pending, manual_pending, siglip_review, stale, no_move})
             self.assertEqual(conn.execute("SELECT count(*) FROM image_tags").fetchone()[0], len(assigned))
             self.assertEqual(conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], 0)
+
+    def test_manual_type_batch_records_every_image_and_undo_is_atomic(self):
+        initialize(self.paths.database)
+        originals = self.photos(("a.png", "b.png"))
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source])
+            ids = tuple(row[0] for row in conn.execute("SELECT id FROM images ORDER BY id"))
+            set_image_type(conn, ids[:1], DIGITAL_ART)
+            edit_label(conn, ids[0], "visual", "prueba")
+            before_tags = list(map(tuple, conn.execute("SELECT * FROM image_tags")))
+            with self.assertRaisesRegex(ValueError, "Cambió la disponibilidad"):
+                set_image_type(conn, (*ids, 999), REAL_LIFE, record=True)
+            self.assertIsNone(conn.execute("SELECT id FROM manual_type_batches").fetchone())
+            self.assertEqual(set_image_type(conn, ids, REAL_LIFE, record=True), 2)
+            changes = conn.execute("SELECT * FROM manual_type_changes ORDER BY image_id").fetchall()
+            self.assertEqual([row["image_id"] for row in changes], list(ids))
+            self.assertEqual([row["before_source"] for row in changes], ["manual", None])
+            self.assertEqual(len({row["batch_id"] for row in changes}), 1)
+            with conn:
+                conn.execute("UPDATE images SET present=0 WHERE id=?", (ids[1],))
+            with self.assertRaisesRegex(ValueError, "No se revirtió"):
+                undo_type_change(conn)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM images WHERE image_type='real_life'").fetchone()[0], 2)
+            with conn:
+                conn.execute("UPDATE images SET present=1 WHERE id=?", (ids[1],))
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(undo_type_change(conn), 2)
+            self.assertEqual(list(map(tuple, conn.execute(
+                "SELECT image_type,image_type_source FROM images ORDER BY id"
+            ))), [(DIGITAL_ART, "manual"), (UNCLASSIFIED, None)])
+            self.assertEqual(list(map(tuple, conn.execute("SELECT * FROM image_tags"))), before_tags)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM manual_type_changes WHERE undone_at IS NOT NULL")
+                             .fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual({path.name: path.read_bytes() for path in self.source.iterdir()}, originals)
 
     def test_type_change_is_manual_and_atomic_for_an_unavailable_selection(self):
         initialize(self.paths.database)

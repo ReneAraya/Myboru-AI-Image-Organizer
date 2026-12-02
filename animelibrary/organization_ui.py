@@ -595,7 +595,7 @@ class OrganizationPane(QWidget):
         undo_anime = menu.addAction("Última clasificación…", self._undo_classification)
         undo_anime.setToolTip("Revierte la última asignación manual de anime.")
         self._anime_actions.append(undo_anime)
-        menu.addAction("Último cambio rápido de tipo…", self.undo_type_requested.emit)
+        menu.addAction("Último cambio de tipo…", self.undo_type_requested.emit)
         undo.setMenu(menu)
         row.addWidget(undo)
         details = QPushButton("Detalles", checkable=True)

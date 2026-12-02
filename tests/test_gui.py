@@ -412,7 +412,8 @@ class GuiTests(unittest.TestCase):
         library.type_display.setCurrentIndex(library.type_display.findData("pending"))
         expect(["b.png", "d.png"])
         grid.select_page()
-        classify(grid.item(0), "Arte digital")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            classify(grid.item(0), "Arte digital")
         expect([])
         self.assertEqual(library.selected_ids, set())
         library.content_filter.setCurrentIndex(library.content_filter.findData("nsfw"))
@@ -430,6 +431,48 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(types["e.png"], (UNCLASSIFIED, None))
             self.assertEqual(conn.execute("SELECT count(*) FROM image_tags").fetchone()[0], 12)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, originals)
+
+    def test_bulk_type_menu_confirms_and_reverts_selections_in_both_views(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        for folder in (self.source, destination):
+            for index in range(2):
+                with Image.new("RGB", (17, 11), (90 * index, 0, 40 if folder == destination else 0)) as image:
+                    image.save(folder / f"{index}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination])
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library, organizer = window.library, window.organization
+        library.type_display.setCurrentIndex(library.type_display.findData("pending"))
+        organizer.pending_types.setChecked(True)
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+
+        for pane in (library, organizer):
+            window.tabs.setCurrentWidget(pane)
+            self.wait_for(lambda: pane.grid.count() == 2 and not window._busy(), "No se cargó la selección")
+            value = pane.grid.item(0).data(Qt.ItemDataRole.UserRole)
+            entry = value if pane is library else value.entry
+            pane.grid.select_page()
+            if pane is library:
+                menu = library._build_context_menu(entry)
+            else:
+                ids = tuple(p.entry.id for p in organizer._proposals())
+                menu = organizer.context_menu(entry, ids=ids)
+            submenu = next(action.menu() for action in menu.actions() if action.text() == "Tipo de 2 imágenes")
+            choice = next(action for action in submenu.actions() if action.text() == "Vida real")
+            undo = next(action for action in submenu.actions() if action.text() == "Deshacer último cambio de tipo…")
+            with patch.object(QMessageBox, "question", side_effect=(no, yes, yes)) as confirm:
+                choice.trigger()
+                self.assertEqual(pane.grid.count(), 2)
+                choice.trigger()
+                self.assertIn("2 imágenes", confirm.call_args.args[2])
+                self.wait_for(lambda: pane.grid.count() == 0, "Las clasificadas siguieron en pendientes")
+                undo.trigger()
+                self.wait_for(lambda: pane.grid.count() == 2, "Deshacer no restauró la vista de pendientes")
 
     def test_type_classifier_refreshes_library_and_recovers_all_types(self):
         for index, name in enumerate(("old-art.png", "old-photo.png", "manual.png")):

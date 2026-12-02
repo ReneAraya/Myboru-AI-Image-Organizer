@@ -746,7 +746,7 @@ class LibraryPane(QWidget):
                 classify.setCheckable(True)
                 classify.setChecked(kind == entry.image_type)
             classify.triggered.connect(lambda _, value=kind: self._classify(ids, value))
-        undo_type = type_menu.addAction("Deshacer último cambio rápido…")
+        undo_type = type_menu.addAction("Deshacer último cambio de tipo…")
         undo_type.triggered.connect(self.undo_quick_type)
         open_image.triggered.connect(opener if opener is not None else lambda: self._open_entry(entry))
         copy.triggered.connect(lambda: QApplication.clipboard().setText(str(entry.path)))
@@ -786,7 +786,7 @@ class LibraryPane(QWidget):
         if not self.can_classify():
             return
         if QMessageBox.question(
-            self, "Deshacer tipo visual", "¿Revertir la última corrección rápida de tipo?",
+            self, "Deshacer tipo visual", "¿Revertir el último cambio manual de tipo, incluidas todas sus imágenes?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
@@ -796,13 +796,21 @@ class LibraryPane(QWidget):
             self.window().statusBar().showMessage(str(error), 6500)
             return
         self.image_types_changed.emit()
-        self.window().statusBar().showMessage(f"Tipo visual restaurado · {TYPE_LABELS[kind]}", 6500)
+        detail = f"{kind} imágenes" if isinstance(kind, int) else TYPE_LABELS[kind]
+        self.window().statusBar().showMessage(f"Tipo visual restaurado · {detail}", 6500)
 
     def _classify(self, ids, image_type):
         if not self.can_classify():
             return
+        if len(ids) > 1:
+            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+            if QMessageBox.question(
+                self, "Cambiar tipo de imagen",
+                f"¿Asignar «{TYPE_LABELS[image_type]}» a las {len(ids)} imágenes seleccionadas?", yes | no, no,
+            ) != yes or not self.can_classify():
+                return
         try:
-            count = self._query(lambda conn: set_image_type(conn, ids, image_type))
+            count = self._query(lambda conn: set_image_type(conn, ids, image_type, record=True))
         except (OSError, SqlError, ValueError) as error:
             QMessageBox.warning(self, "Tipo de imagen", str(error))
             return
