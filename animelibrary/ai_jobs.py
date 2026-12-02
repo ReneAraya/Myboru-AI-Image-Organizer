@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
-from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
+from .ai_model import AiOptions, Bundle, ModelUnavailable, PIXAI_PRECISIONS, WdModel
 from .analysis_store import activate_specialist, archive_specialist, record_labels
 from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
 from .analysis_timing import active, count, device_used, loading, span, timed
@@ -58,6 +58,7 @@ class Result:
     labels: list[TagSuggestion]
     uncertain: bool
     error: str | None = None
+    precision: str | None = None
 
 
 class InferenceJob:
@@ -117,6 +118,7 @@ class InferenceJob:
         self.inference_seconds = 0.0
         self.duplicate_hits = 0
         self.duplicate_results = OrderedDict()
+        self.precision_notice = ""
         self.pending_types = 0
 
     @timed("sqlite_write")
@@ -204,13 +206,19 @@ class InferenceJob:
                 self.duplicate_hits += 1
                 count(self.model_name, "copies")
                 return cached
-            labels, uncertain = self._infer(model, path, expected)
+            result = self._infer(model, path, expected)
             key = (model.device, row["sha256"])
-            self.duplicate_results[key] = labels, uncertain
+            self.duplicate_results[key] = result
             self.duplicate_results.move_to_end(key)
             if len(self.duplicate_results) > MAX_DUPLICATE_RESULTS:
                 self.duplicate_results.popitem(last=False)
-            return labels, uncertain
+            return result
+
+    def _announce_precision(self, model):
+        notice = getattr(model, "precision_notice", "")
+        if notice and notice != self.precision_notice:
+            self.precision_notice = notice
+            self.log(notice)
 
     def _pixai_error(self, category):
         if self.source == PIXAI_SOURCE and (trace := active()) is not None and trace.pixai is not None:
@@ -219,10 +227,10 @@ class InferenceJob:
     def _infer(self, model, path, expected):
         count(self.model_name, "attempted")
         with span("inference", self.model_name):
-            result = model.predict(path, expected)
+            labels, uncertain = model.predict(path, expected)
         count(self.model_name, "images")
         device_used(self.model_name, model.device)
-        return result
+        return labels, uncertain, getattr(model, "last_precision", None)
 
     def _save_labels(self, image_id, labels):
         for label in labels:
@@ -259,6 +267,8 @@ class InferenceJob:
                 if self.analysis_scope:
                     self.conn.execute("UPDATE analysis_scope SET handled=1,failed=? WHERE id=?",
                                       (bool(result.error), image_id))
+                device = (f"{self.device} · {PIXAI_PRECISIONS[result.precision]}"
+                          if result.precision else self.device)
                 if result.error:
                     errors += 1
                     self.conn.execute(
@@ -267,7 +277,11 @@ class InferenceJob:
                     )
                 elif self.ratings_only:
                     if rating_for(self.conn, image_id) is None:
-                        self._save_labels(image_id, filter(is_rating_prediction, result.labels))
+                        ratings = list(filter(is_rating_prediction, result.labels))
+                        self._save_labels(image_id, ratings)
+                        if ratings and result.precision:
+                            record_labels(self.conn, result.row, self.source, f"{self.key}:rating", device,
+                                          [(label.kind, label.name, label.confidence) for label in ratings])
                 else:
                     if self.analysis_scope and self.force:
                         staged = self.conn.execute("SELECT pending_art_type FROM analysis_scope WHERE id=?",
@@ -277,15 +291,16 @@ class InferenceJob:
                             if not save_type_result(self.conn, result.row, ImageTypeDecision(**decision), None, device,
                                                     in_transaction=True):
                                 raise ValueError("Cambió la clasificación manual antes de guardar el reetiquetado.")
-                    if self.analysis_scope or self.reanalysis:
+                    if self.analysis_scope or self.reanalysis or result.precision:
                         prior = self.conn.execute(
                             f"SELECT model_key FROM {self.table} WHERE image_id=? AND digest=? AND state='done'",
                             (image_id, digest),
                         ).fetchone()
                         if prior is not None:
                             archive_specialist(self.conn, result.row, self.source, prior[0])
-                        record_labels(self.conn, result.row, self.source, self.key, self.device,
+                        record_labels(self.conn, result.row, self.source, self.key, device,
                                       [(label.kind, label.name, label.confidence) for label in result.labels])
+                    if self.analysis_scope or self.reanalysis:
                         activate_specialist(self.conn, image_id, digest, self.source)
                     self.conn.execute(
                         "DELETE FROM image_tags WHERE image_id = ? AND source = ?",
@@ -350,19 +365,21 @@ class InferenceJob:
                     with loading(self.model_name):
                         model = self.model_factory(self.bundle, self.options)
                     self.device = model.device
+                    self._announce_precision(model)
                     device_used(self.model_name, self.device)
                     self._report()
                 for row in rows:
                     check()
                     started = perf_counter()
                     try:
-                        labels, uncertain = self._predict(row, model)
-                        results.append(Result(row, labels, uncertain))
+                        labels, uncertain, precision = self._predict(row, model)
+                        results.append(Result(row, labels, uncertain, precision=precision))
                     except (ModelUnavailable, ScanCancelled):
                         raise
                     except Exception as error:
                         results.append(Result(row, [], True, str(error) or type(error).__name__))
                     finally:
+                        self._announce_precision(model)
                         self.inference_seconds += perf_counter() - started
                     self.device = model.device
                     current_id = row["id"]

@@ -5,7 +5,8 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, redirect_stdout
+from hashlib import sha256
 from pathlib import Path
 from shutil import which
 from statistics import mean, median
@@ -112,19 +113,10 @@ class GpuProbe:
                 "counter_delta_seconds": deltas}
 
 
-@contextmanager
 def autocast_fp16(model):
-    torch = model.torch
-    pool = model.model.head_pool
-    original = pool.forward
+    from animelibrary.pixai_worker import autocast_fp16 as mixed_precision
 
-    def pooling_fp32(features):
-        # The learned query is FP32. Keep pooling in FP32 so Q, K and V agree.
-        with torch.autocast("cuda", enabled=False):
-            return original(features.float())
-
-    with patch.object(pool, "forward", pooling_fp32), torch.autocast("cuda", dtype=torch.float16):
-        yield
+    return mixed_precision(model)
 
 
 def measure(model, pixels, forward):
@@ -271,6 +263,7 @@ def benchmark(model, pixels, probe, mode, sustained, variant):
 def production(folder, images, bundle, options, probe, size):
     from validate_faces_live import offline
     from animelibrary.analysis_timing import AnalysisTiming, PIXAI
+    from animelibrary.content_rating import RATING_NAMES
     from animelibrary.files import quick_record, signature
     from animelibrary.pixai_client import PixaiModel
 
@@ -280,7 +273,8 @@ def production(folder, images, bundle, options, probe, size):
     trace = AnalysisTiming()
     expected = [(path, signature(quick_record(path))) for path in images]
     started = perf_counter()
-    results = {"passes": [], "warmup_seconds": {}, "stopped": None}
+    results = {"passes": [], "warmup_seconds": {}, "stopped": None, "precisions": {}}
+    decisions = sha256()
     with trace.activate(), patch.dict(os.environ, {"PYTHONPATH": environment}), ExitStack() as stack:
         probe.check()
         worker = PixaiModel(bundle, options)
@@ -294,15 +288,22 @@ def production(folder, images, bundle, options, probe, size):
             path, stamp = expected[index % len(expected)]
             prior = trace.details["gpu_forward", PIXAI][1]
             begin = perf_counter()
-            worker.predict(path, stamp)
+            labels, uncertain = worker.predict(path, stamp)
+            elapsed = perf_counter() - begin
+            rating = max(((label.confidence, RATING_NAMES.index(label.name)) for label in labels
+                          if label.kind == "rating" and label.name in RATING_NAMES), default=(0, -1))[1]
+            decisions.update(json.dumps(([(label.kind, label.name) for label in labels],
+                                         rating, uncertain), ensure_ascii=True).encode())
+            precision = worker.last_precision
+            results["precisions"][precision] = results["precisions"].get(precision, 0) + 1
             cuda_ms = (trace.details["gpu_forward", PIXAI][1] - prior) / 1e6
             if cuda_ms <= 0:
                 raise RuntimeError("El worker no devolvió el intervalo CUDA")
-            return None, (perf_counter() - begin) * 1000, cuda_ms
+            return None, elapsed * 1000, cuda_ms
 
         try:
             probe.check()
-            results["warmup_seconds"]["fp32"] = call(0)[1] / 1000
+            results["warmup_seconds"][options.pixai_precision] = call(0)[1] / 1000
             for _ in range(3):
                 begin = perf_counter()
                 rows = []
@@ -319,6 +320,8 @@ def production(folder, images, bundle, options, probe, size):
     report = trace.snapshot()
     results["pixai_peaks_mib"] = {name: round(value / 2**20, 1) for name, value in report.peaks}
     results["resolution"] = report.pixai["input_shapes"]
+    results["precision_notice"] = worker.precision_notice
+    results["decision_digest"] = decisions.hexdigest()
     return results
 
 
@@ -349,6 +352,8 @@ def main():
     parser.add_argument("--variant", choices=("graph_fp32", "amp_fp16"), default="amp_fp16")
     parser.add_argument("--images", type=int, default=4, choices=range(2, 7))
     parser.add_argument("--varied", action="store_true", help="Incluye formas y formatos sintéticos variados")
+    parser.add_argument("--pixai-precision", choices=("fp32", "fp16"), default="fp32",
+                        help="Precisión del worker en el modo production")
     parser.add_argument("--profile-attention", action="store_true", help="Cuenta operadores SDPA en una llamada separada")
     parser.add_argument("--calls-per-window", type=int, default=5, choices=range(2, 8))
     args = parser.parse_args()
@@ -374,7 +379,7 @@ def main():
         bundle = load_pixai(AppPaths())
         if bundle is None:
             raise RuntimeError("PixAI debe estar verificado localmente")
-        options = AiOptions()
+        options = AiOptions(pixai_precision=args.pixai_precision)
         if args.mode == "production":
             result = production(folder, images, bundle, options, probe, args.calls_per_window)
         else:

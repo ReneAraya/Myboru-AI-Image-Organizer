@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .ai_jobs import InferenceJob, InferenceProgress, latest_session
-from .ai_model import AiOptions, PIXAI_THRESHOLDS, load_options, save_options
+from .ai_model import AiOptions, PIXAI_PRECISIONS, PIXAI_THRESHOLDS, load_options, save_options
 from .background import TaskPool, submit
 from .database import connect
 from .files import open_original, signature
@@ -148,7 +148,17 @@ class AiSettingsPane(QWidget):
         self.device.addItem("Automático (CUDA si está disponible)", "auto")
         self.device.addItem("Solo CPU", "cpu")
         form.addRow("Dispositivo", self.device)
+        self.pixai_precision = QComboBox(accessibleName="Precisión de PixAI")
+        self.pixai_precision.addItem("FP32 — Precisión de referencia", "fp32")
+        self.pixai_precision.addItem("FP16 mixto — Rápido (experimental)", "fp16")
+        form.addRow("Precisión de PixAI", self.pixai_precision)
         layout.addLayout(form)
+        precision_info = QLabel(
+            "FP16 mixto acelera PixAI en CUDA compatible. Puede variar las puntuaciones, el orden y las decisiones."
+        )
+        precision_info.setWordWrap(True)
+        self.pixai_precision.setToolTip(precision_info.text())
+        layout.addWidget(precision_info)
         self.wd_fields = QWidget()
         wd_form = QFormLayout(self.wd_fields)
         wd_form.setContentsMargins(0, 0, 0, 0)
@@ -198,6 +208,7 @@ class AiSettingsPane(QWidget):
         self.active_source = options.model
         self.primary.currentIndexChanged.connect(self._pick_primary)
         self.device.setCurrentIndex(self.device.findData(options.device))
+        self.pixai_precision.setCurrentIndex(self.pixai_precision.findData(options.pixai_precision))
         for category, value in options.pixai_thresholds.items():
             self.thresholds[category].setValue(value)
         self.general.setValue(options.general)
@@ -318,7 +329,7 @@ class AiSettingsPane(QWidget):
     def _options(self):
         return AiOptions(
             device=self.device.currentData(), general=self.general.value(), character=self.character.value(),
-            batch=self.batch.currentData(), model=self.active_source,
+            batch=self.batch.currentData(), model=self.active_source, pixai_precision=self.pixai_precision.currentData(),
             **{f"pixai_{key}": widget.value() for key, widget in self.thresholds.items()},
         )
 
@@ -352,6 +363,10 @@ class AiSettingsPane(QWidget):
             try:
                 labels, _ = model.predict(path, expected)
                 detail = f"{model.device} · {len(labels)} etiquetas detectadas"
+                if precision := getattr(model, "last_precision", None):
+                    detail += f" · {PIXAI_PRECISIONS[precision]}"
+                if notice := getattr(model, "precision_notice", ""):
+                    detail += f" · {notice}"
                 if elapsed := getattr(model, "last_elapsed_ms", None):
                     detail += f" · {elapsed / 1000:.2f} s".replace(".", ",")
                 return detail

@@ -1,6 +1,7 @@
 import struct
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,13 +10,13 @@ from PIL import Image
 
 from animelibrary import locations as storage
 from animelibrary.ai_jobs import InferenceJob, latest_session
-from animelibrary.ai_model import AiOptions, Bundle, WdModel, import_bundle, load_bundle
+from animelibrary.ai_model import AiOptions, Bundle, WdModel, import_bundle, load_bundle, load_options, save_options
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import quick_record, signature
 from animelibrary.image_types import DIGITAL_ART, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
-from animelibrary.tag_store import AI_SOURCE, edit_label, labels_for, needs_review
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, labels_for, needs_review
 from animelibrary.tagging import TagSuggestion
 from test_library import record
 
@@ -113,6 +114,54 @@ class AiTests(unittest.TestCase):
         InferenceJob(self.conn, options, bundle, ScanControl(), status.append, events.append, FakeModel).run()
         self.assertEqual(calls[4:], ["1.png", "4.png"])
         self.assertEqual(latest_session(self.conn)["total"], 2)
+
+    def test_pixai_precision_is_saved_per_result_and_resume_keeps_history(self):
+        with self.conn:
+            self.conn.execute("INSERT INTO scans(roots,status) VALUES('[]','complete')")
+            ids = [record(self.conn, self.paths.project_root, f"{item}.png", item) for item in range(1, 4)]
+            self.conn.execute("UPDATE images SET image_type='digital_art',image_type_source='manual'")
+        reference = AiOptions(model=PIXAI_SOURCE)
+        self.assertEqual(load_options(self.paths).pixai_precision, "fp32")
+        mixed = replace(reference, pixai_precision="fp16")
+        bundle = Bundle(self.paths.models, "test", PIXAI_SOURCE)
+        self.assertEqual(bundle.key(reference), bundle.key(mixed))
+        control, calls, events, progress = ScanControl(), [], [], []
+
+        class Model:
+            device = "CUDA"
+            precision_notice = ""
+
+            def __init__(self, _, options):
+                self.last_precision = options.pixai_precision
+
+            def predict(self, path, signature):
+                calls.append(path.name)
+                if len(calls) == 1:
+                    control.cancel()
+                if path.name == "3.png":
+                    self.last_precision = "fp32"
+                    self.precision_notice = "Se recuperó en FP32"
+                return [TagSuggestion("visual", "blue_eyes", PIXAI_SOURCE, .9)], False
+
+        def run(options, scan, resume=False):
+            InferenceJob(self.conn, options, bundle, scan, progress.append, events.append, Model).run(resume)
+
+        run(reference, control)
+        self.assertEqual(progress[-1].status, "cancelled")
+        first = tuple(self.conn.execute("SELECT * FROM analysis_label_runs").fetchone())
+        save_options(self.paths, mixed)
+        self.assertEqual(load_options(self.paths), mixed)
+        run(load_options(self.paths), ScanControl(), True)
+        self.assertEqual(progress[-1].status, "complete")
+        self.assertEqual(calls, ["1.png", "2.png", "3.png"])
+        history = self.conn.execute("SELECT * FROM analysis_label_runs ORDER BY id").fetchall()
+        self.assertEqual(tuple(history[0]), first)
+        self.assertEqual([(row["image_id"], row["device"]) for row in history],
+                         list(zip(ids, ("CUDA · FP32", "CUDA · FP16 mixto", "CUDA · FP32"))))
+        self.assertEqual(events.count("Se recuperó en FP32"), 1)
+        run(reference, ScanControl())
+        self.assertEqual(calls, ["1.png", "2.png", "3.png"])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM analysis_label_runs").fetchone()[0], 3)
 
     def test_specialist_reuses_only_verified_exact_copies(self):
         source = self.paths.project_root / "origen"

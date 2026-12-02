@@ -62,6 +62,8 @@ class PixaiDiagnostics:
         self.attention_disabled = 0
         self.attention_first_disabled = None
         self.configurations = set()
+        self.precisions = Counter()
+        self.fallbacks = 0
         self.wall_ns = array("Q")
         self.failed_ns = array("Q")
         self.stream_ns = array("Q")
@@ -71,15 +73,19 @@ class PixaiDiagnostics:
         self.gpu = None
 
     def configure(self, revision, options, device, runtime):
-        config = dumps((revision, options.device, options.pixai_thresholds, "FP32", 1), sort_keys=True)
+        config = dumps((revision, options.device, options.pixai_thresholds, options.pixai_precision, 1), sort_keys=True)
         stamp = sha256(config.encode()).hexdigest()[:12]
         runtime = runtime if re.fullmatch(r"[0-9A-Za-z.+_-]{1,40}", runtime) else "desconocido"
-        self.configurations.add((revision[:12], stamp, options.device, device, runtime))
+        self.configurations.add((revision[:12], stamp, options.device, device, runtime, options.pixai_precision))
 
     def error(self, key):
         self.errors[key if key in ERRORS else "unknown"] += 1
 
     def record(self, elapsed_ns, timing, metadata, *, failed=False):
+        if metadata.get("precision_fallback"):
+            self.fallbacks += 1
+        if not failed and (precision := metadata.get("precision")) in ("fp32", "fp16"):
+            self.precisions[precision] += 1
         if failed:
             self.failed_ns.append(elapsed_ns)
             return
@@ -136,6 +142,8 @@ class PixaiDiagnostics:
             "input_shapes": tuple((width, height, count)
                                   for (width, height), count in sorted(self.input_shapes.items())),
             "configurations": tuple(sorted(self.configurations)),
+            "precisions": tuple(sorted(self.precisions.items())),
+            "precision_fallbacks": self.fallbacks,
             "errors": tuple(sorted(self.errors.items())),
             "attention": (self.attention_observed, self.attention_disabled, self.attention_first_disabled),
             "gpu": self.gpu.summary() if self.gpu is not None else None,

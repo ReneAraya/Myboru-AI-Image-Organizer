@@ -102,9 +102,15 @@ def format_report(report, status, gui=None):
 def _pixai_lines(report):
     lines = ["", "PixAI · diagnóstico agregado"]
     requests = {"auto": "Automático", "cpu": "Solo CPU"}
-    for revision, stamp, requested, device, runtime in report["configurations"]:
+    from .ai_model import PIXAI_PRECISIONS
+
+    for revision, stamp, requested, device, runtime, precision in report["configurations"]:
         lines.append(f"Revisión {revision} · Configuración {stamp} · {requests[requested]} → {device}"
-                     f" · PyTorch {runtime} · FP32 · una imagen por llamada")
+                     f" · PyTorch {runtime} · preferencia {PIXAI_PRECISIONS[precision]} · una imagen por llamada")
+    for precision, count in report["precisions"]:
+        lines.append(f"Precisión efectiva {PIXAI_PRECISIONS[precision]} · {count} imágenes")
+    if report["precision_fallbacks"]:
+        lines.append(f"Cambios a FP32 por fallo de FP16 · {report['precision_fallbacks']}")
     for key, title in (
         ("call_ms", "Llamadas completadas (ms)"), ("failed_ms", "Llamadas fallidas (ms)"),
         ("stream_ms", "Ejecución en stream CUDA (ms)"),

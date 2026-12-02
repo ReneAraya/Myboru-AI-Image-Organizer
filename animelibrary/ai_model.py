@@ -27,6 +27,9 @@ PIXAI_THRESHOLDS = {
 }
 
 
+PIXAI_PRECISIONS = {"fp32": "FP32", "fp16": "FP16 mixto"}
+
+
 class ModelUnavailable(RuntimeError):
     pass
 
@@ -44,6 +47,7 @@ class AiOptions:
     pixai_style: float = PIXAI_THRESHOLDS["style"]
     pixai_meta: float = PIXAI_THRESHOLDS["meta"]
     pixai_rating: float = PIXAI_THRESHOLDS["rating"]
+    pixai_precision: str = "fp32"
 
     @property
     def pixai_thresholds(self) -> dict[str, float]:
@@ -51,7 +55,7 @@ class AiOptions:
 
     def __post_init__(self):
         if (
-            self.device not in ("auto", "cpu") or
+            self.device not in ("auto", "cpu") or self.pixai_precision not in PIXAI_PRECISIONS or
             not 0.01 <= self.general <= 0.99 or not 0.01 <= self.character <= 0.99 or
             self.batch not in (1, 2, 4) or self.model not in MODEL_NAMES or
             not all(0.01 <= value <= 0.99 for value in self.pixai_thresholds.values())

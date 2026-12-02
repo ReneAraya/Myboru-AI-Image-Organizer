@@ -3,7 +3,7 @@
 import json
 import math
 import sys
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from time import perf_counter
 
@@ -111,8 +111,31 @@ def prepare_pixels(stream, file_size, processor, diagnostic=None):
             return processor.preprocess(raster, return_tensors="pt")["pixel_values"]
 
 
+@contextmanager
+def autocast_fp16(model):
+    torch = model.torch
+    pool = model.model.head_pool
+    original = pool.forward
+    previous = vars(pool).get("forward")
+
+    def pooling_fp32(features):
+        # The learned query is FP32. Keep pooling in FP32 so Q, K and V agree.
+        with torch.autocast("cuda", enabled=False):
+            return original(features.float())
+
+    pool.forward = pooling_fp32
+    try:
+        with torch.autocast("cuda", dtype=torch.float16):
+            yield
+    finally:
+        if previous is None:
+            del pool.forward
+        else:
+            pool.forward = previous
+
+
 class LocalPixai:
-    def __init__(self, location: Path, prefer_cuda: bool, thresholds: dict[str, float]):
+    def __init__(self, location: Path, prefer_cuda: bool, thresholds: dict[str, float], precision="fp32"):
         configuration, preprocessing = official_assets()
         try:
             import torch
@@ -124,6 +147,9 @@ class LocalPixai:
         torch.set_num_interop_threads(1)
         self.cuda = prefer_cuda and torch.cuda.is_available()
         self.device = torch.device("cuda:0" if self.cuda else "cpu")
+        self.precision, self.precision_notice = "fp32", ""
+        if precision == "fp16" and not self.cuda:
+            self.precision_notice = "PixAI usa FP32 porque CUDA no está disponible o se eligió Solo CPU."
         expected_weights = location / WEIGHTS
         with open_original(expected_weights):
             pass
@@ -132,6 +158,13 @@ class LocalPixai:
             budget = min(int(total * 0.80), free - 384 * 1024 ** 2)
             if budget < 2.7 * 1024 ** 3:
                 raise ModelUnavailable("VRAM libre insuficiente para PixAI. Cierra otras cargas de GPU o prueba Solo CPU.")
+            if precision == "fp16":
+                compatible = (torch.cuda.get_device_capability(self.device) >= (7, 5)
+                              and torch.amp.autocast_mode.is_autocast_available("cuda"))
+                if compatible and budget >= 3.25 * 1024 ** 3:
+                    self.precision = "fp16"
+                else:
+                    self.precision_notice = "PixAI usa FP32 por compatibilidad CUDA o margen de VRAM insuficiente."
             torch.cuda.set_per_process_memory_fraction(budget / total, self.device)
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
@@ -155,7 +188,44 @@ class LocalPixai:
             "device": "CUDA" if self.cuda else "CPU",
             "detail": self.torch.cuda.get_device_name(self.device) if self.cuda else "FP32",
             "runtime": str(self.torch.__version__),
+            "precision": self.precision,
+            "precision_notice": self.precision_notice,
         }
+
+    def _evaluate(self, pixels, diagnostic):
+        torch = self.torch
+        if diagnostic is not None:
+            diagnostic["phase"] = "inference"
+        count(PIXAI, "calls")
+        device_used(PIXAI, "CUDA" if self.cuda else "CPU")
+        with cuda_interval(torch, self.device, PIXAI, "gpu_forward"):
+            with autocast_fp16(self) if self.precision == "fp16" else nullcontext():
+                raw = self.model(pixels)
+            if self.precision == "fp16":
+                raw = torch.where(torch.isfinite(raw), raw, torch.nan)
+        if diagnostic is not None:
+            diagnostic["phase"] = "output"
+        scores = cuda_copy(raw.float().sigmoid(), PIXAI)[0].tolist()
+        if diagnostic is not None:
+            diagnostic["phase"] = "post"
+        with span("post", PIXAI):
+            return interpret(scores, self.tags, self.groups, self.thresholds)
+
+    def _evaluate_with_fallback(self, pixels, diagnostic):
+        full_attention = self.attention.full_attention
+        try:
+            return self._evaluate(pixels, diagnostic)
+        except (RuntimeError, ValueError):
+            if self.precision != "fp16":
+                raise
+        self.precision = "fp32"
+        self.precision_notice = "PixAI pasó a FP32 tras un fallo de FP16 mixto y seguirá en FP32 en esta sesión."
+        self.attention.full_attention = full_attention
+        if diagnostic is not None:
+            diagnostic["precision_fallback"] = True
+        # Release autocast scratch allocations before retrying; the weights are already FP32.
+        self.torch.cuda.empty_cache()
+        return self._evaluate(pixels, diagnostic)
 
     def predict(self, path: Path, expected: tuple, diagnostic=None) -> dict:
         start = perf_counter()
@@ -195,15 +265,7 @@ class LocalPixai:
             with torch.inference_mode(), attention:
                 with span("transfer" if self.cuda else "prepare", PIXAI):
                     pixels = pixels.to(self.device, dtype=torch.float32)
-                if diagnostic is not None:
-                    diagnostic["phase"] = "inference"
-                count(PIXAI, "calls")
-                device_used(PIXAI, "CUDA" if self.cuda else "CPU")
-                with cuda_interval(torch, self.device, PIXAI, "gpu_forward"):
-                    raw = self.model(pixels)
-                if diagnostic is not None:
-                    diagnostic["phase"] = "output"
-                scores = cuda_copy(raw.float().sigmoid(), PIXAI)[0].tolist()
+                labels, uncertain = self._evaluate_with_fallback(pixels, diagnostic)
             peak = torch.cuda.max_memory_reserved(self.device) if self.cuda else None
             if (trace := active()) is not None:
                 trace.peak("VRAM PyTorch · PixAI", peak)
@@ -212,12 +274,10 @@ class LocalPixai:
                 diagnostic["phase"] = "memory"
             raise ModelUnavailable("PixAI agotó la memoria. Selecciona Solo CPU para una prueba de una imagen.") from error
         if diagnostic is not None:
-            diagnostic["phase"] = "post"
-            diagnostic["attention_disabled"] = not self.attention.full_attention
-        with span("post", PIXAI):
-            labels, uncertain = interpret(scores, self.tags, self.groups, self.thresholds)
-        return {"labels": labels, "uncertain": uncertain,
-                "peak": peak, "elapsed_ms": (perf_counter() - start) * 1000}
+            diagnostic.update(attention_disabled=not self.attention.full_attention, precision=self.precision)
+        return {"labels": labels, "uncertain": uncertain, "precision": self.precision,
+                "precision_notice": self.precision_notice, "peak": peak,
+                "elapsed_ms": (perf_counter() - start) * 1000}
 
 
 def main():
@@ -238,6 +298,8 @@ def main():
         except Exception as exc:
             result = {"error": str(exc) or type(exc).__name__,
                       "fatal": fatal_on_error or isinstance(exc, ModelUnavailable)}
+            if model is not None:
+                result["precision_notice"] = model.precision_notice
             if diagnostic is not None:
                 category = diagnostic.get("phase", stage)
                 if isinstance(exc, (RasterLimitError, RasterDecodeError, PermissionError, FileNotFoundError, MemoryError)):
@@ -257,7 +319,8 @@ def main():
 
     def open_model(_diagnostic):
         nonlocal model
-        model = LocalPixai(Path(settings["location"]), settings["prefer_cuda"], settings["thresholds"])
+        model = LocalPixai(Path(settings["location"]), settings["prefer_cuda"], settings["thresholds"],
+                           settings.get("precision", "fp32"))
         return model.describe()
 
     model = None

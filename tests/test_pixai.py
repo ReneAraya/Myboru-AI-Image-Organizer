@@ -35,6 +35,40 @@ class PixaiTests(unittest.TestCase):
         initialize(self.paths.database)
         return self.enterContext(closing(connect(self.paths.database)))
 
+    def test_mixed_precision_fallback_switches_once_and_keeps_reference(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from animelibrary.pixai_worker import LocalPixai
+
+        model = LocalPixai.__new__(LocalPixai)
+        model.precision = "fp16"
+        model.attention = SimpleNamespace(full_attention=True)
+        cache = Mock()
+        model.torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=cache))
+        modes = []
+
+        def inference(pixels, diagnostic):
+            modes.append(model.precision)
+            if model.precision == "fp16":
+                model.attention.full_attention = False
+                raise ValueError("Puntuación inválida")
+            self.assertTrue(model.attention.full_attention)
+            return [], True
+
+        model._evaluate = inference
+        diagnostic = {}
+        self.assertEqual(model._evaluate_with_fallback(object(), diagnostic), ([], True))
+        self.assertEqual(model._evaluate_with_fallback(object(), {}), ([], True))
+        self.assertEqual(modes, ["fp16", "fp32", "fp32"])
+        self.assertTrue(diagnostic["precision_fallback"])
+        self.assertIn("FP32", model.precision_notice)
+        cache.assert_called_once()
+        model._evaluate = Mock(side_effect=RuntimeError("CUDA no se pudo recuperar"))
+        with self.assertRaisesRegex(RuntimeError, "no se pudo recuperar"):
+            model._evaluate_with_fallback(object(), {})
+        model._evaluate.assert_called_once()
+        cache.assert_called_once()
+
     def test_pixai_full_attention_requires_cuda_and_retains_bounded_fallback(self):
         queries = Mock(shape=(1, 16, 5184, 64), is_cuda=True)
         queries.split.return_value = ("first", "second")

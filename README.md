@@ -149,7 +149,7 @@ Si hace falta preparar el entorno de PixAI para Windows, instala primero PyTorch
 & .\.venv\Scripts\python.exe -m pip install --no-cache-dir -e ".[pixai]"
 ~~~
 
-PixAI carga el modelo una vez por lote y procesa una imagen a la vez en un proceso local independiente. Conserva la precisión FP32, el preprocesador oficial y un presupuesto según la VRAM libre. Para imágenes de más de 32 MP, genera en memoria una versión reducida que mantiene la proporción. El catálogo asocia las etiquetas al original. Puedes pausar, cancelar y reanudar, y se reutilizan resultados cuando coinciden el archivo, el modelo y los ajustes de inferencia.
+PixAI carga el modelo una vez por lote y procesa una imagen a la vez en un proceso local independiente. Usa FP32 por defecto. En Configuración puedes elegir **FP16 mixto — Rápido (experimental)** para CUDA compatible y con margen de VRAM. Puede variar puntuaciones, orden y decisiones. Si falla FP16, PixAI reintenta una vez en FP32 y lo conserva hasta terminar esa sesión. Cambiar la preferencia mantiene los resultados vigentes. Se conservan el preprocesador oficial y el presupuesto de VRAM. Para imágenes de más de 32 MP, genera en memoria una versión reducida que mantiene la proporción. El catálogo asocia las etiquetas al original. Puedes pausar, cancelar y reanudar, y se reutilizan resultados cuando coinciden el archivo, el modelo y los ajustes de inferencia.
 
 Si aparece un error de CUDA o de memoria, elige **Solo CPU** y ejecuta **Probar una imagen…**.
 

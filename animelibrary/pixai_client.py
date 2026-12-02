@@ -24,6 +24,8 @@ class PixaiModel:
         self.diagnostics = TemporaryFile(dir=bundle.path)
         self.last_peak_vram = None
         self.last_elapsed_ms = None
+        self.last_precision = None
+        self.precision_notice = ""
         self.report_memory = False
         trace = active()
         timing = trace is not None
@@ -52,10 +54,11 @@ class PixaiModel:
             self.reader.start()
             reply = self._request({
                 "location": str(bundle.path), "prefer_cuda": options.device == "auto",
-                "thresholds": options.pixai_thresholds, "timing": timing,
+                "thresholds": options.pixai_thresholds, "precision": options.pixai_precision, "timing": timing,
             }, 180)
             self.device = reply["device"]
             self.detail = reply["detail"]
+            self.precision_notice = reply.get("precision_notice", "")
             self.report_memory = timing
             if self.metrics is not None:
                 self.metrics.configure(REVISION, options, self.device, reply.get("runtime", ""))
@@ -94,6 +97,8 @@ class PixaiModel:
         diagnostic = result.pop("diagnostic", {})
         if metrics is not None and prediction:
             metrics.record(trace.clock() - start, timing, diagnostic, failed="error" in result)
+        if prediction:
+            self.precision_notice = result.get("precision_notice", self.precision_notice)
         if "error" in result:
             if metrics is not None:
                 metrics.error(diagnostic.get("error", "unknown" if prediction else "load"))
@@ -123,9 +128,10 @@ class PixaiModel:
         return result, budget
 
     def predict(self, path: Path, indexed_signature: tuple):
-        self.last_peak_vram = self.last_elapsed_ms = None
+        self.last_peak_vram = self.last_elapsed_ms = self.last_precision = None
         reply = self._request({"path": str(path), "signature": indexed_signature}, 240, prediction=True)
         self.last_peak_vram, self.last_elapsed_ms = reply["peak"], reply["elapsed_ms"]
+        self.last_precision = reply.get("precision", "fp32")
         return [TagSuggestion(kind, name, PIXAI_SOURCE, score)
                 for kind, name, score in reply["labels"]], reply["uncertain"]
 
