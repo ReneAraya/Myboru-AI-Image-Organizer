@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 
 from .background import TaskPool, submit
 from .database import connect
-from .file_ops import MOVEMENT_LIMIT, FileOperations, FileResult, move_destination
+from .file_ops import MOVEMENT_LIMIT, FileOperations, FileProgress, FileResult, move_destination
 from .indexer import ScanControl
 from .organization import approved_targets, assign, group_reorganization_targets, series_for_image_label
 from .win_actions import require_recycle_bin
@@ -291,7 +291,7 @@ class FileActions(QObject):
     changed = Signal(object)
     recycled = Signal(object)
     idle = Signal()
-    progress = Signal(int, int)
+    progress = Signal(object)
 
     def __init__(self, window, paths, roots, allowed):
         super().__init__(window)
@@ -561,7 +561,7 @@ class FileActions(QObject):
             return
         roots = tuple(self.roots())
         self.active = True
-        self.window.banners.process("files", "Archivos", "Preparando vista previa")
+        self.window.banners.process("files", "Archivos", "Preparando vista previa", fill=True)
 
         def prepared(plan):
             self.window.banners.finish("files")
@@ -583,12 +583,15 @@ class FileActions(QObject):
         self.cancelled.clear()
         self.control = ScanControl()
         self._paused = False
-        self._movement = ("Organizar por anime" if plan.organization_root else TITLES[plan.kind], 0, len(plan.steps))
+        title = "Organizar por anime" if plan.organization_root else TITLES[plan.kind]
+        total = len(plan.steps) if plan.resume_id is None else None
+        self._movement = title, FileProgress(0, total, omitted=len(plan.steps) - plan.eligible)
         self.window.banners.resolve("files")
         self._movement_progress()
         submit(self.pool, lambda: self._work(
-            (), lambda service: service.run(plan, authorized, self.cancelled.is_set, self.progress.emit,
-                                             checkpoint=lambda: self.control.checkpoint(lambda: None))
+            (), lambda service: service.run(plan, authorized, self.cancelled.is_set,
+                                             checkpoint=lambda: self.control.checkpoint(lambda: None),
+                                             report_files=self.progress.emit)
         ), ready or self._result, failed or self._error)
 
     def _pause(self):
@@ -604,17 +607,21 @@ class FileActions(QObject):
         self.control.cancel()
         self._movement_progress()
 
-    def _show_progress(self, index, total):
+    def _show_progress(self, totals):
         if self._movement is not None:
-            self._movement = (self._movement[0], index, total)
+            self._movement = self._movement[0], totals
             self._movement_progress()
 
     def _movement_progress(self):
         if self._movement is not None and not self.closing:
-            title, index, total = self._movement
+            title, totals = self._movement
             status = "cancelling" if self.cancelled.is_set() else "paused" if self._paused else "running"
-            self.window.banners.process("files", title, "Procesando archivos", status=status,
-                                        count=index, total=total, pause=self._pause, cancel=self._cancel)
+            errors = f"{totals.errors} errores"
+            if totals.omitted:
+                errors += f" · {totals.omitted} omitidas"
+            self.window.banners.process("files", title, errors, status=status, fill=True,
+                                        count=totals.completed, total=totals.total, pause=self._pause,
+                                        cancel=self._cancel)
 
     def _result(self, result):
         self._finish_progress()
@@ -630,10 +637,12 @@ class FileActions(QObject):
         remaining = len(result.rows) - done
         if remaining or result.state == "cancelled":
             title = "Operación cancelada" if result.state == "cancelled" else "Operación de archivos parcial"
-            completed = "completada" if done == 1 else "completadas"
-            pending = "pendiente o con error" if remaining == 1 else "pendientes o con errores"
-            self.window.banners.problem("files", title, f"{done} {completed} · {remaining} {pending}.",
-                                         details=lambda: self._result_details(result))
+            errors = sum(row["state"] in ("failed", "attention") for row in result.rows)
+            self.window.banners.problem(
+                "files", title, f"{done} / {len(result.rows)} completadas · {errors} errores"
+                f" · {remaining - errors} pendientes u omitidas.",
+                details=lambda: self._result_details(result),
+            )
         else:
             images = "imagen" if done == 1 else "imágenes"
             message = (f"Imágenes restauradas {done} de {len(result.rows)}." if restored else

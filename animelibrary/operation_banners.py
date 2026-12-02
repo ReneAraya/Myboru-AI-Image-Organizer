@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-    QMenu, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QMenu, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget,
 )
 
 
@@ -39,8 +39,19 @@ class OperationBanners(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(3)
         self.process_frame = QFrame(objectName="processBanner")
-        process = QHBoxLayout(self.process_frame)
-        process.setContentsMargins(10, 4, 8, 4)
+        layers = QStackedLayout(self.process_frame)
+        layers.setContentsMargins(1, 1, 1, 1)
+        layers.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        self.background = QProgressBar(objectName="fileBannerProgress", textVisible=False,
+                                       accessibleName="Archivos completados")
+        self.background.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.background.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        layers.addWidget(self.background)
+        content = QWidget()
+        layers.addWidget(content)
+        layers.setCurrentWidget(content)
+        process = QHBoxLayout(content)
+        process.setContentsMargins(9, 3, 7, 3)
         self.process_text = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         process.addWidget(self.process_text, 1)
         self.bar = QProgressBar(accessibleName="Progreso del proceso activo")
@@ -82,16 +93,22 @@ class OperationBanners(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.hide()
 
-    def process(self, key, name, stage, *, status="running", count=None, total=None, pause=None, cancel=None):
+    def process(self, key, name, stage, *, status="running", count=None, total=None, pause=None, cancel=None,
+                fill=False):
         self.active_key, self.pause, self.cancel = key, pause, cancel
         suffix = {"paused": "En pausa", "cancelling": "Cancelando"}.get(status)
         progress = f"{count} / {total}" if total else str(count) if count is not None else ""
-        self.process_text.setText(" · ".join(part for part in (name, stage, progress, suffix) if part))
-        self.bar.setVisible(bool(total) or (status == "running" and not self.motion_reduced))
-        self.bar.setTextVisible(False)
-        self.bar.setRange(0, total or 0)
-        if total:
-            self.bar.setValue(count or 0)
+        if fill and progress:
+            progress += " completadas"
+        self.process_text.setText(" · ".join(part for part in (name, progress, stage, suffix) if part))
+        bar = self.background if fill else self.bar
+        self.background.setVisible(fill)
+        self.bar.setVisible(not fill and (bool(total) or (status == "running" and not self.motion_reduced)))
+        bar.setTextVisible(False)
+        maximum = total or (int(status != "running") if fill else 0)
+        bar.setRange(0, maximum)
+        if maximum:
+            bar.setValue(count or 0)
         self.pause_button.setText("Reanudar" if status == "paused" else "Pausar")
         self.pause_button.setVisible(pause is not None and status != "cancelling")
         self.cancel_button.setVisible(cancel is not None and status != "cancelling")

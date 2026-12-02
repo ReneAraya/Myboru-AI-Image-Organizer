@@ -19,7 +19,7 @@ from PySide6.QtGui import QContextMenuEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QTableView, QWidget,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QTableView, QWidget,
 )
 
 from animelibrary import locations as storage
@@ -35,6 +35,7 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
+from animelibrary.operation_banners import OperationBanners
 from animelibrary.organization_ui import DescriptiveTagDialog, OrganizationActions
 from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
@@ -2387,6 +2388,38 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(dialog.destination(), folders[0])
         self.assertEqual(paths.load_manual_destinations(), recent)
+
+    def test_file_banner_fills_the_background_and_switches_progress_states(self):
+        window = QMainWindow()
+        self.addCleanup(window.close)
+        banner = OperationBanners(window)
+        window.setCentralWidget(banner)
+        window.resize(720, 100)
+        window.show()
+        banner.process("files", "Archivos", "Preparando vista previa", fill=True)
+        self.app.processEvents()
+        self.assertTrue(banner.background.isVisible())
+        self.assertEqual(banner.background.maximum(), 0)
+        self.assertFalse(banner.bar.isVisible())
+
+        banner.process("files", "Mover imágenes", "1 error", count=2, total=4, fill=True, pause=lambda: None)
+        self.app.processEvents()
+        self.assertEqual((banner.background.value(), banner.background.maximum()), (2, 4))
+        self.assertIn("2 / 4 completadas", banner.process_text.text())
+        self.assertIn("1 error", banner.process_text.text())
+        frame = banner.process_frame.grab().toImage()
+        self.assertEqual(frame.pixelColor(frame.width() // 4, 4).name(), "#3c2d5f")
+        self.assertEqual(frame.pixelColor(frame.width() * 3 // 4, 4).name(), "#181e2d")
+
+        banner.process("files", "Mover imágenes", "1 error", count=2, total=4, fill=True, status="paused",
+                       pause=lambda: None)
+        self.assertEqual(banner.pause_button.text(), "Reanudar")
+        self.assertIn("En pausa", banner.process_text.text())
+        banner.process("files", "Mover imágenes", "1 error", count=2, total=4, fill=True, status="cancelling")
+        self.assertIn("Cancelando", banner.process_text.text())
+        self.assertEqual(banner.background.value(), 2)
+        banner.finish("files")
+        self.assertFalse(banner.process_frame.isVisible())
 
     def test_manual_move_confirms_once_and_remembers_valid_destination(self):
         for name, color in (("a.png", "red"), ("b.png", "blue")):

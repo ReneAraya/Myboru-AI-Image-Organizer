@@ -56,6 +56,14 @@ class FilePlan:
 
 
 @dataclass(frozen=True, slots=True)
+class FileProgress:
+    completed: int
+    total: int | None
+    errors: int = 0
+    omitted: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class FileResult:
     operation_id: int
     state: str
@@ -376,7 +384,7 @@ class FileOperations:
                 raise FileExistsError("El catálogo conserva otra imagen en esa ruta de destino.")
 
     def run(self, plan: FilePlan, outside_confirmed: bool, cancelled, progress=lambda *_: None,
-            *, checkpoint=lambda: None) -> FileResult:
+            *, checkpoint=lambda: None, report_files=None) -> FileResult:
         if plan.kind == "move" and plan.resume_id is None and len(plan.steps) > MOVEMENT_LIMIT:
             raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
         if plan.outside and not outside_confirmed:
@@ -404,8 +412,20 @@ class FileOperations:
             organization_root(plan.organization_root, self.excluded)
         job = self._start(plan)
 
+        states = Counter()
+
+        def report():
+            report_files(FileProgress(states["complete"], total, states["failed"] + states["attention"],
+                                      states["skipped"]))
+
         status = "complete"
         try:
+            if report_files is not None:
+                states.update(dict(self.conn.execute(
+                    "SELECT state,count(*) FROM file_operation_items WHERE operation_id=? GROUP BY state", (job,),
+                )))
+                total = states.total()
+                report()
             for index, step in enumerate(plan.steps, 1):
                 if cancelled():
                     status = "cancelled"
@@ -416,6 +436,13 @@ class FileOperations:
                         self._restore(job, step)
                     else:
                         self._perform(job, step, plan.organization_root)
+                    if report_files is not None:
+                        state = self.conn.execute(
+                            "SELECT state FROM file_operation_items WHERE operation_id=? AND image_id=?",
+                            (job, step.image_id),
+                        ).fetchone()[0]
+                        states[state] += 1
+                        report()
                 progress(index, len(plan.steps))
         except ScanCancelled:
             status = "cancelled"

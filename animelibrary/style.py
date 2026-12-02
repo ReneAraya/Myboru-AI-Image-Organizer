@@ -95,6 +95,8 @@ QProgressBar {
 }
 QProgressBar::chunk { background: #7a58cc; border-radius: 4px; }
 QProgressBar#taggingProgress::chunk { background: #6544b8; }
+QProgressBar#fileBannerProgress { background: transparent; border: none; }
+QProgressBar#fileBannerProgress::chunk { background: #3c2d5f; border-radius: 5px; }
 QScrollArea#imageLabelBar QScrollBar:horizontal { height: 10px; background: #141924; margin: 0px; }
 QScrollArea#imageLabelBar QScrollBar::handle:horizontal { background: #4a5570; border-radius: 4px; min-width: 24px; }
 QScrollArea#imageLabelBar QScrollBar::add-line:horizontal, QScrollArea#imageLabelBar QScrollBar::sub-line:horizontal { width: 0px; }

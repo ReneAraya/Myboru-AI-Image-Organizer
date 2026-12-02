@@ -11,7 +11,7 @@ from PIL import Image
 
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
-from animelibrary.file_ops import FileOperations
+from animelibrary.file_ops import FileOperations, FileProgress
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.tag_store import AI_SOURCE, edit_label, labels_for, resolve_tag
 from animelibrary.win_actions import rename_unique
@@ -94,6 +94,27 @@ class FileOperationTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         with self.assertRaisesRegex(ValueError, "No hay"):
             self.files.plan_undo()
+
+    def test_movement_reports_committed_files_errors_and_cancellation(self):
+        names = ("a.png", "b.png", "c.png", "d.png")
+        for name in names:
+            self.image(name)
+        indexed = self.index()
+        ids = [indexed[name]["id"] for name in names]
+        plan = self.files.plan("move", ids, self.target)
+        blocker = self.image("a.png", "gold", self.target)
+        contents = blocker.read_bytes()
+        reports = []
+        result = self.files.run(plan, True, lambda: bool(reports and reports[-1].completed),
+                                report_files=reports.append)
+        self.assertEqual(reports, [FileProgress(0, 4), FileProgress(0, 4, 1), FileProgress(1, 4, 1)])
+        self.assertEqual(result.state, "cancelled")
+        self.assertEqual(blocker.read_bytes(), contents)
+        self.assertTrue((self.target / "b.png").exists())
+        self.assertTrue((self.source / "d.png").exists())
+        restored = self.files.run(self.files.plan_undo(), False, lambda: False)
+        self.assertEqual(restored.rows[0]["state"], "complete")
+        self.assertTrue((self.source / "b.png").exists())
 
     def test_collision_after_preview_and_cancel_preserve_unprocessed_files(self):
         names = ("a.png", "b.png", "c.png")
