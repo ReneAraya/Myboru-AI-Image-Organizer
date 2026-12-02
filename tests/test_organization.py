@@ -199,6 +199,102 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual({label.name for label in labels_for(self.conn, unknown.id)}, {"sousou_no_frieren", "blue_eyes"})
         self.assertEqual(self.conn.execute("SELECT count(*) FROM pixai_inference").fetchone()[0], original_inference)
 
+    def franchise_fixture(self):
+        # Same inputs can also be evaluated against the previous proposal SQL.
+        samples = {
+            "shippuden": ((("naruto", .94), ("naruto_shippuuden", .89)), (), False, False),
+            "boruto": ((("naruto", .93), ("boruto_(series)", .82)), (), False, False),
+            "dragon-ball": ((("dragon_ball", .94), ("dragon_ball_z", .89), ("dragon_ball_super", .77)), (), False, False),
+            "dominant": ((("naruto_(series)", .96),), (("uzumaki_naruto", .93), ("uchiha_sasuke", .91),
+                         ("son_goku", .95), ("monkey_d._luffy", .94)), True, False),
+            "tie": ((("naruto", .91), ("dragon_ball_z", .90)), (("uzumaki_naruto", .96), ("son_goku", .95)), True, False),
+            "related-character": ((("naruto_(classic)", .92), ("boruto:_naruto_next_generations", .83)),
+                                  (("uzumaki_boruto", .92),), False, False),
+            "unknown-relation": ((("ejemplo", .91), ("ejemplo_returns", .90)), (), False, False),
+            "manual": ((("naruto", .96), ("boruto", .82)), (), False, False),
+            "organized": ((("dragon_ball_super", .93),), (), False, False),
+            "uncertain": ((("naruto_(series)", .97), ("boruto", .86)), (), False, True),
+            "isolated": ((("naruto", .99),), (("son_goku", .94), ("monkey_d._luffy", .92)), False, False),
+            "approved": ((("boruto_(series)", .94),), (), False, False),
+        }
+        storage.configure(self.conn, "source", self.source, self.paths.data)
+        self.target.mkdir(exist_ok=True)
+        storage.configure(self.conn, "destination", self.target, self.paths.data)
+        files = {name: self.image(self.target if name == "organized" else self.source, f"{name}.png", (index, 0, 0))
+                 for index, name in enumerate(samples)}
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run((self.source, self.target))
+        rows = {row["name"].removesuffix(".png"): row for row in self.conn.execute("SELECT * FROM images")}
+        set_image_type(self.conn, tuple(row["id"] for row in rows.values()), DIGITAL_ART)
+        for name, (works, characters, crossover, uncertain) in samples.items():
+            row = rows[name]
+            self.predict(row, works, uncertain=uncertain)
+            with self.conn:
+                for character, confidence in characters:
+                    tag = ensure_tag(self.conn, "character", character)
+                    self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (row["id"], tag, PIXAI_SOURCE, confidence))
+                if crossover:
+                    tag = ensure_tag(self.conn, "visual", "crossover")
+                    self.conn.execute("INSERT INTO image_tags VALUES (?,?,?,.98)", (row["id"], tag, PIXAI_SOURCE))
+        with self.conn:
+            corrected = ensure_tag(self.conn, "anime", "dragon_ball")
+            manual = rows["manual"]
+            self.conn.execute("INSERT INTO image_tags VALUES (?,?,'manual',NULL)", (manual["id"], corrected))
+            self.conn.execute("INSERT INTO organization_assignments VALUES (?,?,?)",
+                              (manual["id"], manual["sha256"], corrected))
+            for name, tag, approved in (("organized", "dragon_ball_z", 0), ("approved", "boruto_(series)", 1)):
+                row = rows[name]
+                tag_id = ensure_tag(self.conn, "anime", tag)
+                self.conn.execute("INSERT INTO organization_review VALUES (?,?,0,?,'[]',0,?,0)",
+                                  (row["id"], row["sha256"], tag_id, approved))
+        return rows, files
+
+    def test_franchises_reduce_redundant_confirmations_and_preserve_artifacts(self):
+        rows, files = self.franchise_fixture()
+        original = {name: path.read_bytes() for name, path in files.items()}
+        labels = tuple(map(tuple, self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3")))
+        protected = tuple(map(tuple, self.conn.execute(
+            "SELECT * FROM organization_review WHERE image_id IN (?,?) ORDER BY image_id",
+            (rows["organized"]["id"], rows["approved"]["id"]),
+        )))
+        org.analyze(self.conn)
+        proposals = self.proposals()
+        for name in ("shippuden", "boruto", "dominant", "related-character"):
+            proposal = proposals[f"{name}.png"]
+            self.assertEqual((proposal.state, proposal.anime.name), (org.IDENTIFIED, "Naruto"))
+        for name in ("dragon-ball", "manual"):
+            proposal = proposals[f"{name}.png"]
+            self.assertEqual((proposal.state, proposal.anime.name), (org.IDENTIFIED, "Dragon Ball"))
+        for name in ("tie", "unknown-relation", "uncertain", "isolated"):
+            self.assertEqual(proposals[f"{name}.png"].state, org.REVIEW)
+        dominant = proposals["dominant.png"]
+        self.assertTrue(dominant.crossover)
+        self.assertEqual({item.name for item in dominant.candidates}, {"Naruto", "Dragon Ball", "One Piece"})
+        self.assertEqual([section.name for section in org.search_series(self.conn, "boruto", exact=True, tagged=True)],
+                         ["Naruto"])
+        self.assertIn(rows["boruto"]["id"], org.filtered_ids(self.conn, active_tag=dominant.anime.id))
+        self.assertEqual(tuple(map(tuple, self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3"))), labels)
+        self.assertEqual(tuple(map(tuple, self.conn.execute(
+            "SELECT * FROM organization_review WHERE image_id IN (?,?) ORDER BY image_id",
+            (rows["organized"]["id"], rows["approved"]["id"]),
+        ))), protected)
+        self.assertEqual({name: path.read_bytes() for name, path in files.items()}, original)
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_franchise_configuration_is_explicit_and_rejects_chains(self):
+        org.save_franchise_relation(self.conn, "anime", "Obra local A", "Franquicia local")
+        org.save_franchise_relation(self.conn, "character", "Personaje local", "Franquicia local")
+        with self.assertRaisesRegex(ValueError, "ya pertenece"):
+            org.save_franchise_relation(self.conn, "anime", "Obra local A", "Otra franquicia")
+        with self.assertRaisesRegex(ValueError, "principal"):
+            org.save_franchise_relation(self.conn, "anime", "Otra obra", "Obra local A")
+        with self.assertRaisesRegex(ValueError, "principal"):
+            org.save_franchise_relation(self.conn, "anime", "Franquicia local", "Otra franquicia")
+        links = org.franchise_relations(self.conn, "franquicia local")
+        self.assertEqual(len(links), 2)
+        work = next(row for row in links if row["kind"] == "anime")
+        org.remove_franchise_relation(self.conn, work["member_id"], work["franchise_id"])
+        self.assertEqual(len(org.franchise_relations(self.conn, "franquicia local")), 1)
+
     def test_incremental_proposals_keep_decisions_and_rollback_with_labels(self):
         paths = [self.image(self.source, f"{number}.png", (number, 20, 0)) for number in range(5)]
         indexed = self.index()

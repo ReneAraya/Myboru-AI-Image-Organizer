@@ -35,6 +35,7 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
+from animelibrary.groups_ui import FranchiseDialog
 from animelibrary.operation_banners import OperationBanners
 from animelibrary.organization_ui import DescriptiveTagDialog, OrganizationActions
 from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
@@ -1058,7 +1059,8 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(pane.select_filter.checkState(), Qt.CheckState.PartiallyChecked)
         self.assertEqual(pane.selection_count.text(), "1 seleccionada")
         pane.select_filter.click()
-        self.wait_for(lambda: pane.select_filter.checkState() == Qt.CheckState.Checked, "No se restauró la selección")
+        self.wait_for(lambda: select_ready() and pane.select_filter.checkState() == Qt.CheckState.Checked,
+                      "No se restauró la selección")
         pane.select_filter.click()
         self.assertFalse(pane.grid.selected)
 
@@ -2037,6 +2039,27 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual([button.text() for button in pager._numbers if button.isVisible()], ["12"])
         self.assertTrue(all(control.isVisible() and control.isEnabled() for control in ends))
+
+    def test_franchise_dialog_saves_and_removes_explicit_links(self):
+        dialog = FranchiseDialog(self.paths.database, None)
+        self.addCleanup(dialog.close)
+        original = dialog.relations.count()
+        self.assertGreater(original, 0)
+        dialog.member.setText("obra_sintetica")
+        dialog.franchise.setText("franquicia_sintetica")
+        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+        buttons["Guardar relación"].click()
+        self.assertTrue(dialog.changed)
+        self.assertEqual(dialog.relations.count(), original + 1)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica")[0]["member"], "obra_sintetica")
+        item = next(dialog.relations.item(index) for index in range(dialog.relations.count())
+                    if "obra_sintetica" in dialog.relations.item(index).text())
+        dialog.relations.setCurrentItem(item)
+        buttons["Quitar relación seleccionada"].click()
+        self.assertEqual(dialog.relations.count(), original)
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica"), [])
 
     def test_organization_toolbar_fits_controls_and_reuses_overflow_menus(self):
         toolbar = OrganizationActions()

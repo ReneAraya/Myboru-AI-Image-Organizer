@@ -15,7 +15,7 @@ from . import organization as org
 from .background import TaskPool, submit
 from .database import connect
 from .face_review_ui import PersonFilter
-from .groups_ui import GroupsDialog
+from .groups_ui import FranchiseDialog, GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .profiles import PROFILES
 from .library_widgets import ImageLabelBar, PageNavigator, TileGrid, grid_footer
@@ -591,6 +591,9 @@ class OrganizationPane(QWidget):
         actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
         actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
         actions.addAction("Agrupar series…", self._groups).setToolTip("Asocia varias series a una carpeta física compartida.")
+        actions.addAction("Relaciones de franquicias…", self._franchises).setToolTip(
+            "Configura las obras y los personajes que pertenecen a una franquicia principal."
+        )
         actions.addAction("Umbrales de identificación…", self._edit_thresholds).setToolTip("Ajusta la confianza mínima para las propuestas y candidatas.")
         self._anime_actions = actions.actions()
         actions.addAction("Historial de movimientos…", self.actions.history).setToolTip("Consulta las operaciones registradas y el resultado de cada archivo.")
@@ -1213,6 +1216,19 @@ class OrganizationPane(QWidget):
 
     def _manage(self):
         if self._choose(manage=True):
+            self._analyze()
+
+    def _franchises(self):
+        if self.writing or not self.can_edit():
+            self._error("Espera a que termine la operación activa.")
+            return
+        try:
+            dialog = FranchiseDialog(self.paths.database, self)
+        except (OSError, SqlError, ValueError) as error:
+            self._error(str(error))
+            return
+        dialog.exec()
+        if dialog.changed:
             self._analyze()
 
     def _groups(self):

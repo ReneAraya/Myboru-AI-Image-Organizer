@@ -1,8 +1,9 @@
 from contextlib import closing
+from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import Qt, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QAbstractItemView, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout,
 )
 
@@ -11,6 +12,71 @@ from .database import connect
 
 
 USER = Qt.ItemDataRole.UserRole
+
+
+class FranchiseDialog(QDialog):
+    def __init__(self, database, parent):
+        super().__init__(parent)
+        self.database, self.changed = database, False
+        self.setWindowTitle("Relaciones de franquicias")
+        self.resize(620, 420)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.kind = QComboBox()
+        self.kind.addItem("Obra, secuela o derivada", "anime")
+        self.kind.addItem("Personaje", "character")
+        self.member = QLineEdit(maxLength=240)
+        self.franchise = QLineEdit(maxLength=240)
+        form.addRow("Tipo de relación", self.kind)
+        form.addRow("Etiqueta de obra o personaje", self.member)
+        form.addRow("Franquicia principal", self.franchise)
+        layout.addLayout(form)
+        add = QPushButton("Guardar relación", clicked=self._save)
+        layout.addWidget(add)
+        self.relations = QListWidget()
+        layout.addWidget(self.relations, 1)
+        remove = QPushButton("Quitar relación seleccionada", clicked=self._remove)
+        remove.setEnabled(False)
+        self.relations.currentItemChanged.connect(lambda item, _: remove.setEnabled(item is not None))
+        layout.addWidget(remove)
+        self.notice = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        layout.addWidget(self.notice)
+        closer = QPushButton("Cerrar", clicked=self.accept)
+        layout.addWidget(closer, alignment=Qt.AlignmentFlag.AlignRight)
+        self._refresh()
+
+    def _refresh(self):
+        self.relations.clear()
+        with closing(connect(self.database)) as conn:
+            rows = org.franchise_relations(conn)
+        for row in rows:
+            kind = "Obra" if row["kind"] == "anime" else "Personaje"
+            item = QListWidgetItem(f"{kind} · {row['member']} → {org.anime_name(row['franchise'])}")
+            item.setData(USER, (row["member_id"], row["franchise_id"]))
+            self.relations.addItem(item)
+
+    def _save(self):
+        try:
+            with closing(connect(self.database)) as conn:
+                org.save_franchise_relation(conn, self.kind.currentData(), self.member.text(), self.franchise.text())
+            self.changed = True
+            self._refresh()
+            self.notice.setText("Relación guardada.")
+        except (OSError, SqlError, ValueError) as error:
+            self.notice.setText(str(error))
+
+    def _remove(self):
+        item = self.relations.currentItem()
+        if item is None:
+            return
+        try:
+            with closing(connect(self.database)) as conn:
+                org.remove_franchise_relation(conn, *item.data(USER))
+            self.changed = True
+            self._refresh()
+            self.notice.setText("Relación retirada.")
+        except (OSError, SqlError, ValueError) as error:
+            self.notice.setText(str(error))
 
 
 class GroupsDialog(QDialog):

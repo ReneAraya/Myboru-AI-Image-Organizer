@@ -141,8 +141,9 @@ def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
     key = normalized_tag(text)
     last = key + chr(0x10FFFF)
     where = "name_key = :key" if exact else "name_key >= :key AND name_key < :last"
+    target = "m.franchise_id" if tagged else "coalesce(alias.tag_id,m.canonical_id)"
     used = f"""WHERE t.id IN (
-        SELECT m.canonical_id FROM organization_anime_map m
+        SELECT m.franchise_id FROM organization_franchise_map m
         WHERE EXISTS (
             SELECT 1 FROM visible_tags v WHERE v.tag_id=m.source_id AND {ANIME_TAG_SOURCES}
         )
@@ -154,9 +155,9 @@ def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
             UNION
             SELECT tag_id, name_key FROM anime_aliases WHERE {where}
         ), resolved AS (
-            SELECT DISTINCT COALESCE(alias.tag_id, m.canonical_id) AS id FROM matches n
-            JOIN organization_anime_map m ON m.source_id=n.tag_id
+            SELECT DISTINCT {target} AS id FROM matches n
             LEFT JOIN anime_aliases alias ON alias.name_key=n.name_key
+            JOIN organization_franchise_map m ON m.source_id=coalesce(alias.tag_id,n.tag_id)
         )
         SELECT t.id,t.name,f.folder FROM resolved JOIN tags t USING(id)
         LEFT JOIN effective_anime_folders f ON f.tag_id=t.id {used} ORDER BY t.name LIMIT :limit""",
@@ -224,6 +225,45 @@ def candidate_series(conn, key):
     return matches[0] if len(matches) == 1 else None
 
 
+def franchise_relations(conn, franchise=""):
+    return conn.execute(
+        """SELECT r.member_id,r.franchise_id,r.kind,m.name AS member,f.name AS franchise
+           FROM organization_franchise_links r JOIN tags m ON m.id=r.member_id JOIN tags f ON f.id=r.franchise_id
+           WHERE instr(f.name,?) > 0 ORDER BY f.name,r.kind,m.name""",
+        (normalized_tag(franchise),),
+    ).fetchall()
+
+
+def save_franchise_relation(conn, kind, member, franchise):
+    if kind not in ("anime", "character"):
+        raise ValueError("Elige una obra o un personaje.")
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        member_id = ensure_tag(conn, kind, member)
+        franchise_id = ensure_tag(conn, "anime", franchise)
+        if member_id == franchise_id:
+            raise ValueError("Una obra no puede pertenecer a sí misma.")
+        if conn.execute("""SELECT 1 FROM organization_franchise_links
+                           WHERE kind='anime' AND member_id=?""", (franchise_id,)).fetchone():
+            raise ValueError("El destino debe ser la franquicia principal de la obra.")
+        if kind == "anime":
+            if conn.execute("SELECT 1 FROM organization_franchise_links WHERE franchise_id=?",
+                            (member_id,)).fetchone():
+                raise ValueError("Una franquicia principal con relaciones no puede agregarse como obra.")
+            linked = conn.execute("SELECT franchise_id FROM organization_franchise_links WHERE member_id=?",
+                                  (member_id,)).fetchone()
+            if linked is not None and linked[0] != franchise_id:
+                raise ValueError("La obra ya pertenece a una franquicia. Quita primero esa relación.")
+        conn.execute("INSERT OR IGNORE INTO organization_franchise_links VALUES (?,?,?)",
+                     (member_id, franchise_id, kind))
+
+
+def remove_franchise_relation(conn, member_id, franchise_id):
+    with conn:
+        conn.execute("DELETE FROM organization_franchise_links WHERE member_id=? AND franchise_id=?",
+                     (member_id, franchise_id))
+
+
 def group_list(conn):
     return conn.execute("SELECT id,folder FROM anime_groups ORDER BY folder_key").fetchall()
 
@@ -275,7 +315,7 @@ ANALYZE = """
 WITH targets AS {scope_hint} (
     SELECT id,sha256 FROM images WHERE present=1 AND sha256 IS NOT NULL {target_filter}
 ), aliases AS {alias_hint} (
-    SELECT source_id,canonical_id FROM organization_anime_map
+    SELECT source_id,canonical_id,franchise_id FROM organization_franchise_map
 ), current_models AS {scope_hint} (
     SELECT i.id, :pixai AS source, p.uncertain FROM targets i {scope_join} pixai_inference p
         ON p.image_id=i.id AND p.digest=i.sha256 AND p.state='done'
@@ -283,7 +323,8 @@ WITH targets AS {scope_hint} (
     SELECT i.id, :wd, w.uncertain FROM targets i {scope_join} tag_inference w
         ON w.image_id=i.id AND w.digest=i.sha256 AND w.state='done'
 ), raw AS {scope_hint} (
-    SELECT v.image_id, m.canonical_id AS tag_id, v.source, v.confidence
+    SELECT v.image_id, CASE WHEN v.source='manual' THEN m.canonical_id ELSE m.franchise_id END AS tag_id,
+           v.source, v.confidence
     FROM targets i {scope_join} visible_tags v {scope_join} aliases m
     WHERE v.image_id=i.id AND m.source_id=v.tag_id
         AND ((v.source='manual' AND NOT EXISTS (
@@ -296,17 +337,46 @@ WITH targets AS {scope_hint} (
     SELECT image_id, coalesce(max(CASE WHEN source=:pixai THEN source END),
                              max(CASE WHEN source=:wd THEN source END)) AS source
     FROM raw GROUP BY image_id
-), relevant AS (
+), works AS (
     SELECT r.image_id, r.tag_id, max(r.source='manual') AS manual,
         max(CASE WHEN r.source!='manual' THEN r.confidence END) AS score
     FROM raw r JOIN chosen c ON c.image_id=r.image_id
     WHERE r.source='manual' OR r.source=c.source
     GROUP BY r.image_id,r.tag_id
+), character_evidence AS (
+    SELECT v.image_id, link.franchise_id AS tag_id, max(v.confidence) AS character_score,
+           count(DISTINCT CASE WHEN v.confidence>=:confidence THEN v.tag_id END) AS strong_characters
+    FROM targets i {scope_join} visible_tags v ON v.image_id=i.id
+    {scope_join} organization_franchise_links link ON link.member_id=v.tag_id AND link.kind='character'
+    LEFT JOIN chosen c ON c.image_id=i.id
+    WHERE v.confidence BETWEEN :candidate AND 1 AND v.confidence>0
+      AND v.source=coalesce(c.source, (SELECT m.source FROM current_models m WHERE m.id=i.id
+                                       ORDER BY (m.source=:pixai) DESC LIMIT 1))
+      AND EXISTS (SELECT 1 FROM current_models m WHERE m.id=i.id AND m.source=v.source)
+      AND NOT EXISTS (SELECT 1 FROM organization_franchise_links rival
+                      WHERE rival.member_id=v.tag_id AND rival.franchise_id!=link.franchise_id)
+    GROUP BY v.image_id,link.franchise_id
+), participants AS (
+    SELECT image_id,tag_id FROM works UNION SELECT image_id,tag_id FROM character_evidence
+), relevant AS (
+    SELECT p.image_id,p.tag_id,coalesce(w.manual,0) AS manual,w.score,
+           c.character_score,coalesce(c.strong_characters,0) AS strong_characters
+    FROM participants p
+    LEFT JOIN works w ON w.image_id=p.image_id AND w.tag_id=p.tag_id
+    LEFT JOIN character_evidence c ON c.image_id=p.image_id AND c.tag_id=p.tag_id
+), predominant AS (
+    SELECT primary_work.image_id,primary_work.tag_id
+    FROM relevant primary_work
+    WHERE primary_work.score>=:confidence AND primary_work.strong_characters>0
+      AND NOT EXISTS (
+          SELECT 1 FROM relevant rival WHERE rival.image_id=primary_work.image_id AND rival.tag_id!=primary_work.tag_id
+          AND (rival.score IS NOT NULL OR rival.strong_characters>=primary_work.strong_characters)
+      )
 ), evidence AS (
     SELECT r.image_id, sum(manual) AS confirmed, count(*) AS alternatives,
         max(CASE WHEN manual THEN tag_id END) AS confirmed_tag,
         max(tag_id) AS sole_tag, max(score) AS best,
-        json_group_array(json_array(t.name,score,manual) ORDER BY r.tag_id) AS candidates
+        json_group_array(json_array(t.name,coalesce(score,character_score),manual) ORDER BY r.tag_id) AS candidates
     FROM relevant r JOIN tags t ON t.id=r.tag_id GROUP BY r.image_id
 ), crossovers AS (
     SELECT DISTINCT v.image_id FROM targets i
@@ -322,15 +392,18 @@ WITH targets AS {scope_hint} (
 INSERT INTO organization_review(image_id,digest,state,tag_id,candidates,crossover)
 SELECT i.id,i.sha256,
     CASE WHEN a.tag_id IS NOT NULL OR e.confirmed=1 THEN 0
-         WHEN e.confirmed>1 OR e.alternatives>1 OR x.image_id IS NOT NULL THEN 1
-         WHEN e.alternatives IS NULL THEN 2
-         WHEN e.best>=:confidence AND coalesce(model.uncertain,0)=0 THEN 0
+         WHEN e.confirmed>1 THEN 1
+         WHEN e.alternatives IS NULL THEN CASE WHEN x.image_id IS NOT NULL THEN 1 ELSE 2 END
+         WHEN coalesce(model.uncertain,0)=0 AND (
+             (e.alternatives=1 AND e.best>=:confidence AND x.image_id IS NULL)
+             OR (e.alternatives>1 AND p.tag_id IS NOT NULL)
+         ) THEN 0
          ELSE 1 END,
-    CASE WHEN a.tag_id IS NOT NULL THEN coalesce(
-             (SELECT canonical_id FROM aliases WHERE source_id=a.tag_id), a.tag_id)
+    CASE WHEN a.tag_id IS NOT NULL THEN a.tag_id
          WHEN e.confirmed=1 THEN e.confirmed_tag
-         WHEN e.alternatives=1 THEN e.sole_tag END,
-    coalesce(e.candidates,'[]'), x.image_id IS NOT NULL
+         WHEN e.alternatives=1 THEN e.sole_tag
+         WHEN coalesce(model.uncertain,0)=0 THEN p.tag_id END,
+    coalesce(e.candidates,'[]'), (x.image_id IS NOT NULL OR coalesce(e.alternatives,0)>1)
 FROM targets i
 LEFT JOIN evidence e ON e.image_id=i.id
 LEFT JOIN chosen c ON c.image_id=i.id
@@ -338,6 +411,7 @@ LEFT JOIN organization_assignments a ON a.image_id=i.id AND a.digest=i.sha256
     AND EXISTS (SELECT 1 FROM visible_tags v WHERE v.image_id=a.image_id
                 AND v.tag_id=a.tag_id AND v.source='manual')
 LEFT JOIN crossovers x ON x.image_id=i.id
+LEFT JOIN predominant p ON p.image_id=i.id
 LEFT JOIN current_models model ON model.id=i.id AND model.source=c.source
 WHERE 1
 ON CONFLICT(image_id) DO UPDATE SET
@@ -351,12 +425,25 @@ ON CONFLICT(image_id) DO UPDATE SET
                   THEN organization_review.approved ELSE 0 END,
     excluded=CASE WHEN organization_review.digest=excluded.digest
                   THEN organization_review.excluded ELSE 0 END
-WHERE organization_review.digest IS NOT excluded.digest
-   OR organization_review.state IS NOT excluded.state
-   OR organization_review.tag_id IS NOT excluded.tag_id
-   OR organization_review.candidates IS NOT excluded.candidates
-   OR organization_review.crossover IS NOT excluded.crossover
-   OR (organization_review.approved=1 AND excluded.state!=0)
+WHERE organization_review.digest IS NOT excluded.digest OR (
+    NOT EXISTS (
+        SELECT 1 FROM images organized LEFT JOIN locations l ON l.id=organized.location_id
+        WHERE organized.id=excluded.image_id AND (l.role='destination' OR EXISTS (
+            SELECT 1 FROM file_operation_items item JOIN organization_jobs job ON job.operation_id=item.operation_id
+            WHERE item.image_id=organized.id AND item.digest=organized.sha256
+              AND item.state='complete' AND item.destination=organized.path
+        ))
+    )
+    AND (organization_review.approved=0 OR EXISTS (
+        SELECT 1 FROM visible_tags v JOIN tags t ON t.id=v.tag_id
+        WHERE v.image_id=excluded.image_id AND v.source='manual' AND t.kind='anime'
+    ))
+    AND (organization_review.state IS NOT excluded.state
+         OR organization_review.tag_id IS NOT excluded.tag_id
+         OR organization_review.candidates IS NOT excluded.candidates
+         OR organization_review.crossover IS NOT excluded.crossover
+         OR (organization_review.approved=1 AND excluded.state!=0))
+)
 """
 
 
@@ -480,7 +567,7 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
         # Bulk queries start from the tag index. A single viewer step can probe by image.
         sightings = f"""SELECT v.image_id FROM visible_tags v
             WHERE {ANIME_TAG_SOURCES} AND v.tag_id IN (
-                SELECT source_id FROM organization_anime_map WHERE canonical_id=?
+                SELECT source_id FROM organization_franchise_map WHERE franchise_id=? OR canonical_id=?
             )
             AND (v.source != 'manual' OR NOT EXISTS (
                 SELECT 1 FROM organization_assignments old JOIN images tagged ON tagged.id=old.image_id
@@ -490,7 +577,7 @@ def _filters(state, location="source", *, active_tag=None, content_tag=None, nav
             where += f" AND EXISTS ({sightings} AND v.image_id=i.id)"
         else:
             where += f" AND i.id IN ({sightings})"
-        args = (*args, active_tag)
+        args = (*args, active_tag, active_tag)
     if content_tag is not None:
         labels = """SELECT v.image_id FROM tag_names n JOIN visible_tags v ON v.tag_id=n.tag_id
                     WHERE n.name_key=?"""
@@ -693,10 +780,11 @@ def _ensure_review(conn, entry):
 
 def series_for_image_label(conn, entry, tag_id):
     row = conn.execute(
-        f"""SELECT m.canonical_id FROM organization_anime_map m
-            JOIN visible_tags v ON v.tag_id=m.source_id
+        f"""SELECT CASE WHEN v.source='manual' THEN m.canonical_id ELSE m.franchise_id END
+            FROM organization_franchise_map m JOIN visible_tags v ON v.tag_id=m.source_id
             JOIN images i ON i.id=v.image_id AND i.sha256=?
-            WHERE m.source_id=? AND v.image_id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}""",
+            WHERE m.source_id=? AND v.image_id=? AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE}
+            ORDER BY (v.source='manual') DESC,(v.source='{PIXAI_SOURCE}') DESC LIMIT 1""",
         (entry.digest, tag_id, entry.id, *SOURCE_ARGS),
     ).fetchone()
     if row is None:
