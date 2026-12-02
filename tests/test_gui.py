@@ -2212,6 +2212,37 @@ class GuiTests(unittest.TestCase):
             self.wait_for(lambda: organizer.stack.currentIndex() == 0 and grid.count() == 1, organizer.summary.text)
             self.assertEqual(set(grid.selected), set())
 
+    def test_recent_destinations_persist_and_allow_replacing_disconnected_path(self):
+        from animelibrary.file_ui import DestinationDialog
+
+        folders = tuple(self.paths.project_root / f"Destino {index}" for index in range(6))
+        self.paths.move_settings.write_text(json.dumps(str(folders[0])), encoding="utf-8")
+        self.assertEqual(self.paths.load_manual_destinations(), folders[:1])
+        for folder in folders:
+            folder.mkdir()
+            self.paths.save_manual_destination(folder)
+        self.paths.save_manual_destination(folders[2])
+        recent = (folders[2], folders[5], folders[4], folders[3], folders[1])
+        paths = AppPaths(self.paths.project_root)
+        self.assertEqual(paths.load_manual_destinations(), recent)
+        folders[2].rmdir()
+        dialog = DestinationDialog(None, folders[5], paths.load_manual_destinations(), paths.data)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(tuple(dialog.recent.itemText(i) for i in range(dialog.recent.count())),
+                         tuple(map(str, recent)))
+        dialog.recent.setCurrentIndex(0)
+        with patch("animelibrary.file_ui.QMessageBox.warning") as warned:
+            dialog.accept()
+            warned.assert_called_once()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+        with patch("animelibrary.file_ui.QFileDialog.getExistingDirectory", return_value=str(folders[0])) as browse:
+            dialog._browse()
+            self.assertEqual(browse.call_args.args[2], str(folders[5]))
+        dialog.accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.destination(), folders[0])
+        self.assertEqual(paths.load_manual_destinations(), recent)
+
     def test_manual_move_confirms_once_and_remembers_valid_destination(self):
         for name, color in (("a.png", "red"), ("b.png", "blue")):
             with Image.new("RGB", (14, 14), color) as frame:

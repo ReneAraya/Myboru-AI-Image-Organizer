@@ -1,11 +1,12 @@
 from contextlib import closing
+from os import scandir
 from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableView, QToolButton, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+    QMessageBox, QPushButton, QTableView, QToolButton, QVBoxLayout,
 )
 
 from .background import TaskPool, submit
@@ -55,17 +56,31 @@ def _table(rows, parent):
     return table
 
 
+def _accessible_destination(folder, data):
+    path = move_destination(folder, data)
+    with scandir(path):
+        return path
+
+
 class DestinationDialog(QDialog):
-    def __init__(self, parent, initial):
+    def __init__(self, parent, initial, recent, data):
         super().__init__(parent)
+        self.initial, self.data = initial, data
         self.setWindowTitle("Carpeta de destino")
         self.resize(620, 130)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Escribe o pega una ruta completa, o examina carpetas."))
+        layout.addWidget(QLabel("Elige un destino reciente, introduce una ruta o examina carpetas."))
         row = QHBoxLayout()
-        self.path = QLineEdit(str(initial))
+        self.recent = QComboBox()
+        self.recent.setEditable(True)
+        self.recent.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.recent.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.recent.setAccessibleName("Destinos recientes")
+        self.recent.addItems([str(path) for path in recent])
+        self.recent.setEditText(str(initial))
+        self.path = self.recent.lineEdit()
         self.path.setAccessibleName("Ruta de destino")
-        row.addWidget(self.path, 1)
+        row.addWidget(self.recent, 1)
         browse = QPushButton("Examinar…")
         browse.setToolTip("Abre el selector de Windows en la última carpeta de destino.")
         browse.clicked.connect(self._browse)
@@ -82,9 +97,22 @@ class DestinationDialog(QDialog):
         layout.addWidget(box)
 
     def _browse(self):
-        path = QFileDialog.getExistingDirectory(self, "Carpeta de destino", self.path.text())
+        try:
+            start = _accessible_destination(self.destination(), self.data)
+        except (ValueError, OSError):
+            start = self.initial
+        path = QFileDialog.getExistingDirectory(self, "Carpeta de destino", str(start))
         if path:
             self.path.setText(path)
+
+    def accept(self):
+        try:
+            _accessible_destination(self.destination(), self.data)
+        except (ValueError, OSError):
+            QMessageBox.warning(self, "Carpeta de destino",
+                                "El destino ya no está disponible o no es accesible. Elige otra carpeta.")
+            return
+        super().accept()
 
     def destination(self):
         return Path(self.path.text().strip().strip('"'))
@@ -288,7 +316,8 @@ class FileActions(QObject):
     def move(self, ids, *, preferred=None):
         if not self._available():
             return
-        dialog = DestinationDialog(self.window, preferred or self._manual_start())
+        dialog = DestinationDialog(self.window, preferred or self._manual_start(),
+                                   self.paths.load_manual_destinations(), self.paths.data)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             destination = dialog.destination()
             self._prepare(lambda service: service.plan("move", ids, destination), ready=self._confirm_move)
@@ -300,7 +329,7 @@ class FileActions(QObject):
         saved = self.paths.load_manual_destination()
         if saved is not None:
             try:
-                return move_destination(saved, self.paths.data)
+                return _accessible_destination(saved, self.paths.data)
             except (OSError, ValueError):
                 self.window.statusBar().showMessage(
                     "El último destino manual ya no está disponible. Se abrió otra carpeta.", 10000
@@ -334,11 +363,18 @@ class FileActions(QObject):
         if QMessageBox.question(self.window, "Confirmar movimiento", message, yes | no, no) != yes or self.closing:
             self._finish()
             return
-        try:
-            self.paths.save_manual_destination(move_destination(folder, self.paths.data))
-        except (OSError, ValueError) as error:
-            self.window.statusBar().showMessage(f"No se pudo guardar el destino manual. {error}", 10000)
-        self._execute(plan, authorized=True)
+        self._execute(plan, authorized=True, ready=self._manual_move_result)
+
+    def _manual_move_result(self, result):
+        completed = next((row for row in result.rows if row["state"] == "complete"), None)
+        if completed is not None:
+            try:
+                self.paths.save_manual_destination(Path(completed["destination"]).parent)
+            except OSError:
+                if not self.closing:
+                    QMessageBox.warning(self.window, "Destinos recientes",
+                                        "El movimiento terminó, pero no se pudo guardar su destino.")
+        self._result(result)
 
     def organize(self, root, *, proposal=None, approved=None):
         if proposal is None:

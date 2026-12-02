@@ -111,15 +111,23 @@ class AppPaths:
     def save_completion_sound(self, enabled: bool) -> None:
         self._save_json(self.notification_settings, enabled)
 
-    def load_manual_destination(self) -> Path | None:
+    def load_manual_destinations(self) -> tuple[Path, ...]:
         try:
-            path = Path(json.loads(self.move_settings.read_text(encoding="utf-8")))
-        except (OSError, TypeError, ValueError):
-            return None
-        return path if path.is_absolute() else None
+            value = json.loads(self.move_settings.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ()
+        values = [value] if isinstance(value, str) else value
+        if not isinstance(values, list):
+            return ()
+        paths = (Path(item) for item in values if isinstance(item, str))
+        return tuple(dict.fromkeys(path for path in paths if path.is_absolute()))[:5]
+
+    def load_manual_destination(self) -> Path | None:
+        return next(iter(self.load_manual_destinations()), None)
 
     def save_manual_destination(self, path: Path) -> None:
-        self._save_json(self.move_settings, str(path))
+        recent = (path, *(item for item in self.load_manual_destinations() if item != path))
+        self._save_json(self.move_settings, [str(item) for item in recent[:5]])
 
     def load_source_picker_folder(self) -> Path | None:
         try:
