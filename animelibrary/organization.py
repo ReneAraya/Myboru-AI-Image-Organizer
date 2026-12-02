@@ -265,6 +265,22 @@ def _record_franchise_change(conn, removed, added):
                      (json.dumps({"removed": removed, "added": added}),))
 
 
+def specific_work(conn, proposal):
+    if proposal.state != IDENTIFIED or proposal.anime is None:
+        return None
+    work = conn.execute(
+        """SELECT t.name FROM visible_tags v
+           JOIN organization_franchise_map m ON m.source_id=v.tag_id AND m.franchise_id=?
+           JOIN tags t ON t.id=v.tag_id
+           JOIN pixai_inference p ON p.image_id=v.image_id AND p.digest=? AND p.state='done' AND p.uncertain=0
+           WHERE v.image_id=? AND v.source=? AND m.source_id!=m.franchise_id
+             AND v.confidence BETWEEN (SELECT confidence FROM organization_settings WHERE singleton=1) AND 1
+           ORDER BY v.confidence DESC,t.id LIMIT 2""",
+        (proposal.anime.id, proposal.entry.digest, proposal.entry.id, PIXAI_SOURCE),
+    ).fetchall()
+    return anime_name(work[0]["name"]) if len(work) == 1 else None
+
+
 def save_franchise_relation(conn, kind, member, franchise, *, previous=None):
     if kind not in ("anime", "character"):
         raise ValueError("Elige una obra o un personaje.")

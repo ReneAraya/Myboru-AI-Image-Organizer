@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from sqlite3 import Error as SqlError
@@ -6,17 +7,19 @@ from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
     QSizePolicy, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import locations as storage
 from . import organization as org
+from . import organization_reanalysis as reevaluation
 from .background import TaskPool, submit
 from .database import connect
 from .face_review_ui import PersonFilter
 from .groups_ui import FranchiseDialog, GroupsDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
+from .indexer import ScanControl
 from .profiles import PROFILES
 from .library_widgets import ImageLabelBar, PageNavigator, TileGrid, grid_footer
 from .file_ops import MOVEMENT_LIMIT
@@ -347,6 +350,7 @@ class FilterSelectionCheckBox(QCheckBox):
 class OrganizationPane(QWidget):
     profile_requested = Signal(str)
     analysis_requested = Signal(object, object)
+    reevaluation_progress = Signal(int, int)
     labels_changed = Signal()
     group_review_requested = Signal(int)
     group_assignment_requested = Signal(int, object)
@@ -379,6 +383,8 @@ class OrganizationPane(QWidget):
         self.group_id = None
         self.current = None
         self._analyzing = self._querying = False
+        self._reevaluation_control = self._reevaluation_dialog = None
+        self.reevaluation_progress.connect(self._update_reevaluation_progress)
         self._filter_total = 0
         self._filter_key = self._selection_request = None
         self._bulk_selection = False
@@ -588,6 +594,8 @@ class OrganizationPane(QWidget):
         tools.setToolTip("Abre la preparación de propuestas del filtro, el historial y la gestión de series.")
         actions = QMenu(tools)
         actions.setToolTipsVisible(True)
+        actions.addAction("Reanalizar selección o resultados del filtro…", self._reevaluate)
+        actions.addAction("Reanudar reevaluación…", self._resume_reevaluation)
         actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
         actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
         actions.addAction("Agrupar series…", self._groups).setToolTip("Asocia varias series a una carpeta física compartida.")
@@ -609,12 +617,14 @@ class OrganizationPane(QWidget):
         undo_anime = menu.addAction("Última clasificación…", self._undo_classification)
         undo_anime.setToolTip("Revierte la última asignación manual de anime.")
         self._anime_actions.append(undo_anime)
+        self._anime_actions.append(menu.addAction("Último reanálisis…", self._undo_reevaluation))
         menu.addAction("Último cambio de tipo…", self.undo_type_requested.emit)
         undo.setMenu(menu)
         row.addWidget(undo)
         details = QPushButton("Detalles", checkable=True)
         details.setToolTip("Muestra la ruta, la propuesta y los avisos de la imagen seleccionada.")
         details.toggled.connect(self.detail.setVisible)
+        details.toggled.connect(self._details)
         row.addWidget(details)
         self.assign_anime = button("Asignar anime…", self._assign, row)
         self.assign_anime.setToolTip("Elige el anime para las imágenes seleccionadas.")
@@ -731,6 +741,8 @@ class OrganizationPane(QWidget):
 
     def stop(self):
         self.closed = True
+        if self._reevaluation_control is not None:
+            self._reevaluation_control.cancel()
         self.people_strip.stop()
         self._analyzing = self._querying = False
         self._sync_activity()
@@ -922,6 +934,93 @@ class OrganizationPane(QWidget):
         else:
             self.activity_timer.stop()
             self._dots = 0
+
+    def _reevaluate(self):
+        ids, filters = tuple(self.grid.selected), self._filters()
+
+        def preview_ready(rows):
+            if not rows:
+                self._error("El filtro o la selección no contiene arte pendiente de mover.")
+                return
+            counts = Counter(row[2] for row in rows)
+            scope = f"Selección · {len(rows)} de {len(ids)} imágenes elegibles" if ids else f"Filtro · {len(rows)} imágenes"
+            breakdown = "\n".join(f"{label} · {counts[state]}" for state, label in enumerate(org.STATE_LABELS))
+            message = (f"{scope}\n{breakdown}\n\n"
+                       f"Reevaluar las etiquetas guardadas en bloques de hasta {reevaluation.BLOCK_SIZE} imágenes.")
+            if QMessageBox.question(self, "Reanalizar propuestas", message,
+                                    YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == YES:
+                self._run_reevaluation(lambda conn: reevaluation.start(conn, rows), len(rows))
+
+        self._write(lambda conn: reevaluation.preview(conn, ids, **filters), preview_ready)
+
+    def _resume_reevaluation(self):
+        def ready(row):
+            if row is None:
+                self._error("No hay una reevaluación pendiente.")
+                return
+            self._run_reevaluation(lambda _: row["id"], 0)
+
+        self._write(reevaluation.resumable, ready)
+
+    def _run_reevaluation(self, choose_run, total):
+        dialog = QProgressDialog("Reevaluando etiquetas guardadas…", "Cancelar", 0, total, self)
+        dialog.setWindowTitle("Reanalizar propuestas")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(0)
+        control = ScanControl()
+        dialog.canceled.connect(control.cancel)
+
+        def finished(result):
+            self._close_reevaluation_progress()
+            self.refresh()
+            self._reevaluation_finished(result)
+
+        def failed(message):
+            self._close_reevaluation_progress()
+            self.refresh()
+            self._error(f"{message} Puedes reanudar la reevaluación desde Herramientas.")
+
+        def work(conn):
+            return reevaluation.evaluate(conn, choose_run(conn), control, self.reevaluation_progress.emit)
+
+        if self._write(work, finished, failed=failed):
+            self._reevaluation_control, self._reevaluation_dialog = control, dialog
+            dialog.show()
+        else:
+            dialog.deleteLater()
+
+    def _update_reevaluation_progress(self, completed, total):
+        if self._reevaluation_dialog is not None:
+            self._reevaluation_dialog.setMaximum(total)
+            self._reevaluation_dialog.setValue(completed)
+
+    def _close_reevaluation_progress(self):
+        dialog, self._reevaluation_dialog = self._reevaluation_dialog, None
+        self._reevaluation_control = None
+        if dialog is not None:
+            dialog.hide()
+            dialog.deleteLater()
+
+    def _reevaluation_finished(self, result):
+        status = "Reevaluación parcial" if result.status == "cancelled" else "Reevaluación completa"
+        self.status.setText(f"{status} · {result.completed}/{result.total} · {result.learned} identificadas nuevas · "
+                            f"{result.review} en revisión · {result.unknown} sin identificar · "
+                            f"{result.changed} propuestas cambiadas · {result.skipped} omitidas · SQLite {result.seconds:.2f} s")
+
+    def _undo_reevaluation(self):
+        message = "¿Restaurar las propuestas anteriores al último reanálisis?"
+        if QMessageBox.question(self, "Deshacer reanálisis", message,
+                                YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != YES:
+            return
+
+        def ready(result):
+            changed, skipped = result
+            self.refresh()
+            self.status.setText(f"Propuestas restauradas · {changed} · Cambios posteriores o no disponibles · {skipped}")
+
+        self._write(reevaluation.undo, ready)
 
     def _analyze_tags(self):
         if self.system == "art" and not self.pending_types.isChecked():
@@ -1144,13 +1243,15 @@ class OrganizationPane(QWidget):
         self.approve.setEnabled(self.anime_enabled and bool(approved))
         self.grid.set_entries(rows, lambda proposal: proposal.entry, self._describe, incremental=incremental)
 
-    def _describe(self, proposal):
+    def _describe(self, proposal, work=None):
         lines = [str(proposal.entry.path), " · ".join(proposal.entry.display_labels)]
         lines.append(org.STATE_LABELS[proposal.state])
         if not self.anime_enabled or proposal.entry.image_type == REAL_LIFE:
             return "\n".join(lines)
         if proposal.anime:
-            lines.append(f"Anime propuesto · {proposal.anime.name}")
+            lines.append(f"Franquicia propuesta · {proposal.anime.name}")
+        if work:
+            lines.append(f"Obra detectada · {work}")
         if proposal.candidates:
             options = [OrganizationPane._candidate_label(candidate) for candidate in proposal.candidates]
             lines.append("Candidatas · " + ", ".join(options))
@@ -1180,7 +1281,13 @@ class OrganizationPane(QWidget):
         self.label_bar.set_entry(visible.entry if visible else None, proposals)
         focus = self.current or self.grid.focused_payload()
         if focus:
-            self.detail.setPlainText(self._describe(focus))
+            work = None
+            if self.anime_enabled and self.detail.isVisible():
+                try:
+                    work = self._db(lambda conn: org.specific_work(conn, focus))
+                except (OSError, SqlError):
+                    pass
+            self.detail.setPlainText(self._describe(focus, work))
         else:
             self.detail.clear()
 

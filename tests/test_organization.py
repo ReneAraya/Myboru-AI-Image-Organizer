@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from animelibrary import locations as storage, organization as org
+from animelibrary import locations as storage, organization as org, organization_reanalysis as reevaluation
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
@@ -329,6 +329,66 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(len(org.franchise_relations(self.conn, "otra saga")), 1)
         self.assertTrue(org.undo_franchise_change(self.conn))
         self.assertEqual(len(org.franchise_relations(self.conn, "fate")), 2)
+
+    def test_reevaluation_uses_saved_evidence_and_resumes_exact_scope(self):
+        samples = {
+            "known": (("naruto", .92),),
+            "fate": (("fate/grand_order", .95), ("fate_(series)", .74)),
+            "pokemon": (("pokemon", .92), ("pokemon_black_and_white", .74)),
+            "overwatch": (("overwatch", .95), ("overwatch_1", .79)),
+            "multiple": (("fate/grand_order", .96), ("fate_(series)", .95), ("fate", .8)),
+            "crossover": (("fate/grand_order", .94), ("overwatch_1", .93)),
+            "unknown": (),
+            "out-of-filter": (("overwatch", .95), ("overwatch_1", .79)),
+            "organized": (("overwatch", .95), ("overwatch_1", .79)),
+        }
+        self.target.mkdir()
+        storage.configure(self.conn, "destination", self.target, self.paths.data)
+        paths = {name: self.image(self.target if name == "organized" else self.source, name + ".png", (n, 0, 0))
+                 for n, name in enumerate(samples)}
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run((self.source, self.target))
+        rows = {name: self.conn.execute("SELECT * FROM images WHERE path=?", (str(path),)).fetchone()
+                for name, path in paths.items()}
+        set_image_type(self.conn, tuple(row["id"] for row in rows.values()), DIGITAL_ART)
+        for name, works in samples.items():
+            self.predict(rows[name], works)
+            if name != "out-of-filter":
+                edit_label(self.conn, rows[name]["id"], "visual", "prueba_franchise")
+        org.analyze(self.conn)
+        original = tuple(map(tuple, self.conn.execute("SELECT * FROM organization_review ORDER BY image_id")))
+        for member, franchise in (("Fate/Grand Order", "Fate"), ("Fate (series)", "Fate"),
+                                  ("pokemon", "Pokémon"), ("Pokémon Black and White", "Pokémon"),
+                                  ("pokemon_black_and_white", "Pokémon"), ("Overwatch 1", "Overwatch")):
+            org.save_franchise_relation(self.conn, "anime", member, franchise)
+        requested = tuple(row["id"] for row in rows.values())
+        scope = reevaluation.preview(self.conn, requested, content_tag="prueba_franchise", view_states=True)
+        self.assertEqual(sorted(row[2] for row in scope), [org.IDENTIFIED, *([org.REVIEW] * 5), org.UNKNOWN])
+        run = reevaluation.start(self.conn, scope)
+        control = ScanControl()
+        with patch.object(reevaluation, "BLOCK_SIZE", 3):
+            partial = reevaluation.evaluate(self.conn, run, control, lambda done, _: control.cancel() if done == 3 else None)
+        self.assertEqual((partial.status, partial.completed, partial.total), ("cancelled", 3, 7))
+        self.assertEqual(reevaluation.resumable(self.conn)[0], run)
+        with closing(connect(self.paths.database)) as reopened:
+            result = reevaluation.evaluate(reopened, run, ScanControl(), lambda *_: None)
+        self.assertEqual((result.status, result.learned, result.review, result.unknown), ("complete", 4, 1, 1))
+        self.assertGreaterEqual(result.changed, 4)
+        before_tail = {row[0]: row for row in original}
+        for name in ("out-of-filter", "organized"):
+            identifier = rows[name]["id"]
+            current = self.conn.execute("SELECT * FROM organization_review WHERE image_id=?", (identifier,)).fetchone()
+            self.assertEqual(tuple(current), before_tail[identifier])
+        proposals = self.proposals()
+        for name, expected in (("fate", "Fate"), ("pokemon", "Pokémon"), ("overwatch", "Overwatch"), ("multiple", "Fate")):
+            self.assertEqual((proposals[name + ".png"].state, proposals[name + ".png"].anime.name),
+                             (org.IDENTIFIED, expected))
+        self.assertEqual(proposals["crossover.png"].state, org.REVIEW)
+        self.assertEqual(org.specific_work(self.conn, proposals["fate.png"]), "Fate/grand Order")
+        self.assertIsNone(org.specific_work(self.conn, proposals["multiple.png"]))
+        self.assertEqual(reevaluation.undo(self.conn), (result.changed, 0))
+        self.assertEqual(tuple(map(tuple, self.conn.execute("SELECT * FROM organization_review ORDER BY image_id"))), original)
+        self.assertTrue(all(path.is_file() for path in paths.values()))
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_incremental_proposals_keep_decisions_and_rollback_with_labels(self):
         paths = [self.image(self.source, f"{number}.png", (number, 20, 0)) for number in range(5)]
