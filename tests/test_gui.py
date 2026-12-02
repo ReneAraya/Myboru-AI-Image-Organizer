@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QContextMenuEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel,
@@ -473,6 +473,108 @@ class GuiTests(unittest.TestCase):
                 self.wait_for(lambda: pane.grid.count() == 0, "Las clasificadas siguieron en pendientes")
                 undo.trigger()
                 self.wait_for(lambda: pane.grid.count() == 2, "Deshacer no restauró la vista de pendientes")
+
+    def test_type_badge_scopes_single_and_batch_actions_in_both_views(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        for folder in (self.source, destination):
+            for index in range(3):
+                with Image.new("RGB", (17, 11), (60 * index, 0, 40 if folder == destination else 0)) as image:
+                    image.save(folder / f"{index}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run([self.source, destination])
+            for row in conn.execute("SELECT id FROM images").fetchall():
+                edit_label(conn, row["id"], "visual", "conservar")
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library, organizer = window.library, window.organization
+        library.type_display.setCurrentIndex(library.type_display.findData("pending"))
+        organizer.pending_types.setChecked(True)
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+
+        def menu_for(bar):
+            badge = bar.row.itemAt(0).widget()
+            point = badge.rect().center()
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, badge.mapToGlobal(point))
+            menus = []
+            with patch.object(QMenu, "popup", lambda menu, _: menus.append(menu)):
+                badge.contextMenuEvent(event)
+            menu, = menus
+            return menu
+
+        def state():
+            with closing(connect(self.paths.database)) as conn:
+                return {row[0]: (row[1], row[2]) for row in conn.execute(
+                    "SELECT id,image_type,image_type_source FROM images"
+                )}
+
+        for pane in (library, organizer):
+            window.tabs.setCurrentWidget(pane)
+            grid = pane.grid
+
+            def wait_grid(count):
+                self.wait_for(lambda: grid.isEnabled() and grid.count() == count, "No se actualizó la cuadrícula")
+
+            def pick_pair():
+                wait_grid(3)
+                grid.gesture.emit(grid.item(0), Qt.KeyboardModifier.NoModifier)
+                grid.gesture.emit(grid.item(1), Qt.KeyboardModifier.ControlModifier)
+                self.assertEqual(len(grid.selected), 2)
+                return tuple(grid.selected)
+
+            before = state()
+            ids = pick_pair()
+            menu = menu_for(pane.label_bar)
+            single, batch = (action.menu() for action in menu.actions())
+            self.assertEqual(single.title(), "Cambiar solo esta imagen")
+            self.assertEqual(batch.title(), "Cambiar las 2 imágenes seleccionadas")
+            self.assertEqual([action.text() for action in batch.actions()], ["Arte digital", "Vida real", "Sin clasificar"])
+            self.assertTrue(batch.actions()[2].isEnabled())
+            self.assertFalse(single.actions()[2].isEnabled())
+            single.actions()[1].trigger()
+            wait_grid(2)
+            changed = {image_id for image_id, kind in state().items() if kind != before[image_id]}
+            self.assertEqual(len(changed), 1)
+            self.assertTrue(changed.issubset(ids))
+            with patch.object(QMessageBox, "question", return_value=yes):
+                library.undo_quick_type()
+            wait_grid(3)
+            self.assertEqual(state(), before)
+
+            ids = pick_pair()
+            grid.itemActivated.emit(grid.item(2))
+            self.assertNotIn(pane.viewer.entry.id, ids)
+            menu = menu_for(pane.viewer.label_bar)
+            self.assertTrue(all(action.menu() is None for action in menu.actions()))
+            pane.viewer.back.emit()
+
+            grid.itemActivated.emit(grid.item(0))
+            self.assertIn(pane.viewer.entry.id, ids)
+            menu = menu_for(pane.viewer.label_bar)
+            choice = menu.actions()[1].menu().actions()[0]
+            with patch.object(QMessageBox, "question", side_effect=(no, yes, yes)) as confirm:
+                choice.trigger()
+                self.assertIn("2 imágenes", confirm.call_args.args[2])
+                self.assertEqual(state(), before)
+                choice.trigger()
+                changed = {image_id: kind for image_id, kind in state().items() if kind != before[image_id]}
+                self.assertEqual(changed, dict.fromkeys(ids, (DIGITAL_ART, "manual")))
+                if pane.stack.currentIndex() == 1:
+                    pane.viewer.back.emit()
+                wait_grid(1)
+                library.undo_quick_type()
+                wait_grid(3)
+            self.assertEqual(state(), before)
+
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM image_tags WHERE source='manual'").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM manual_type_changes WHERE undone_at IS NOT NULL")
+                             .fetchone()[0], 6)
 
     def test_type_classifier_refreshes_library_and_recovers_all_types(self):
         for index, name in enumerate(("old-art.png", "old-photo.png", "manual.png")):

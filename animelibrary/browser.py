@@ -69,7 +69,7 @@ class LibraryPane(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.stack = QStackedWidget()
         self.stack.addWidget(self._grid_page())
-        self.viewer = Viewer(paths.database, self._view_pool, content_rating=True)
+        self.viewer = Viewer(paths.database, self._view_pool, content_rating=True, selected_ids=self.grid.selected.keys)
         self.viewer.back.connect(self._back)
         self.viewer.move.connect(self._move)
         self.viewer.tags_changed.connect(self.modified)
@@ -78,6 +78,7 @@ class LibraryPane(QWidget):
         self.viewer.label_bar.person_requested.connect(self.show_person_photos)
         self.viewer.label_bar.person_context_requested.connect(self._person_menu)
         self.viewer.label_bar.type_requested.connect(self.quick_type)
+        self.viewer.label_bar.type_batch_requested.connect(self.classify_types)
         self.viewer.remove_search_tag.connect(self._remove_search_tag)
         self.viewer.context_at.connect(self._viewer_menu)
         self.stack.addWidget(self.viewer)
@@ -257,11 +258,12 @@ class LibraryPane(QWidget):
         self.grid.itemActivated.connect(self._open_item)
         self.grid.capacity_changed.connect(self._resize_page)
         results.addWidget(self.grid, 1)
-        self.label_bar = ImageLabelBar(reserve_space=True)
+        self.label_bar = ImageLabelBar(reserve_space=True, selected_ids=self.grid.selected.keys)
         self.label_bar.filter_requested.connect(self.add_search_tag)
         self.label_bar.person_requested.connect(self.filter_person)
         self.label_bar.person_context_requested.connect(self._person_menu)
         self.label_bar.type_requested.connect(self.quick_type)
+        self.label_bar.type_batch_requested.connect(self.classify_types)
         results.addWidget(self.label_bar)
         self._sync_selection()
         self.thumbnail_size = self.sizes.controls()
@@ -745,7 +747,7 @@ class LibraryPane(QWidget):
             if len(ids) == 1:
                 classify.setCheckable(True)
                 classify.setChecked(kind == entry.image_type)
-            classify.triggered.connect(lambda _, value=kind: self._classify(ids, value))
+            classify.triggered.connect(lambda _, value=kind: self.classify_types(ids, value))
         undo_type = type_menu.addAction("Deshacer último cambio de tipo…")
         undo_type.triggered.connect(self.undo_quick_type)
         open_image.triggered.connect(opener if opener is not None else lambda: self._open_entry(entry))
@@ -799,7 +801,7 @@ class LibraryPane(QWidget):
         detail = f"{kind} imágenes" if isinstance(kind, int) else TYPE_LABELS[kind]
         self.window().statusBar().showMessage(f"Tipo visual restaurado · {detail}", 6500)
 
-    def _classify(self, ids, image_type):
+    def classify_types(self, ids, image_type):
         if not self.can_classify():
             return
         if len(ids) > 1:

@@ -164,6 +164,13 @@ class PeopleStrip(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
         header = QHBoxLayout()
+        if groups:
+            self.toggle_groups = QToolButton(checkable=True, checked=True)
+            self.toggle_groups.setMinimumSize(36, 34)
+            self.toggle_groups.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self._update_toggle(True)
+            self.toggle_groups.toggled.connect(self._toggle_groups)
+            header.addWidget(self.toggle_groups)
         heading = QLabel(title)
         heading.setObjectName("sectionTitle")
         header.addWidget(heading)
@@ -172,9 +179,6 @@ class PeopleStrip(QWidget):
             self.selector.addItem("Grupos detectados", "detected")
             self.selector.addItem("Grupos establecidos", "established")
             header.addWidget(self.selector)
-            self.toggle_groups = QPushButton("Colapsar grupos faciales", checkable=True, checked=True)
-            self.toggle_groups.toggled.connect(self._toggle_groups)
-            header.addWidget(self.toggle_groups)
         header.addStretch()
         self.clear = QPushButton("Quitar filtro", clicked=lambda: self.requested.emit(None))
         self.review = QPushButton("Revisar grupo…", clicked=self._review)
@@ -206,8 +210,14 @@ class PeopleStrip(QWidget):
     def shows_detected(self):
         return self.selector is not None and self.selector.currentData() == "detected"
 
+    def _update_toggle(self, expanded):
+        self.toggle_groups.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        action = "Colapsar grupos faciales" if expanded else "Expandir grupos faciales"
+        self.toggle_groups.setAccessibleName(action)
+        self.toggle_groups.setToolTip(action)
+
     def _toggle_groups(self, expanded):
-        self.toggle_groups.setText("Colapsar grupos faciales" if expanded else "Expandir grupos faciales")
+        self._update_toggle(expanded)
         for widget in (self.scroll, self.review, self.previous, self.following):
             widget.setVisible(expanded)
         self.refresh()

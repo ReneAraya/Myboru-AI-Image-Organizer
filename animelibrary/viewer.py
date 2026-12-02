@@ -94,7 +94,7 @@ class Viewer(QWidget):
     context_at = Signal(object)
     mark_face_requested = Signal(object)
 
-    def __init__(self, database, pool, *, content_rating=False, anime_assignment=False):
+    def __init__(self, database, pool, *, content_rating=False, anime_assignment=False, selected_ids=None):
         super().__init__()
         self.pool = pool
         self.entry = None
@@ -167,7 +167,7 @@ class Viewer(QWidget):
         split.setStretchFactor(1, 0)
         split.setCollapsible(1, False)
         layout.addWidget(split, 1)
-        self.label_bar = ImageLabelBar(anime_assignment=anime_assignment)
+        self.label_bar = ImageLabelBar(anime_assignment=anime_assignment, selected_ids=selected_ids)
         self._label_entry = None
         self._proposals = ()
         self.editor.presentation_changed.connect(self._show_labels)

@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         for pane in (self.library, self.organization):
             pane.viewer.mark_face_requested.connect(self.faces.mark_entry)
         self.organization.quick_type_requested.connect(self.library.quick_type)
+        self.organization.bulk_type_requested.connect(self.library.classify_types)
         self.organization.undo_type_requested.connect(self.library.undo_quick_type)
         self.scan_panel = self._scan_panel()
         self.locations = LocationsPane(paths, locations, self._can_edit_locations, scan_panel=self.scan_panel)

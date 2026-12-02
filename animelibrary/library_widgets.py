@@ -82,10 +82,13 @@ class PersonLabelButton(QPushButton):
 
 class TypeBadge(QLabel):
     requested = Signal(str)
+    batch_requested = Signal(object, str)
 
-    def __init__(self, image_type):
-        super().__init__(TYPE_LABELS[image_type])
-        self.image_type = image_type
+    def __init__(self, entry, selected_ids=None):
+        super().__init__(TYPE_LABELS[entry.image_type])
+        self.image_type = entry.image_type
+        self.image_id = entry.id
+        self.selected_ids = selected_ids
         self.setObjectName("imageTypeBadge")
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAccessibleName(f"{self.text()} · Clic derecho para cambiar el tipo")
@@ -93,15 +96,27 @@ class TypeBadge(QLabel):
     def contextMenuEvent(self, event):
         event.accept()
         menu = QMenu(self)
-        menu.addAction("Cambiar tipo de imagen").setEnabled(False)
-        for kind, title in TYPE_LABELS.items():
-            action = menu.addAction(title)
-            action.setCheckable(True)
-            action.setChecked(kind == self.image_type)
-            action.setEnabled(kind != self.image_type)
-            action.triggered.connect(lambda _, value=kind: self.requested.emit(value))
+        ids = tuple(self.selected_ids()) if self.selected_ids is not None else ()
+        if len(ids) > 1 and self.image_id in ids:
+            single = menu.addMenu("Cambiar solo esta imagen")
+            batch = menu.addMenu(f"Cambiar las {len(ids)} imágenes seleccionadas")
+            self._choices(single, self.requested.emit, current=self.image_type)
+            self._choices(batch, lambda kind: self.batch_requested.emit(ids, kind))
+        else:
+            menu.addAction("Cambiar tipo de imagen").setEnabled(False)
+            self._choices(menu, self.requested.emit, current=self.image_type)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(event.globalPos())
+
+    @staticmethod
+    def _choices(menu, choose, *, current=None):
+        for kind, title in TYPE_LABELS.items():
+            action = menu.addAction(title)
+            if current is not None:
+                action.setCheckable(True)
+                action.setChecked(kind == current)
+                action.setEnabled(kind != current)
+            action.triggered.connect(lambda _, value=kind: choose(value))
 
 
 class ImageLabelBar(QScrollArea):
@@ -109,11 +124,12 @@ class ImageLabelBar(QScrollArea):
     person_requested = Signal(int)
     person_context_requested = Signal(object, int, object)
     type_requested = Signal(object, str)
+    type_batch_requested = Signal(object, str)
     assignment_requested = Signal(object, int)
     proposal_requested = Signal(object)
     proposal_filter_requested = Signal(object)
 
-    def __init__(self, *, reserve_space=False, anime_assignment=False):
+    def __init__(self, *, reserve_space=False, anime_assignment=False, selected_ids=None):
         super().__init__()
         self.setAccessibleName("Etiquetas de la imagen")
         self.setObjectName("imageLabelBar")
@@ -131,6 +147,7 @@ class ImageLabelBar(QScrollArea):
         self.row.setSpacing(6)
         self.setWidget(self.content)
         self.anime_assignment = anime_assignment
+        self.selected_ids = selected_ids
         self._presentation = (None, (), 0, (), (), "", ())
         self._sample_chip = tag_button("Etiqueta", self)
         self._sample_chip.hide()
@@ -193,9 +210,10 @@ class ImageLabelBar(QScrollArea):
             seen.add(key)
             candidate = proposed.pop(key, None)
             if position == 0:
-                widget = TypeBadge(entry.image_type)
+                widget = TypeBadge(entry, self.selected_ids)
                 widget.setToolTip("\n".join(part for part in (detail, "Clic derecho para cambiar el tipo de imagen.") if part))
                 widget.requested.connect(lambda kind, item=entry: self.type_requested.emit(item, kind))
+                widget.batch_requested.connect(self.type_batch_requested.emit)
             elif position <= person_count and not people:
                 widget = QLabel(label)
                 widget.setTextFormat(Qt.TextFormat.PlainText)

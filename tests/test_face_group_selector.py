@@ -2,6 +2,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from animelibrary.database import SCHEMA_VERSION
@@ -114,7 +115,15 @@ class FaceGroupSelectorTests(FaceFixture):
         self.assertEqual(selector.currentData(), "established")
         before_collapse = (pane.index, tuple(pane.grid.selected), pane.face_filter.currentData(), pane.content_tag)
         original_height = strip.sizeHint().height()
-        strip.toggle_groups.click()
+        arrow = strip.toggle_groups
+        self.assertEqual(arrow.arrowType(), Qt.ArrowType.DownArrow)
+        self.assertEqual(arrow.accessibleName(), "Colapsar grupos faciales")
+        self.assertFalse(arrow.text())
+        self.assertGreaterEqual(min(arrow.width(), arrow.height()), 32)
+        arrow.setFocus()
+        QTest.keyClick(arrow, Qt.Key.Key_Space)
+        self.assertEqual(arrow.arrowType(), Qt.ArrowType.RightArrow)
+        self.assertEqual(arrow.accessibleName(), "Expandir grupos faciales")
         self.assertTrue(strip.scroll.isHidden())
         self.assertLess(strip.sizeHint().height(), original_height)
         self.assertTrue(selector.isVisible())
@@ -128,7 +137,8 @@ class FaceGroupSelectorTests(FaceFixture):
         self.assertTrue(strip.scroll.isHidden())
         self.assertEqual(selector.currentData(), "established")
         self.assertEqual((pane.face_filter.currentData(), pane.content_tag), before_collapse[2:])
-        strip.toggle_groups.click()
+        arrow.click()
+        self.assertEqual(arrow.arrowType(), Qt.ArrowType.DownArrow)
         wait_for(lambda: strip.scroll.isVisible() and alice in strip.buttons and pane.grid.isEnabled())
         pane._resize_page(1)
         wait_for(lambda: pane.grid.isEnabled() and pane.page_label.text().endswith("/ 2"))
