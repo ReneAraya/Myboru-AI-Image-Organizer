@@ -1,9 +1,13 @@
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from animelibrary.ai_model import AiOptions
 
 from animelibrary.analysis_report import ProgressMeasurements, format_report
 from animelibrary.analysis_timing import AnalysisTiming, PIXAI, SIGLIP, cuda_copy, cuda_interval, pillow_reads
+from animelibrary.pixai_diagnostics import NvidiaTelemetry, PixaiDiagnostics
 
 
 class Clock:
@@ -108,6 +112,50 @@ class AnalysisTimingTests(unittest.TestCase):
         self.assertEqual(calls, ["decode"])
         self.assertEqual({(stage, model): time for stage, model, time in trace.snapshot().stages},
                          {("prepare", PIXAI): 5, ("read", PIXAI): 5})
+
+    def test_pixai_diagnostic_aggregates_periods_resolution_errors_and_keeps_export_private(self):
+        trace = AnalysisTiming()
+        trace.pixai = measures = PixaiDiagnostics()
+        measures.configure("testrevision", AiOptions(), "CUDA", "2.7.1+cu128")
+        measures.configure("testrevision", AiOptions(pixai_general=.18), "CUDA", "2.7.1+cu128")
+        for duration in (10, 12, 14, 16, 18, 20):
+            child = ((("read", PIXAI, 2_000_000), ("prepare", PIXAI, 1_000_000)),
+                     (), (("gpu_forward", PIXAI, 1, (duration - 4) * 1_000_000),), (), ())
+            measures.record(duration * 1_000_000, child,
+                            {"bytes": 2**20, "pixels": 160_000, "input": (1008, 1008), "format": "PNG",
+                             "attention_disabled": duration >= 18})
+        measures.record(21_000_000, None, {"bytes": 100, "format": "C:/privado/foto.jpeg"})
+        measures.record(1_000_000, None, {}, failed=True)
+        measures.error("decode")
+        measures.error("C:/privado/foto.jpeg")
+        report = trace.snapshot()
+        stats = report.pixai
+        self.assertEqual(stats["call_ms"], (7, 10, 16, 21, 21, 21, 21))
+        self.assertEqual(stats["stream_ms"][0], 6)
+        self.assertEqual(stats["failed_ms"], (1, 1, 1, 1, 1, 1, 1))
+        self.assertEqual(stats["thirds"][0], ("Inicio", 3, 12, 8, 3))
+        self.assertEqual(stats["input_shapes"], ((1008, 1008, 6),))
+        self.assertEqual(stats["attention"], (6, 2, 5))
+        self.assertEqual(dict(stats["errors"]), {"decode": 1, "unknown": 1})
+        self.assertEqual(len({row[1] for row in stats["configurations"]}), 2)
+        exported = format_report(report, "cancelled")
+        for label in ("parcial · cancelado", "1008 × 1008", "Formato o decodificación", "p99 21.00", "FP32"):
+            self.assertIn(label, exported)
+        self.assertNotIn("privado", exported)
+
+    def test_nvidia_sampling_counts_only_other_visible_compute_processes_and_handles_unavailable(self):
+        with patch("animelibrary.pixai_diagnostics.which", return_value=None):
+            sampler = NvidiaTelemetry(worker_pid=987651)
+        self.assertEqual(sampler.summary(), ("sin nvidia-smi", 0, ()))
+        with patch.object(sampler, "_query", side_effect=[
+            ["1750, 61, N/A, 99, 3200"], [str(os.getpid()), "987651", "987652", "987652"]
+        ]), patch.object(sampler.stopped, "wait", side_effect=lambda _: sampler.stop()):
+            sampler._sample("nvidia-smi")
+        state, samples, values = sampler.summary()
+        self.assertEqual((state, samples), ("disponible", 1))
+        self.assertIn(("other_compute", 1, 1, 1.0, 1), values)
+        self.assertNotIn("power.draw", {value[0] for value in values})
+        self.assertNotIn("987652", str(values))
 
     def test_report_marks_partial_and_keeps_ui_time_out_of_wall_percentages(self):
         clock = Clock()

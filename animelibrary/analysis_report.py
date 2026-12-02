@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .analysis_timing import COUNTS, DETAILS, NS, STAGES
+from .pixai_diagnostics import ERRORS, GPU_FIELDS, GPU_INTERVAL_S
 
 
 @dataclass
@@ -90,7 +91,55 @@ def format_report(report, status, gui=None):
         lines.extend(f"{name} · {size / 2**20:.1f} MiB" for name, size in report.peaks)
     else:
         lines.append("Lecturas de memoria no disponibles.")
+    if report.pixai is not None:
+        lines.extend(_pixai_lines(report.pixai))
     lines.extend(("", "La sincronización y copia de salida PyTorch comparten intervalo. WD y OpenCV CUDA reportan el proveedor como bloque.",
                   "Las métricas de lectores, CUDA e interfaz pueden solaparse con el tiempo real. La RAM indica el pico de vida por proceso.",
                   "La VRAM refleja la reserva de PyTorch cuando está disponible. ONNX Runtime y OpenCV no exponen aquí su pico de VRAM."))
     return "\n".join(lines)
+
+
+def _pixai_lines(report):
+    lines = ["", "PixAI · diagnóstico agregado"]
+    requests = {"auto": "Automático", "cpu": "Solo CPU"}
+    for revision, stamp, requested, device, runtime in report["configurations"]:
+        lines.append(f"Revisión {revision} · Configuración {stamp} · {requests[requested]} → {device}"
+                     f" · PyTorch {runtime} · FP32 · una imagen por llamada")
+    for key, title in (
+        ("call_ms", "Llamadas completadas (ms)"), ("failed_ms", "Llamadas fallidas (ms)"),
+        ("stream_ms", "Ejecución en stream CUDA (ms)"),
+        ("file_mib", "Tamaño de archivo (MiB)"), ("source_mpx", "Resolución de origen (Mpx)"),
+    ):
+        if value := report[key]:
+            count, low, p50, p90, p95, p99, high = value
+            lines.append(f"{title} · {count} muestras · mín {low:.2f} · p50 {p50:.2f} · p90 {p90:.2f}"
+                         f" · p95 {p95:.2f} · p99 {p99:.2f} · máx {high:.2f}")
+    if report["call_ms"]:
+        lines.append(f"Llamadas por encima de 2 × p95 · {report['above_2p95']}")
+    for phase, count, wall, stream, prepare in report["thirds"]:
+        cuda = f" · stream {stream:.1f} ms" if stream is not None else ""
+        lines.append(f"{phase} · {count} llamadas · media {wall:.1f} ms{cuda} · lectura y preparación {prepare:.1f} ms")
+    for kind, count, wall, read in report["formats"]:
+        lines.append(f"Formato {kind} · {count} archivos · llamada media {wall:.1f} ms · lectura media {read:.1f} ms")
+    for width, height, count in report["input_shapes"]:
+        lines.append(f"Entrada al modelo · {width} × {height} px · {count} preparadas")
+    observed, disabled, first = report["attention"]
+    if observed:
+        onset = f" · primera observación en llamada completada {first}" if first is not None else ""
+        lines.append(f"Atención eficiente deshabilitada tras un error del backend · {disabled}/{observed}{onset}")
+    if report["errors"]:
+        lines.extend(f"PixAI · {ERRORS[code]} · {count} errores" for code, count in report["errors"])
+    else:
+        lines.append("PixAI · sin errores registrados")
+    gpu = report["gpu"]
+    if gpu is not None:
+        state, samples, values = gpu
+        lines.append(f"Telemetría NVIDIA · {state} · {samples} sondeos (cada {GPU_INTERVAL_S} s aprox.)")
+        titles = {**GPU_FIELDS, "other_compute": "Otros procesos de cómputo visibles"}
+        lines.extend(f"  {titles[name]} · {count} muestras · mín {low:.1f} · media {mean:.1f} · máx {high:.1f}"
+                     for name, count, low, mean, high in values)
+        missing = titles.keys() - {row[0] for row in values}
+        if missing:
+            lines.append("Sin lecturas · " + ", ".join(titles[key] for key in titles if key in missing))
+        lines.append("La utilización y VRAM corresponden a la GPU completa. El controlador puede omitir procesos gráficos.")
+    return lines

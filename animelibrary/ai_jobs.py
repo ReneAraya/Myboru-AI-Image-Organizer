@@ -10,7 +10,7 @@ from time import perf_counter
 from .ai_model import AiOptions, Bundle, ModelUnavailable, WdModel
 from .analysis_store import activate_specialist, archive_specialist, record_labels
 from .content_rating import EFFECTIVE_RATING, is_rating_prediction, rating_for
-from .analysis_timing import count, device_used, loading, span, timed
+from .analysis_timing import active, count, device_used, loading, span, timed
 from .database import IDENTITY_FIELDS
 from .duplicates import content_digest
 from .files import open_original, signature
@@ -187,11 +187,15 @@ class InferenceJob:
         # Each physical copy must match the indexed bytes, including the first one
         # whose prediction enters the cache. Keep the Windows handle read-locked.
         with ExitStack() as original:
-            with span("read", self.model_name):
-                stream, record = original.enter_context(open_original(path, locked=True))
-                if (signature(record) != expected or
-                        content_digest(stream, self.control.check_cancel, record.size) != row["sha256"]):
-                    raise OSError("El archivo cambió. Escanea la carpeta antes de volver a etiquetarlo.")
+            try:
+                with span("read", self.model_name):
+                    stream, record = original.enter_context(open_original(path, locked=True))
+                    if (signature(record) != expected or
+                            content_digest(stream, self.control.check_cancel, record.size) != row["sha256"]):
+                        raise OSError("El archivo cambió. Escanea la carpeta antes de volver a etiquetarlo.")
+            except OSError:
+                self._pixai_error("copy_read")
+                raise
             self.control.check_cancel()
             key = (model.device, row["sha256"])
             cached = self.duplicate_results.get(key)
@@ -207,6 +211,10 @@ class InferenceJob:
             if len(self.duplicate_results) > MAX_DUPLICATE_RESULTS:
                 self.duplicate_results.popitem(last=False)
             return labels, uncertain
+
+    def _pixai_error(self, category):
+        if self.source == PIXAI_SOURCE and (trace := active()) is not None and trace.pixai is not None:
+            trace.pixai.error(category)
 
     def _infer(self, model, path, expected):
         count(self.model_name, "attempted")
@@ -232,12 +240,11 @@ class InferenceJob:
                 (image_id, tag_id, self.source, MODEL_VERSIONS[self.source]),
             )
 
-    @timed("sqlite_write")
     def _flush(self, results: list[Result]):
         if not results:
             return
-        self.conn.execute("BEGIN IMMEDIATE")
-        with self.conn:
+        with span("sqlite_write", self.model_name), self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
             errors = 0
             stored = 0
             updated_reviews = []
@@ -372,7 +379,9 @@ class InferenceJob:
             self._flush(results)
             self._status("interrupted")
             raise
-        except Exception:
+        except Exception as error:
+            if isinstance(error, sqlite3.Error):
+                self._pixai_error("sqlite")
             self._status("interrupted")
             raise
         finally:

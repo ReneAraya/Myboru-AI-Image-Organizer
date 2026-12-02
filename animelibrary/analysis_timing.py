@@ -87,6 +87,7 @@ class AnalysisReport:
     details: tuple
     devices: tuple
     peaks: tuple
+    pixai: dict | None = None
 
     @property
     def total_ns(self):
@@ -105,6 +106,7 @@ class AnalysisTiming:
         self.details = defaultdict(lambda: [0, 0])
         self.devices = set()
         self.peaks = {}
+        self.pixai = None
         self.cuda_events = {}
         self.cuda_pending = set()
         self.cuda_disabled = set()
@@ -150,6 +152,7 @@ class AnalysisTiming:
                   name in ("scope", "eligible", "omitted", "images", "calls", "errors")),
             tuple((name, model, *value) for (name, model), value in self.details.items()),
             tuple(sorted(self.devices)), tuple(sorted(self.peaks.items())),
+            self.pixai.summary() if self.pixai is not None else None,
         )
 
     def remote_payload(self):

@@ -296,9 +296,61 @@ def run_overhead(paths, images, device):
         model.close()
 
 
+def run_pixai_diagnostics(paths, images, device):
+    from animelibrary.ai_model import AiOptions
+    from animelibrary.analysis_report import format_report
+    from animelibrary.analysis_timing import AnalysisTiming, PIXAI, loading
+    from animelibrary.files import quick_record, signature
+    from animelibrary.model_registry import model_bundle, open_model
+    from animelibrary.tag_store import PIXAI_SOURCE
+
+    mixed = []
+    for index, path in enumerate(images):
+        if index % 3 == 0:
+            mixed.append(path)
+            continue
+        variant = path.with_suffix(".jpg" if index % 3 == 1 else ".webp")
+        with Image.open(path) as image:
+            resized = image.resize((1600, 1200) if index % 3 == 1 else (640, 480))
+            with resized:
+                resized.save(variant)
+        mixed.append(variant)
+    expected = [(path, signature(quick_record(path))) for path in mixed]
+    corrupt = images[0].parent / "prueba-invalida.png"
+    corrupt.write_bytes(b"invalid image")
+    bad_stamp = signature(quick_record(corrupt))
+    options = AiOptions(device=device, model=PIXAI_SOURCE)
+    bundle = model_bundle(paths, PIXAI_SOURCE)
+    reference = None
+    reports = []
+    for _ in range(2):
+        trace = AnalysisTiming()
+        with trace.activate(), ExitStack() as stack:
+            with loading(PIXAI):
+                model = open_model(bundle, options)
+            stack.callback(model.close)
+            began = perf_counter()
+            results = [model.predict(path, stamp) for path, stamp in expected]
+            elapsed = perf_counter() - began
+            try:
+                model.predict(corrupt, bad_stamp)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError("La muestra de decodificación inválida se aceptó.")
+        report = trace.snapshot()
+        if dict(report.pixai["errors"]) != {"decode": 1}:
+            raise RuntimeError("El error de decodificación no quedó categorizado.")
+        if reference is not None and results != reference:
+            raise RuntimeError("Las pasadas equivalentes devolvieron etiquetas o puntuaciones diferentes.")
+        reference = results
+        reports.append({"seconds_valid_images": elapsed, "technical_report": format_report(report, "complete")})
+    return {"valid_images_per_pass": len(expected), "identical_results": True, "passes": reports}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("siglip", "pixai", "wd", "faces", "catalog", "overhead"))
+    parser.add_argument("mode", choices=("siglip", "pixai", "wd", "faces", "catalog", "overhead", "pixai-diagnostics"))
     parser.add_argument("--device", choices=("auto", "cpu"), default="auto")
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--copies", action="store_true")
@@ -333,7 +385,7 @@ def main():
         paths.prepare()
         paths.models = ROOT / "data" / "models"
         with redirect_stdout(sys.stderr):
-            if args.mode == "catalog":
+            if args.mode in ("catalog", "pixai-diagnostics"):
                 # PixAI may launch a child interpreter. Give that process the same network guard.
                 guard = root / "sitecustomize.py"
                 guard.write_text("import sys\n" + inspect.getsource(offline) + "\nsys.addaudithook(offline)\n",
@@ -341,8 +393,11 @@ def main():
                 os.environ["PYTHONPATH"] = os.pathsep.join(
                     (str(root), os.environ["PYTHONPATH"]) if os.environ.get("PYTHONPATH") else (str(root),)
                 )
-                report = run_catalog(paths, images, clock, stack, args.device, args.source, args.interrupt,
-                                     args.catalog_series)
+                if args.mode == "catalog":
+                    report = run_catalog(paths, images, clock, stack, args.device, args.source, args.interrupt,
+                                         args.catalog_series)
+                else:
+                    report = run_pixai_diagnostics(paths, images, args.device)
             elif args.mode == "overhead":
                 report = run_overhead(paths, images, args.device)
             else:

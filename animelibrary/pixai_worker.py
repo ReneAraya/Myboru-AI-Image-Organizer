@@ -14,7 +14,8 @@ from .analysis_timing import (AnalysisTiming, PIXAI, active, count, cuda_copy, c
                               device_used, pillow_reads, ram_peak, span, torch_peak)
 from .files import open_original, quick_record, signature
 from .pixai_assets import WEIGHTS, official_assets
-from .raster import ALLOWED_PIL, RasterLimitError, guard_dimensions, guard_file, reduced_image
+from .raster import (ALLOWED_PIL, RasterDecodeError, RasterLimitError, guard_dimensions,
+                     guard_file, reduced_image)
 
 
 KIND_MAP = {
@@ -74,15 +75,21 @@ def interpret(scores, tags, groups, thresholds):
     return labels, uncertain or not any(kind == "visual" for kind, _, _ in labels)
 
 
-def prepare_pixels(stream, file_size, processor):
+def prepare_pixels(stream, file_size, processor, diagnostic=None):
+    if diagnostic is not None:
+        diagnostic["phase"] = "decode"
     guard_file(file_size)
     try:
         with ExitStack() as images:
             with span("read", PIXAI):
                 image = images.enter_context(Image.open(stream, formats=ALLOWED_PIL))
+                if diagnostic is not None:
+                    diagnostic.update(format=image.format, pixels=image.width * image.height)
                 guard_dimensions(image.width, image.height)
                 small = image.width * image.height <= MAX_PIXELS
             if small:
+                if diagnostic is not None:
+                    diagnostic["phase"] = "prepare"
                 with span("prepare", PIXAI), pillow_reads(image, PIXAI):
                     return processor.preprocess(image, return_tensors="pt")["pixel_values"]
     except Image.DecompressionBombError as error:
@@ -93,9 +100,13 @@ def prepare_pixels(stream, file_size, processor):
 
     # Keep extra detail for the official resize, padding and normalization at model input size.
     maximum = processor.size * 2
+    if diagnostic is not None:
+        diagnostic["phase"] = "decode"
     with ExitStack() as images:
         with span("read", PIXAI):
             raster = images.enter_context(reduced_image(stream, file_size, (maximum, maximum), orient=False))
+        if diagnostic is not None:
+            diagnostic["phase"] = "prepare"
         with span("prepare", PIXAI):
             return processor.preprocess(raster, return_tensors="pt")["pixel_values"]
 
@@ -125,7 +136,7 @@ class LocalPixai:
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
 
-        official.F = BoundedAttention(torch)
+        self.attention = official.F = BoundedAttention(torch)
         configured = official.ViTDetClsConfig.from_dict(configuration)
         self.model = official.ViTDetCls.from_pretrained(
             str(location), config=configured, local_files_only=True, use_safetensors=True,
@@ -143,9 +154,10 @@ class LocalPixai:
         return {
             "device": "CUDA" if self.cuda else "CPU",
             "detail": self.torch.cuda.get_device_name(self.device) if self.cuda else "FP32",
+            "runtime": str(self.torch.__version__),
         }
 
-    def predict(self, path: Path, expected: tuple) -> dict:
+    def predict(self, path: Path, expected: tuple, diagnostic=None) -> dict:
         start = perf_counter()
         torch = self.torch
         try:
@@ -155,32 +167,53 @@ class LocalPixai:
                     torch.nn.attention.SDPBackend.MATH,
                 ]) if self.cuda else nullcontext()
             )
+            if diagnostic is not None:
+                diagnostic["phase"] = "read"
             with ExitStack() as original:
                 with span("read", PIXAI):
                     stream, info = original.enter_context(open_original(path))
+                    if diagnostic is not None:
+                        diagnostic["bytes"] = info.size
                     if signature(info) != expected:
+                        if diagnostic is not None:
+                            diagnostic["phase"] = "changed"
                         raise OSError("El archivo cambió después de seleccionarse o indexarse.")
                 with torch.inference_mode():
-                    pixels = prepare_pixels(stream, info.size, self.processor)
+                    pixels = prepare_pixels(stream, info.size, self.processor, diagnostic)
+                if diagnostic is not None:
+                    diagnostic.update(input=(pixels.shape[-1], pixels.shape[-2]), phase="read")
                 with span("read", PIXAI):
                     if signature(quick_record(path)) != expected:
+                        if diagnostic is not None:
+                            diagnostic["phase"] = "changed"
                         raise OSError("El archivo cambió durante la preparación.")
+            if diagnostic is not None:
+                diagnostic["phase"] = "transfer"
 
             if self.cuda:
                 torch.cuda.reset_peak_memory_stats(self.device)
             with torch.inference_mode(), attention:
                 with span("transfer" if self.cuda else "prepare", PIXAI):
                     pixels = pixels.to(self.device, dtype=torch.float32)
+                if diagnostic is not None:
+                    diagnostic["phase"] = "inference"
                 count(PIXAI, "calls")
                 device_used(PIXAI, "CUDA" if self.cuda else "CPU")
                 with cuda_interval(torch, self.device, PIXAI, "gpu_forward"):
                     raw = self.model(pixels)
+                if diagnostic is not None:
+                    diagnostic["phase"] = "output"
                 scores = cuda_copy(raw.float().sigmoid(), PIXAI)[0].tolist()
             peak = torch.cuda.max_memory_reserved(self.device) if self.cuda else None
             if (trace := active()) is not None:
                 trace.peak("VRAM PyTorch · PixAI", peak)
         except torch.OutOfMemoryError as error:
+            if diagnostic is not None:
+                diagnostic["phase"] = "memory"
             raise ModelUnavailable("PixAI agotó la memoria. Selecciona Solo CPU para una prueba de una imagen.") from error
+        if diagnostic is not None:
+            diagnostic["phase"] = "post"
+            diagnostic["attention_disabled"] = not self.attention.full_attention
         with span("post", PIXAI):
             labels, uncertain = interpret(scores, self.tags, self.groups, self.thresholds)
         return {"labels": labels, "uncertain": uncertain,
@@ -197,21 +230,32 @@ def main():
 
     def reply(call, stage, fatal_on_error=False):
         trace = AnalysisTiming() if measuring else None
+        diagnostic = {} if measuring else None
         try:
             with trace.activate() if trace is not None else nullcontext(), redirect_stdout(sys.stderr):
                 with span(stage, PIXAI):
-                    result = call()
+                    result = call(diagnostic)
         except Exception as exc:
             result = {"error": str(exc) or type(exc).__name__,
                       "fatal": fatal_on_error or isinstance(exc, ModelUnavailable)}
+            if diagnostic is not None:
+                category = diagnostic.get("phase", stage)
+                if isinstance(exc, (RasterLimitError, RasterDecodeError, PermissionError, FileNotFoundError, MemoryError)):
+                    category = next(label for kind, label in (
+                        (RasterLimitError, "raster_limit"), (RasterDecodeError, "decode"),
+                        (PermissionError, "permission"), (FileNotFoundError, "absent"), (MemoryError, "memory"),
+                    ) if isinstance(exc, kind))
+                diagnostic["error"] = category
         if trace is not None:
+            diagnostic.pop("phase", None)
+            result["diagnostic"] = diagnostic
             if stage == "load":
                 trace.peak("RAM proceso · PixAI", ram_peak())
             result["timing"] = trace.remote_payload()
         send(result)
         return not result.get("fatal")
 
-    def open_model():
+    def open_model(_diagnostic):
         nonlocal model
         model = LocalPixai(Path(settings["location"]), settings["prefer_cuda"], settings["thresholds"])
         return model.describe()
@@ -226,15 +270,15 @@ def main():
     if not reply(open_model, "load", fatal_on_error=True):
         return 1
 
-    def predict(line):
+    def predict(line, diagnostic):
         request = json.loads(line)
-        return model.predict(Path(request["path"]), tuple(request["signature"]))
+        return model.predict(Path(request["path"]), tuple(request["signature"]), diagnostic)
 
     for line in sys.stdin:
         if measuring and line.strip() == '"memory"':
             send({"peak_ram": ram_peak()})
             continue
-        if not reply(lambda: predict(line), "inference"):
+        if not reply(lambda diagnostic: predict(line, diagnostic), "inference"):
             return 1
     return 0
 
