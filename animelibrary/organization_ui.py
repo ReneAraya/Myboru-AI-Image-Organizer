@@ -338,6 +338,12 @@ class DescriptiveTagDialog(QDialog):
             self.accept()
 
 
+class FilterSelectionCheckBox(QCheckBox):
+    def nextCheckState(self):
+        checked = self.checkState() == Qt.CheckState.Checked
+        self.setCheckState(Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked)
+
+
 class OrganizationPane(QWidget):
     profile_requested = Signal(str)
     analysis_requested = Signal(object, object)
@@ -373,6 +379,9 @@ class OrganizationPane(QWidget):
         self.group_id = None
         self.current = None
         self._analyzing = self._querying = False
+        self._filter_total = 0
+        self._filter_key = self._selection_request = None
+        self._bulk_selection = False
         self._dots = 0
         self.activity_timer = QTimer(self, interval=350)
         self.activity_timer.timeout.connect(self._animate_activity)
@@ -667,7 +676,14 @@ class OrganizationPane(QWidget):
             control.setProperty("compact", True)
         self.pager = PageNavigator(self.first_page, self.prev_page, self.page_label, self.next_page, self.last_page)
         self.pager.requested.connect(lambda page: self.refresh(page, reuse_counts=True))
-        grid_column.addLayout(grid_footer(self.thumbnail_size, self.pager))
+        self.select_filter = FilterSelectionCheckBox("Seleccionar todos los resultados del filtro",
+                                                     objectName="filterSelectAll", tristate=True)
+        self.select_filter.setToolTip("Incluye todas las páginas. Al cambiar el filtro o perfil se limpia esta selección.")
+        self.select_filter.setEnabled(False)
+        self.select_filter.clicked.connect(self._toggle_filter_selection)
+        footer = grid_footer(self.thumbnail_size, self.pager)
+        footer.addWidget(self.select_filter, 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+        grid_column.addLayout(footer)
         gallery.addLayout(grid_column, 1)
         self.drop_panel = QWidget()
         drop = QVBoxLayout(self.drop_panel)
@@ -958,6 +974,44 @@ class OrganizationPane(QWidget):
             "face_filter": self.face_filter.currentData() if self.system in ("real", "both") else None,
         }
 
+    def _sync_filter_selection(self):
+        count = len(self.grid.selected)
+        if not count:
+            self._bulk_selection = False
+        state = (Qt.CheckState.Unchecked if not count else
+                 Qt.CheckState.Checked if count == self._filter_total else Qt.CheckState.PartiallyChecked)
+        self.select_filter.setCheckState(state)
+        self.select_filter.setEnabled(not self._querying and self._selection_request is None and self._filter_total > 0)
+
+    def _toggle_filter_selection(self):
+        if self.select_filter.checkState() == Qt.CheckState.Unchecked:
+            self.grid.clear_picks()
+            return
+
+        request = self._selection_request = object()
+        filters = self._filters()
+        picked = frozenset(self.grid.selected)
+        self._sync_filter_selection()
+
+        def ready(ids):
+            if self._selection_request is request:
+                self._selection_request = None
+                if not self.closed and frozenset(self.grid.selected) == picked:
+                    self._bulk_selection = bool(ids)
+                    self._filter_total = len(ids)
+                    self.grid.select_ids(ids)
+                self._sync_filter_selection()
+            self.idle.emit()
+
+        def failed(message):
+            if self._selection_request is request:
+                self._selection_request = None
+                self._sync_filter_selection()
+                self._error(message)
+            self.idle.emit()
+
+        submit(self.pool, lambda: self._db(lambda conn: org.filtered_ids(conn, **filters)), ready, failed)
+
     def _resize_page(self, capacity):
         if self.closed or capacity == self._page_size:
             return
@@ -977,6 +1031,13 @@ class OrganizationPane(QWidget):
         self.generation += 1
         token = self.generation
         filters = self._filters()
+        filter_key = self.profile, self.system, filters
+        if filter_key != self._filter_key:
+            self._filter_key = filter_key
+            self._filter_total = 0
+            self._selection_request = None
+            if self._bulk_selection:
+                self.grid.clear_picks()
         index = self.index if index is None else index
         anchor = self.current.entry.id if self.current and not self.recycling_view else None
         picked = tuple(self.grid.selected)
@@ -992,6 +1053,7 @@ class OrganizationPane(QWidget):
         self.manual_move.setEnabled(False)
         self.approve.setEnabled(False)
         self._querying = True
+        self._sync_filter_selection()
         self._sync_activity()
 
         def work(conn):
@@ -1034,6 +1096,7 @@ class OrganizationPane(QWidget):
                         self.current = current
                 self._results(page, counts, capacity, incremental=affected is not None)
                 self._querying = False
+                self._sync_filter_selection()
                 self._sync_activity()
             if changed and not self.closed:
                 self.availability_changed.emit(True)
@@ -1045,6 +1108,8 @@ class OrganizationPane(QWidget):
                 self._sync_activity()
                 self.grid.clear()
                 self.grid.setEnabled(True)
+                self._filter_total = 0
+                self._sync_filter_selection()
                 self._error(message)
             self.idle.emit()
 
@@ -1052,6 +1117,7 @@ class OrganizationPane(QWidget):
 
     def _results(self, page, counts, capacity, *, incremental=False):
         rows, total, self.index = page
+        self._filter_total = total
         self._displayed_size = capacity
         visible, identified, review, unknown, approved = counts
         self.counts = counts
@@ -1102,10 +1168,10 @@ class OrganizationPane(QWidget):
         return f"{candidate.name} ({candidate.score:.0%})".replace("%", " %")
 
     def _details(self):
-        selected = self._proposals()
-        count = len(selected)
+        count = len(self._selected_ids())
         self.selection_count.setText("1 seleccionada" if count == 1 else f"{count} seleccionadas")
-        self.manual_move.setEnabled(self.grid.isEnabled() and bool(selected))
+        self.manual_move.setEnabled(self.grid.isEnabled() and bool(count))
+        self._sync_filter_selection()
         visible = self.grid.focused_payload(on_page=True)
         proposals = visible.candidates if visible and self.anime_enabled else ()
         self.label_bar.set_entry(visible.entry if visible else None, proposals)
@@ -1173,13 +1239,26 @@ class OrganizationPane(QWidget):
             item.setToolTip(series.folder)
             self.drop_list.addItem(item)
 
-    def _proposals(self):
-        if self.current is not None:
+    def _selected_ids(self):
+        return (self.current.entry.id,) if self.current is not None else tuple(self.grid.selected)
+
+    def _proposals(self, *, include_viewer=True):
+        if include_viewer and self.current is not None:
             return (self.current,)
-        return tuple(self.grid.selected.values())
+        selected = self.grid.selected
+        if any(proposal is None for proposal in selected.values()):
+            return self._db(lambda conn: org.selected_proposals(conn, tuple(selected), **self._filters()))
+        return tuple(selected.values())
+
+    def selected_entries(self):
+        return tuple(proposal.entry for proposal in self._proposals(include_viewer=False))
 
     def _queue_label_assignment(self, origin, tag_id):
-        entries = tuple(proposal.entry for proposal in self.grid.selected.values())
+        try:
+            entries = self.selected_entries()
+        except (SqlError, OSError, ValueError) as error:
+            self._error(str(error))
+            return
         if not entries and self.current is not None:
             entries = (self.current.entry,)
         # Capture the selection now and defer the write past the button's release event.
@@ -1214,13 +1293,17 @@ class OrganizationPane(QWidget):
         self._apply(proposal=proposal)
 
     def _assign(self, _=False, *, series=None, entries=None, from_candidate=False):
+        try:
+            proposals = self._proposals() if entries is None or series is None else ()
+        except (SqlError, OSError, ValueError) as error:
+            self._error(str(error))
+            return
         if entries is None:
-            entries = tuple(proposal.entry for proposal in self._proposals())
+            entries = tuple(proposal.entry for proposal in proposals)
         if not entries:
             self._error("Selecciona las imágenes que quieres asignar.")
             return
         if series is None:
-            proposals = self._proposals()
             initial = proposals[0].anime.name if len(proposals) == 1 and proposals[0].anime else ""
             series = self._choose(initial)
         if series is None:
@@ -1293,14 +1376,23 @@ class OrganizationPane(QWidget):
         return target.path
 
     def _move_selected(self):
-        if proposals := self._proposals():
-            ids = tuple(proposal.entry.id for proposal in proposals)
+        ids = self._selected_ids()
+        if not ids:
+            return
+        if len(ids) > MOVEMENT_LIMIT:
+            self._error(f"Hay {len(ids)} imágenes seleccionadas. Elige hasta {MOVEMENT_LIMIT} por movimiento.")
+            return
+        try:
+            proposals = self._proposals()
             if all(proposal.entry.image_type == REAL_LIFE for proposal in proposals):
                 target = self._db(lambda conn: storage.destination_location(conn, REAL_LIFE))
                 if target is not None and target.status == "available":
                     self.actions.move(ids, preferred=target.path)
                     return
-            self.actions.move(ids)
+        except (SqlError, OSError, ValueError) as error:
+            self._error(str(error))
+            return
+        self.actions.move(ids)
 
     def _assignment_approved(self, proposal):
         message = f"{len(proposal.entries)} propuestas aprobadas para {proposal.series.name}."
@@ -1416,7 +1508,7 @@ class OrganizationPane(QWidget):
             self._show_menu(self.current, point)
 
     def _show_menu(self, proposal, point):
-        selected = tuple(p.entry.id for p in self._proposals())
+        selected = self._selected_ids()
         menu = self.context_menu(
             proposal.entry, ids=selected if proposal.entry.id in selected else (proposal.entry.id,),
             opener=lambda: self._open(proposal),

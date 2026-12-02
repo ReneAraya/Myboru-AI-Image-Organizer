@@ -80,6 +80,7 @@ QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border-color: #aa95ef; 
 QScrollArea { background: #101420; border: 1px solid #293243; border-radius: 7px; }
 QCheckBox::indicator { width: 13px; height: 13px; border: 1px solid #54617a; border-radius: 3px; background: #111623; }
 QCheckBox::indicator:checked { background: #9e7ff0; border: 2px solid #e1d3ff; }
+QCheckBox#filterSelectAll::indicator:indeterminate { background: #3c2d5f; border: 2px solid #e1d3ff; }
 QListWidget {
     background: #111623; alternate-background-color: #171e2d; border: 1px solid #2c3548;
     border-radius: 6px; selection-background-color: #443965; selection-color: #f3eeff;

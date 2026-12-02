@@ -677,6 +677,15 @@ class TileGrid(QListWidget):
             self.selected[item.data(ENTRY_ROLE).id] = item.data(Qt.ItemDataRole.UserRole)
         self._sync()
 
+    def select_ids(self, ids):
+        existing = self.selected.copy()
+        existing.update((self.item(row).data(ENTRY_ROLE).id, self.item(row).data(Qt.ItemDataRole.UserRole))
+                        for row in range(self.count()))
+        self.anchor = None
+        self.selected.clear()
+        self.selected.update((image_id, existing.get(image_id)) for image_id in ids)
+        self._sync()
+
     def clear_picks(self):
         self.anchor = None
         self.selected.clear()
@@ -703,7 +712,7 @@ class TileGrid(QListWidget):
                 if item.data(ENTRY_ROLE).id in self.selected:
                     return item.data(Qt.ItemDataRole.UserRole)
             return None
-        return next(reversed(self.selected.values()), None)
+        return next((payload for payload in reversed(self.selected.values()) if payload is not None), None)
 
     def _select(self, item, modifiers):
         if item is None:

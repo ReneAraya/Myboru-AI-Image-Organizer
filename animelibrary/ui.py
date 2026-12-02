@@ -174,9 +174,8 @@ class MainWindow(QMainWindow):
             self._launch_label_analysis,
         )
         self.selection_tags.bind(self.library.label_tools, lambda: tuple(self.library.grid.selected.values()))
-        self.selection_tags.bind(self.organization.label_tools, lambda: tuple(
-            proposal.entry for proposal in self.organization.grid.selected.values()
-        ))
+        self.selection_tags.bind(self.organization.label_tools, self.organization.selected_entries,
+                                 selected_ids=self.organization.grid.selected.keys)
         self.organization.analysis_requested.connect(self._analyze_organization_labels)
         for pane in (self.library, self.organization):
             pane.availability_changed.connect(self._availability_changed)

@@ -316,6 +316,12 @@ class FileActions(QObject):
     def move(self, ids, *, preferred=None):
         if not self._available():
             return
+        ids = tuple(dict.fromkeys(ids))
+        if len(ids) > MOVEMENT_LIMIT:
+            self.window.statusBar().showMessage(
+                f"Hay {len(ids)} imágenes seleccionadas. Elige hasta {MOVEMENT_LIMIT} por movimiento.", 10000,
+            )
+            return
         dialog = DestinationDialog(self.window, preferred or self._manual_start(),
                                    self.paths.load_manual_destinations(), self.paths.data)
         if dialog.exec() == QDialog.DialogCode.Accepted:

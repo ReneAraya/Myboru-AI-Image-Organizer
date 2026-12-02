@@ -506,6 +506,18 @@ def filtered_ids(conn, *, state=None, **filters):
     ))
 
 
+def selected_proposals(conn, ids, *, state=None, view_states=False, **filters):
+    """Load off-page metadata only when a selection action needs it."""
+    where, args = _filters(state, view_states=view_states, **filters)
+    query = BASE.format(state_sql=VIEW_STATE if view_states else ANIME_STATE)
+    rows = conn.execute(query + where + " AND i.id IN (SELECT value FROM json_each(?))",
+                        (*args, json.dumps(ids))).fetchall()
+    by_id = {row["id"]: row for row in rows}
+    if len(by_id) != len(ids):
+        raise ValueError("Cambió la disponibilidad de la selección. Vuelve a seleccionar las imágenes.")
+    return tuple(_proposal(conn, by_id[image_id], None) for image_id in ids)
+
+
 def descriptive_tags(conn, image_types, text, *, offset, size):
     kind, args = type_filter(image_types)
     return tuple(row[0] for row in conn.execute(

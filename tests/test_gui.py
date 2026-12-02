@@ -999,6 +999,112 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, before)
 
+    def test_organizer_selects_filter_across_pages_and_rejects_oversized_moves(self):
+        destination = self.paths.project_root / "destino"
+        destination.mkdir()
+        names = ("known-a", "known-b", "known-other", "review", "unknown", "photo")
+        for index, name in enumerate((*names, "organized")):
+            folder = destination if name == "organized" else self.source
+            with Image.new("RGB", (16, 16), (25 * index, 30, 110)) as image:
+                image.save(folder / f"{name}.png")
+        with closing(connect(self.paths.database)) as conn:
+            storage.configure(conn, "source", self.source, self.paths.data)
+            storage.configure(conn, "destination", destination, self.paths.data)
+            self._index_art(conn, (self.source, destination))
+            rows = {row["name"].split(".")[0]: row for row in conn.execute("SELECT * FROM images")}
+            set_image_type(conn, (rows["photo"]["id"],), REAL_LIFE)
+            for name in ("known-a", "known-b", "review", "unknown", "photo"):
+                edit_label(conn, rows[name]["id"], "visual", "coincide")
+            with conn:
+                naruto = ensure_tag(conn, "anime", "naruto")
+                for name, confidence in (("known-a", .92), ("known-b", .93), ("known-other", .94), ("review", .67)):
+                    row = rows[name]
+                    conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,'done',0,NULL)",
+                                 (row["id"], row["sha256"], "fixture"))
+                    conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (row["id"], naruto, PIXAI_SOURCE, confidence))
+            org.analyze(conn)
+
+        window = MainWindow(self.paths, None)
+        window.show()
+        self.addCleanup(self._close_test_window, window)
+        library, pane = window.library, window.organization
+        self.wait_for(lambda: library.grid.isEnabled() and library.grid.count() == 1, "No cargó Biblioteca")
+        library.grid.select_page()
+        library_selection = set(library.grid.selected)
+        window.tabs.setCurrentWidget(pane)
+        self.wait_for(lambda: pane.select_filter.isEnabled(), "No cargó Organizar")
+        pane._resize_page(1)
+        pane._set_content_tag("coincide")
+        pane.state_filter.setCurrentIndex(pane.state_filter.findData(org.IDENTIFIED))
+
+        def select_ready():
+            return pane.select_filter.isEnabled() and not pane._querying and pane.grid.isEnabled()
+
+        self.wait_for(lambda: select_ready() and pane.page_label.text() == "Página 1 / 2", pane.summary.text)
+        expected = {rows[name]["id"] for name in ("known-a", "known-b")}
+        pane.select_filter.click()
+        self.wait_for(lambda: set(pane.grid.selected) == expected and select_ready(), "La selección no incluyó ambas páginas")
+        self.assertEqual(pane.select_filter.checkState(), Qt.CheckState.Checked)
+        self.assertEqual(pane.selection_count.text(), "2 seleccionadas")
+        self.assertEqual(sum(value is None for value in pane.grid.selected.values()), 1)
+        self.assertEqual({entry.id for entry in pane.selected_entries()}, expected)
+        with patch.object(window.file_actions, "move") as move:
+            pane._move_selected()
+            self.assertEqual(set(move.call_args.args[0]), expected)
+        pane.next_page.click()
+        self.wait_for(lambda: select_ready() and pane.page_label.text() == "Página 2 / 2", pane.summary.text)
+        self.assertEqual(set(pane.grid.selected), expected)
+        pane.grid.gesture.emit(pane.grid.item(0), Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(pane.select_filter.checkState(), Qt.CheckState.PartiallyChecked)
+        self.assertEqual(pane.selection_count.text(), "1 seleccionada")
+        pane.select_filter.click()
+        self.wait_for(lambda: pane.select_filter.checkState() == Qt.CheckState.Checked, "No se restauró la selección")
+        pane.select_filter.click()
+        self.assertFalse(pane.grid.selected)
+
+        started, release = Event(), Event()
+        filtered_ids = org.filtered_ids
+
+        def delayed(conn, **filters):
+            started.set()
+            release.wait(3)
+            return filtered_ids(conn, **filters)
+
+        with patch.object(org, "filtered_ids", side_effect=delayed):
+            try:
+                pane.select_filter.click()
+                self.wait_for(started.is_set, "No empezó la selección")
+                pane.state_filter.setCurrentIndex(pane.state_filter.findData(org.REVIEW))
+            finally:
+                release.set()
+            self.wait_for(select_ready, pane.summary.text)
+        self.assertFalse(pane.grid.selected)
+
+        for state, name in ((org.REVIEW, "review"), (org.UNKNOWN, "unknown")):
+            pane.state_filter.setCurrentIndex(pane.state_filter.findData(state))
+            self.wait_for(select_ready, pane.summary.text)
+            self.assertFalse(pane.grid.selected)
+            pane.select_filter.click()
+            self.wait_for(lambda: set(pane.grid.selected) == {rows[name]["id"]}, "El estado no se respetó")
+            self.assertEqual(pane.select_filter.checkState(), Qt.CheckState.Checked)
+        self.assertEqual(set(library.grid.selected), library_selection)
+
+        pane.set_profile("real")
+        self.wait_for(lambda: not pane._querying and pane.grid.isEnabled(), pane.summary.text)
+        self.assertFalse(pane.grid.selected)
+        pane.grid.select_ids(range(1, 2002))
+        with patch.object(window.file_actions, "move") as move:
+            pane._move_selected()
+            move.assert_not_called()
+        self.assertIn("2000", pane.status.text())
+        self.assertEqual(len(pane.grid.selected), 2001)
+        with patch("animelibrary.file_ui.DestinationDialog") as dialog:
+            window.file_actions.move(tuple(pane.grid.selected))
+            dialog.assert_not_called()
+        with closing(connect(self.paths.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM classification_actions").fetchone()[0], 0)
+
     def test_organization_ctrl_shift_and_drag_keep_selection(self):
         for index in range(5):
             with Image.new("RGB", (16, 17), (0, index * 40, 80)) as image:
@@ -2390,6 +2496,8 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(paths.load_manual_destinations(), recent)
 
     def test_file_banner_fills_the_background_and_switches_progress_states(self):
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.app.setStyleSheet(DARK)
         window = QMainWindow()
         self.addCleanup(window.close)
         banner = OperationBanners(window)

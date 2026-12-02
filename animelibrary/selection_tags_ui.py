@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QMenu, QMessageBox
@@ -24,19 +25,30 @@ class SelectionTagActions(QObject):
         self.pool = TaskPool(self)
         self.pool.setMaxThreadCount(1)
 
-    def bind(self, button, selected):
+    def bind(self, button, selected, *, selected_ids=None):
+        def ids():
+            return tuple(selected_ids()) if selected_ids is not None else tuple(entry.id for entry in selected())
+
+        def remove_selected():
+            try:
+                entries = selected()
+            except (OSError, SqlError, ValueError) as error:
+                self._notice(str(error))
+                return
+            self.remove(entries)
+
         menu = QMenu(button)
         menu.setToolTipsVisible(True)
-        remove = menu.addAction(REMOVE + "…", lambda: self.remove(selected()))
+        remove = menu.addAction(REMOVE + "…", remove_selected)
         remove.setToolTip("Retira únicamente las etiquetas descriptivas automáticas y permite restaurarlas.")
-        retag = menu.addAction(RETAG + "…", lambda: self.analyze(tuple(entry.id for entry in selected()), force=True))
+        retag = menu.addAction(RETAG + "…", lambda: self.analyze(ids(), force=True))
         retag.setToolTip("Vuelve a ejecutar los modelos locales para la selección.")
         restore = menu.addAction(RESTORE + "…", self.restore)
         restore.setToolTip("Recupera las etiquetas guardadas en la última retirada del catálogo.")
 
         def update():
             available = self.available()
-            has_selection = available and bool(selected())
+            has_selection = available and bool(ids())
             remove.setEnabled(has_selection)
             retag.setEnabled(has_selection)
             restore.setEnabled(available)
