@@ -151,6 +151,7 @@ class PeopleStrip(QWidget):
         super().__init__()
         self.database, self.pool = database, pool
         self.selector = None
+        self.toggle_groups = None
         self.drag_source = drag_source
         self.offset = self.generation = 0
         self.enabled_scope = self.closed = False
@@ -171,6 +172,9 @@ class PeopleStrip(QWidget):
             self.selector.addItem("Grupos detectados", "detected")
             self.selector.addItem("Grupos establecidos", "established")
             header.addWidget(self.selector)
+            self.toggle_groups = QPushButton("Colapsar grupos faciales", checkable=True, checked=True)
+            self.toggle_groups.toggled.connect(self._toggle_groups)
+            header.addWidget(self.toggle_groups)
         header.addStretch()
         self.clear = QPushButton("Quitar filtro", clicked=lambda: self.requested.emit(None))
         self.review = QPushButton("Revisar grupo…", clicked=self._review)
@@ -202,6 +206,12 @@ class PeopleStrip(QWidget):
     def shows_detected(self):
         return self.selector is not None and self.selector.currentData() == "detected"
 
+    def _toggle_groups(self, expanded):
+        self.toggle_groups.setText("Colapsar grupos faciales" if expanded else "Expandir grupos faciales")
+        for widget in (self.scroll, self.review, self.previous, self.following):
+            widget.setVisible(expanded)
+        self.refresh()
+
     def _mode_changed(self):
         self.offset = 0
         self.scroll.horizontalScrollBar().setValue(0)
@@ -226,6 +236,8 @@ class PeopleStrip(QWidget):
         established = self.selector is not None and not detected
         if self.selector is not None:
             self.show()
+            if not self.toggle_groups.isChecked():
+                return
 
         def load():
             with closing(connect(self.database)) as conn:
@@ -278,7 +290,7 @@ class PeopleStrip(QWidget):
             self.buttons[key] = button
         self.row.addStretch()
         self.set_selected(self.selected, has_other_filter=self.has_other_filter)
-        self.scroll.setVisible(self.selector is not None or bool(records))
+        self.scroll.setVisible(self.toggle_groups.isChecked() if self.toggle_groups is not None else bool(records))
         self.setVisible(self.enabled_scope and (self.selector is not None or bool(records) or self.selected is not None))
 
     def _context(self, button, identifier, point):
