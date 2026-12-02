@@ -19,6 +19,7 @@ from .indexer import ScanCancelled, ScanControl
 from .locations import ACTIVE_IMAGES
 from .model_registry import INFERENCE_TABLES
 from .organization import rebuild_reviews
+from .organization_reanalysis import PIXAI_PENDING_ART, pixai_snapshot
 from .tag_store import AI_SOURCE, MODEL_NAMES, MODEL_VERSIONS, PIXAI_SOURCE, ensure_tag, resolve_tag
 from .tagging import TagSuggestion, normalized_tag
 from .siglip import ImageTypeDecision
@@ -27,6 +28,7 @@ from .type_jobs import count_candidates, save_type_result
 
 RATING_SESSION = f"{PIXAI_SOURCE}:rating"
 SELECTION_SESSION = f"{PIXAI_SOURCE}:selection"
+ORGANIZER_SESSION = f"{PIXAI_SOURCE}:organizer"
 MAX_DUPLICATE_RESULTS = 32
 
 ART_LOCATION = """i.present = 1 AND i.sha256 IS NOT NULL AND i.location_detached=0
@@ -67,6 +69,7 @@ class InferenceJob:
         self, conn: sqlite3.Connection, options: AiOptions, bundle: Bundle, control: ScanControl,
         report: Callable[[InferenceProgress], None], log: Callable[[str], None],
         model_factory=WdModel, *, ratings_only=False, selection=None, analysis_scope=False, force=False,
+        organization_run=None, organization_session=None,
     ):
         self.conn = conn
         self.options = options
@@ -82,6 +85,9 @@ class InferenceJob:
         self.table = INFERENCE_TABLES[self.source]
         self.ratings_only = ratings_only
         self.reanalysis = selection is not None
+        self.organization_run, self.organization_session = organization_run, organization_session
+        self.precision_totals = {"fp32": 0, "fp16": 0}
+        self.precision_fallbacks = 0
         self.analysis_scope, self.force = analysis_scope, force
         self.session_source = RATING_SESSION if ratings_only else self.source
         if self.analysis_scope:
@@ -89,12 +95,14 @@ class InferenceJob:
         if self.reanalysis:
             if self.source != PIXAI_SOURCE or ratings_only or not selection:
                 raise ValueError("El reanálisis requiere una selección y PixAI v1.0.")
-            self.session_source = SELECTION_SESSION
+            self.session_source = SELECTION_SESSION if organization_run is None else ORGANIZER_SESSION
             conn.execute("CREATE TEMP TABLE pixai_selection(id INTEGER PRIMARY KEY, digest BLOB NOT NULL)")
             conn.executemany("INSERT INTO pixai_selection VALUES (?,?)", selection)
             self.pending = f"""{ACTIVE_IMAGES} AND i.image_type='digital_art' AND EXISTS (
                 SELECT 1 FROM pixai_selection s WHERE s.id=i.id AND s.digest=i.sha256
             )"""
+            if organization_run is not None:
+                self.pending += f" AND {PIXAI_PENDING_ART}"
             self.pending_args = ()
         elif ratings_only:
             if self.source != PIXAI_SOURCE:
@@ -125,11 +133,15 @@ class InferenceJob:
 
     @timed("sqlite_write")
     def _start(self, resume: bool) -> sqlite3.Row | None:
-        if resume and self.reanalysis:
+        if resume and self.reanalysis and self.organization_session is None:
             raise ValueError("Vuelve a elegir la selección para iniciar un reanálisis.")
         with self.conn:
             if resume:
-                row = latest_session(self.conn, self.session_source)
+                if self.organization_session is None:
+                    row = latest_session(self.conn, self.session_source)
+                else:
+                    row = self.conn.execute("SELECT * FROM tag_sessions WHERE id=? AND model_source=?",
+                                            (self.organization_session, self.session_source)).fetchone()
                 if row is None or row["status"] == "complete":
                     raise ValueError("No hay una sesión de etiquetado que reanudar.")
                 if row["model_key"] != self.key:
@@ -141,15 +153,20 @@ class InferenceJob:
                     f"SELECT COUNT(*), COALESCE(MAX(i.id), 0) FROM images i WHERE {self.pending}",
                     self.pending_args,
                 ).fetchone()
-                if self.reanalysis and row[0] != self.conn.execute("SELECT count(*) FROM pixai_selection").fetchone()[0]:
+                if self.reanalysis and self.organization_run is None and row[0] != self.conn.execute(
+                    "SELECT count(*) FROM pixai_selection"
+                ).fetchone()[0]:
                     raise ValueError("Cambió la selección. Vuelve a elegir las imágenes disponibles.")
-                if row[0] == 0:
+                if row[0] == 0 and self.organization_run is None:
                     return None
-                self.conn.execute(
+                session_id = self.conn.execute(
                     """INSERT INTO tag_sessions(status, model_key, max_id, total, model_source)
                        VALUES ('running', ?, ?, ?, ?)""", (self.key, row[1], row[0], self.session_source),
-                )
-        return latest_session(self.conn, self.session_source)
+                ).lastrowid
+                if self.organization_run is not None:
+                    self.conn.execute("UPDATE organization_reanalysis SET pixai_session_id=? WHERE id=?",
+                                      (session_id, self.organization_run))
+        return self.conn.execute("SELECT * FROM tag_sessions WHERE id=?", (session_id,)).fetchone()
 
     def _status(self, status: str, *, report=True):
         with span("sqlite_write"), self.conn:
@@ -217,7 +234,10 @@ class InferenceJob:
             return result
 
     def _announce_precision(self, model):
-        self.precision = getattr(model, "precision", None) or getattr(model, "last_precision", None)
+        precision = getattr(model, "precision", None) or getattr(model, "last_precision", None)
+        if self.precision == "fp16" and precision == "fp32":
+            self.precision_fallbacks += 1
+        self.precision = precision
         notice = getattr(model, "precision_notice", "")
         if notice and notice != self.precision_notice:
             self.precision_notice = notice
@@ -259,13 +279,17 @@ class InferenceJob:
             errors = 0
             stored = 0
             updated_reviews = []
+            before_pixai = {}
+            stored_precisions = []
             for result in results:
                 image_id, digest = result.row["id"], result.row["sha256"]
                 current = self.conn.execute(
                     "SELECT 1 FROM images WHERE id = ? AND sha256 = ? AND present = 1",
                     (image_id, digest),
                 ).fetchone()
-                if not current:
+                if not current or (self.organization_run is not None and not self.conn.execute(
+                    f"SELECT 1 FROM images i WHERE i.id=? AND i.sha256=? AND {PIXAI_PENDING_ART}", (image_id, digest),
+                ).fetchone()):
                     continue
                 if self.analysis_scope:
                     self.conn.execute("UPDATE analysis_scope SET handled=1,failed=? WHERE id=?",
@@ -286,6 +310,8 @@ class InferenceJob:
                             record_labels(self.conn, result.row, self.source, f"{self.key}:rating", device,
                                           [(label.kind, label.name, label.confidence) for label in ratings])
                 else:
+                    if self.organization_run is not None:
+                        before_pixai[image_id] = pixai_snapshot(self.conn, image_id)
                     if self.analysis_scope and self.force:
                         staged = self.conn.execute("SELECT pending_art_type FROM analysis_scope WHERE id=?",
                                                    (image_id,)).fetchone()[0]
@@ -311,6 +337,8 @@ class InferenceJob:
                     )
                     self._save_labels(image_id, result.labels)
                     updated_reviews.append(image_id)
+                    if result.precision in self.precision_totals:
+                        stored_precisions.append(result.precision)
                     stored += 1
                 if not self.ratings_only and not ((self.reanalysis or self.analysis_scope) and result.error):
                     self.conn.execute(
@@ -323,12 +351,21 @@ class InferenceJob:
             if updated_reviews:
                 with span("reviews", self.model_name):
                     rebuild_reviews(self.conn, updated_reviews)
+            if before_pixai:
+                self.conn.executemany(
+                    """UPDATE organization_reanalysis_items SET before_pixai=?,after_pixai=?
+                       WHERE run_id=? AND image_id=?""",
+                    ((before, pixai_snapshot(self.conn, image_id), self.organization_run, image_id)
+                     for image_id, before in before_pixai.items()),
+                )
             self.conn.execute(
                 """UPDATE tag_sessions SET total = max(total, processed + ?),
                    processed = processed + ?, errors = errors + ?, last_id = ?
                    WHERE id = ?""",
                 (len(results), len(results), errors, results[-1].row["id"], self.session_id),
             )
+        for precision in stored_precisions:
+            self.precision_totals[precision] += 1
         count(self.model_name, "stored", stored)
         for result in results:
             if result.error:
@@ -389,8 +426,8 @@ class InferenceJob:
                 self._flush(results)
                 self._report()
             self.control.check_cancel()
-            self._status("complete", report=model is not None)
-            if model is None:
+            self._status("complete", report=model is not None or self.organization_run is not None)
+            if model is None and self.organization_run is None:
                 self._report_empty(self.session_id)
         except ScanCancelled:
             self._flush(results)

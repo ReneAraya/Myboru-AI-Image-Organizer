@@ -351,6 +351,7 @@ class OrganizationPane(QWidget):
     profile_requested = Signal(str)
     analysis_requested = Signal(object, object)
     reevaluation_progress = Signal(int, int)
+    pixai_reevaluation_requested = Signal(int)
     labels_changed = Signal()
     group_review_requested = Signal(int)
     group_assignment_requested = Signal(int, object)
@@ -596,6 +597,7 @@ class OrganizationPane(QWidget):
         actions.setToolTipsVisible(True)
         actions.addAction("Reanalizar selección o resultados del filtro…", self._reevaluate)
         actions.addAction("Reanudar reevaluación…", self._resume_reevaluation)
+        actions.addAction("Reanudar PixAI de Organizar…", self._resume_reevaluation_pixai)
         actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
         actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
         actions.addAction("Agrupar series…", self._groups).setToolTip("Asocia varias series a una carpeta física compartida.")
@@ -946,7 +948,8 @@ class OrganizationPane(QWidget):
             scope = f"Selección · {len(rows)} de {len(ids)} imágenes elegibles" if ids else f"Filtro · {len(rows)} imágenes"
             breakdown = "\n".join(f"{label} · {counts[state]}" for state, label in enumerate(org.STATE_LABELS))
             message = (f"{scope}\n{breakdown}\n\n"
-                       f"Reevaluar las etiquetas guardadas en bloques de hasta {reevaluation.BLOCK_SIZE} imágenes.")
+                       f"Reevaluar las etiquetas guardadas en bloques de hasta {reevaluation.BLOCK_SIZE} imágenes.\n"
+                       "Después podrás confirmar qué casos pendientes procesará PixAI.")
             if QMessageBox.question(self, "Reanalizar propuestas", message,
                                     YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == YES:
                 self._run_reevaluation(lambda conn: reevaluation.start(conn, rows), len(rows))
@@ -1008,9 +1011,51 @@ class OrganizationPane(QWidget):
         self.status.setText(f"{status} · {result.completed}/{result.total} · {result.learned} identificadas nuevas · "
                             f"{result.review} en revisión · {result.unknown} sin identificar · "
                             f"{result.changed} propuestas cambiadas · {result.skipped} omitidas · SQLite {result.seconds:.2f} s")
+        if result.status == "complete" and (result.unknown or result.review):
+            self._write(lambda conn: reevaluation.pixai_counts(conn, result.id),
+                        lambda counts: self._offer_reevaluation_pixai(result, counts))
+
+    def _offer_reevaluation_pixai(self, result, counts):
+        unknown, review = counts
+        if not (unknown or review):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Reanálisis selectivo con PixAI")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(plain_label(
+            f"SQLite · {result.seconds:.2f} s · {result.learned} nuevas identificadas · {result.changed} propuestas cambiadas"
+        ))
+        missing = QCheckBox(f"Sin información suficiente · {unknown}", checked=bool(unknown), enabled=bool(unknown))
+        ambiguous = QCheckBox(f"Casos que aún requieren revisión · {review}", enabled=bool(review))
+        layout.addWidget(missing)
+        layout.addWidget(ambiguous)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        launch = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        launch.setText("Ejecutar PixAI")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Terminar")
+        launch.setEnabled(bool(unknown))
+        for checkbox in (missing, ambiguous):
+            checkbox.toggled.connect(lambda _: launch.setEnabled(missing.isChecked() or ambiguous.isChecked()))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == ACCEPTED:
+            flags = missing.isChecked(), ambiguous.isChecked()
+            self._write(lambda conn: reevaluation.request_pixai(conn, result.id, *flags),
+                        lambda count: self.pixai_reevaluation_requested.emit(result.id) if count else
+                        self._error("Cambió el alcance del reanálisis."))
+
+    def _resume_reevaluation_pixai(self):
+        def ready(row):
+            if row is None:
+                self._error("No hay un reanálisis PixAI de Organizar pendiente.")
+            else:
+                self.pixai_reevaluation_requested.emit(row["id"])
+
+        self._write(reevaluation.pending_pixai, ready)
 
     def _undo_reevaluation(self):
-        message = "¿Restaurar las propuestas anteriores al último reanálisis?"
+        message = "¿Restaurar las propuestas y las etiquetas PixAI anteriores al último reanálisis?"
         if QMessageBox.question(self, "Deshacer reanálisis", message,
                                 YES | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != YES:
             return

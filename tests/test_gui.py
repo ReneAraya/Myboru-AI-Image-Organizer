@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QTimer, Qt
 from PySide6.QtGui import QContextMenuEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -2060,6 +2060,28 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(dialog.relations.count(), original)
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica"), [])
+
+    def test_organizer_pixai_preview_requires_opt_in_for_ambiguous_images(self):
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        pane = window.organization
+        launched = []
+        states = []
+        pane.pixai_reevaluation_requested.disconnect(window._reanalyze_organization)
+        pane.pixai_reevaluation_requested.connect(launched.append)
+
+        def approve_preview():
+            dialog = QApplication.activeModalWidget()
+            states.extend((checkbox.text(), checkbox.isChecked()) for checkbox in dialog.findChildren(QCheckBox))
+            dialog.accept()
+
+        result = SimpleNamespace(id=1, seconds=.1, learned=2, changed=3)
+        with patch("animelibrary.organization_reanalysis.request_pixai", return_value=2) as request:
+            QTimer.singleShot(0, approve_preview)
+            pane._offer_reevaluation_pixai(result, (2, 1))
+            self.wait_for(lambda: launched == [1], "No se envió el alcance confirmado a PixAI")
+            self.assertEqual(request.call_args.args[1:], (1, True, False))
+        self.assertEqual(states, [("Sin información suficiente · 2", True), ("Casos que aún requieren revisión · 1", False)])
 
     def test_organization_toolbar_fits_controls_and_reuses_overflow_menus(self):
         toolbar = OrganizationActions()

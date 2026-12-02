@@ -20,6 +20,7 @@ from .indexer import ScanControl
 from .model_registry import (
     exclusive_inference, import_model, installed_bundle, missing_model_dependencies, model_bundle, open_model,
 )
+from .organization_reanalysis import pixai_outcome, pixai_work
 from .pixai_assets import PIXAI_FOLDER, WEIGHTS
 from .tag_store import AI_SOURCE, MODEL_NAMES, PIXAI_SOURCE, add_aliases, catalog_entries
 
@@ -40,11 +41,12 @@ class AiWorker(QThread):
     failed = Signal(str)
     model_state = Signal(str, str)
 
-    def __init__(self, paths, resume, parent, *, ratings_only=False, selection=None):
+    def __init__(self, paths, resume, parent, *, ratings_only=False, selection=None, organization_run=None):
         super().__init__(parent)
         self.paths, self.resume = paths, resume
         self.ratings_only = ratings_only
         self.selection = selection
+        self.organization_run = organization_run
         self.control = ScanControl()
         self.completed = False
 
@@ -53,7 +55,7 @@ class AiWorker(QThread):
         last_status = None
         try:
             options = load_options(self.paths)
-            if self.ratings_only or self.selection is not None:
+            if self.ratings_only or self.selection is not None or self.organization_run is not None:
                 options = replace(options, model=PIXAI_SOURCE)
             source = options.model
             bundle = installed_bundle(self.paths, source)
@@ -70,13 +72,29 @@ class AiWorker(QThread):
             with exclusive_inference(), closing(connect(self.paths.database)) as conn:
                 self.model_state.emit(source, "Preparando el modelo…")
                 scope = {} if self.selection is None else {"selection": self.selection}
+                resume = self.resume
+                if self.organization_run is not None:
+                    selection, session = pixai_work(conn, self.organization_run)
+                    if not selection:
+                        raise ValueError("Ya no quedan imágenes en este alcance.")
+                    scope = {"selection": selection, "organization_run": self.organization_run, "organization_session": session}
+                    resume = session is not None
+                    self.message.emit(f"Alcance aprobado · {len(selection)} imágenes · "
+                                      f"Precisión solicitada · {PIXAI_PRECISIONS[options.pixai_precision]}")
                 job = InferenceJob(
                     conn, options, bundle, self.control, report, self.message.emit, open_model,
                     ratings_only=self.ratings_only, **scope,
                 )
                 try:
-                    job.run(self.resume)
+                    job.run(resume)
                 finally:
+                    if self.organization_run is not None:
+                        totals = job.precision_totals
+                        self.message.emit(f"Resultados guardados en esta pasada · FP32 {totals['fp32']} · FP16 mixto {totals['fp16']} · "
+                                          f"Recuperaciones a FP32 {job.precision_fallbacks}")
+                        stored, identified, review, unknown = pixai_outcome(conn, self.organization_run)
+                        self.message.emit(f"Alcance PixAI · {stored}/{len(selection)} guardadas · {identified} identificadas · "
+                                          f"{review} en revisión · {unknown} sin identificar")
                     if job.inference_seconds:
                         self.message.emit(f"Tiempo de llamadas a {MODEL_NAMES[source]} · {job.inference_seconds:.2f} s")
             self.completed = last_status == "complete"
@@ -627,7 +645,10 @@ class TagsPane(QWidget):
     def reanalyze(self, selection):
         return self._launch(False, selection=selection)
 
-    def _launch(self, resume, *, ratings_only=False, selection=None):
+    def reanalyze_organization(self, run_id):
+        return self._launch(False, organization_run=run_id)
+
+    def _launch(self, resume, *, ratings_only=False, selection=None, organization_run=None):
         if self.worker is not None or self.closing:
             return
         if not self.settings.art_enabled:
@@ -640,7 +661,7 @@ class TagsPane(QWidget):
         if not resume:
             self.log.clear()
         self.ratings_only = ratings_only
-        self.reanalysis = selection is not None
+        self.reanalysis = selection is not None or organization_run is not None
         if not resume or self._shown_progress is not self.latest:
             self._elapsed_seconds = None
         self._elapsed_seconds = self._elapsed_seconds or 0.0
@@ -658,7 +679,8 @@ class TagsPane(QWidget):
         if self.banners is not None:
             self.banners.resolve("tags")
             self.banners.process("tags", "Etiquetado", message, cancel=self._cancel)
-        worker = AiWorker(self.paths, resume, self, ratings_only=ratings_only, selection=selection)
+        worker = AiWorker(self.paths, resume, self, ratings_only=ratings_only, selection=selection,
+                          organization_run=organization_run)
         self.worker = worker
         worker.progress.connect(self._show)
         worker.message.connect(self.log.appendPlainText)
@@ -731,6 +753,8 @@ class TagsPane(QWidget):
             else:
                 self._stop_elapsed_time()
         device = f" · {progress.device}" if progress.device else ""
+        if progress.precision in PIXAI_PRECISIONS:
+            device += f" · {PIXAI_PRECISIONS[progress.precision]}"
         if not self.cancelling or progress.status in ("cancelled", "complete", "interrupted", "empty"):
             if self.reanalysis:
                 activity = "Reanálisis con PixAI · "

@@ -7,6 +7,7 @@ from time import perf_counter
 from . import organization as org
 from .indexer import ScanCancelled
 from .locations import ACTIVE_IMAGES
+from .tag_store import PIXAI_SOURCE
 
 
 BLOCK_SIZE = 128
@@ -15,6 +16,9 @@ PENDING_ART = f"""{ACTIVE_IMAGES} AND i.image_type='digital_art'
     AND NOT EXISTS (
         SELECT 1 FROM file_operation_items item JOIN organization_jobs job ON job.operation_id=item.operation_id
         WHERE item.image_id=i.id AND item.digest=i.sha256 AND item.state='complete' AND item.destination=i.path
+    )"""
+PIXAI_PENDING_ART = PENDING_ART + """ AND NOT EXISTS (
+        SELECT 1 FROM organization_review r WHERE r.image_id=i.id AND r.digest=i.sha256 AND r.state=0
     )"""
 REVIEW_VALUES = "json_array(r.state,r.tag_id,r.candidates,r.crossover,r.approved,r.excluded)"
 REVIEW_SNAPSHOT = f"CASE WHEN r.image_id IS NOT NULL THEN {REVIEW_VALUES} END"
@@ -126,6 +130,102 @@ def evaluate(conn, run_id, control, report):
     return summary(conn, run_id)
 
 
+# A formerly ambiguous image requires explicit opt-in even if it lost all candidates.
+OPTIONAL_PIXAI = "(initial_state=1 OR coalesce(json_extract(after_review,'$[0]'),2)=1)"
+PIXAI_CANDIDATE = "review_done=1 AND skipped=0 AND coalesce(json_extract(after_review,'$[0]'),2)!=0"
+
+
+def pixai_counts(conn, run_id):
+    return tuple(conn.execute(
+        f"""SELECT coalesce(sum(NOT {OPTIONAL_PIXAI}),0),coalesce(sum({OPTIONAL_PIXAI}),0)
+            FROM organization_reanalysis_items WHERE run_id=? AND {PIXAI_CANDIDATE}""", (run_id,),
+    ).fetchone())
+
+
+def request_pixai(conn, run_id, unknown, review):
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        marked = conn.execute(
+            f"""UPDATE organization_reanalysis_items SET send_to_pixai=1
+                WHERE run_id=? AND {PIXAI_CANDIDATE}
+                AND ((? AND NOT {OPTIONAL_PIXAI}) OR (? AND {OPTIONAL_PIXAI}))
+                AND EXISTS (SELECT 1 FROM organization_reanalysis run WHERE run.id=run_id
+                            AND run.status='complete' AND run.pixai_requested=0 AND run.undone_at IS NULL)""",
+            (run_id, unknown, review),
+        ).rowcount
+        if marked:
+            conn.execute("UPDATE organization_reanalysis SET pixai_requested=1 WHERE id=?", (run_id,))
+        return marked
+
+
+def pending_pixai(conn):
+    return conn.execute(
+        """SELECT run.id FROM organization_reanalysis run LEFT JOIN tag_sessions s ON s.id=run.pixai_session_id
+           WHERE run.pixai_requested=1 AND run.undone_at IS NULL AND coalesce(s.status,'')!='complete'
+           ORDER BY run.id DESC LIMIT 1""",
+    ).fetchone()
+
+
+def pixai_work(conn, run_id):
+    run = conn.execute(
+        """SELECT pixai_session_id FROM organization_reanalysis
+           WHERE id=? AND pixai_requested=1 AND undone_at IS NULL""", (run_id,),
+    ).fetchone()
+    if run is None:
+        raise ValueError("Este reanálisis ya no está disponible.")
+    selection = tuple(tuple(row) for row in conn.execute(
+        """SELECT image_id,digest FROM organization_reanalysis_items
+           WHERE run_id=? AND send_to_pixai=1 ORDER BY image_id""", (run_id,),
+    ))
+    return selection, run["pixai_session_id"]
+
+
+def pixai_outcome(conn, run_id):
+    return tuple(conn.execute(
+        """WITH outcome AS (
+            SELECT after_pixai,coalesce(json_extract(json_extract(after_pixai,'$.review'),'$[0]'),
+                                        json_extract(after_review,'$[0]'),2) AS state
+            FROM organization_reanalysis_items WHERE run_id=? AND send_to_pixai=1
+        )
+        SELECT coalesce(sum(after_pixai IS NOT NULL),0),coalesce(sum(state=0),0),
+               coalesce(sum(state=1),0),coalesce(sum(state=2),0) FROM outcome""", (run_id,),
+    ).fetchone())
+
+
+def pixai_snapshot(conn, image_id):
+    labels = [tuple(row) for row in conn.execute(
+        """SELECT t.tag_id,t.confidence,p.model_version,p.generated_at FROM image_tags t
+           LEFT JOIN tag_provenance p USING(image_id,tag_id,source)
+           WHERE t.image_id=? AND t.source=? ORDER BY t.tag_id""", (image_id, PIXAI_SOURCE),
+    )]
+    inference = conn.execute(
+        "SELECT hex(digest),model_key,state,uncertain,message FROM pixai_inference WHERE image_id=?", (image_id,),
+    ).fetchone()
+    active = conn.execute(
+        "SELECT hex(digest),source FROM active_image_specialist WHERE image_id=?", (image_id,),
+    ).fetchone()
+    return json.dumps({"labels": labels, "inference": tuple(inference) if inference else None,
+                       "active": tuple(active) if active else None, "review": _snapshots(conn, (image_id,))[image_id]})
+
+
+def _restore_pixai(conn, image_id, snapshot):
+    data = json.loads(snapshot)
+    conn.execute("DELETE FROM image_tags WHERE image_id=? AND source=?", (image_id, PIXAI_SOURCE))
+    for tag, confidence, version, timestamp in data["labels"]:
+        conn.execute("INSERT INTO image_tags VALUES (?,?,?,?)", (image_id, tag, PIXAI_SOURCE, confidence))
+        if version is not None:
+            conn.execute("INSERT INTO tag_provenance VALUES (?,?,?,?,?)", (image_id, tag, PIXAI_SOURCE, version, timestamp))
+    conn.execute("DELETE FROM pixai_inference WHERE image_id=?", (image_id,))
+    if data["inference"] is not None:
+        digest, key, state, uncertain, message = data["inference"]
+        conn.execute("INSERT INTO pixai_inference VALUES (?,?,?,?,?,?)",
+                     (image_id, bytes.fromhex(digest), key, state, uncertain, message))
+    conn.execute("DELETE FROM active_image_specialist WHERE image_id=?", (image_id,))
+    if data["active"] is not None:
+        digest, source = data["active"]
+        conn.execute("INSERT INTO active_image_specialist VALUES (?,?,?)", (image_id, bytes.fromhex(digest), source))
+
+
 def restore_review(conn, image_id, digest, payload):
     conn.execute("DELETE FROM organization_review WHERE image_id=? AND digest=?", (image_id, digest))
     if payload is not None:
@@ -144,18 +244,33 @@ def undo(conn):
             return 0, 0
         changed = skipped = 0
         for row in conn.execute(
-            f"""SELECT item.image_id,item.digest,item.before_review,item.after_review,{REVIEW_SNAPSHOT} AS current,
+            f"""SELECT item.image_id,item.digest,item.before_review,item.after_review,item.before_pixai,item.after_pixai,
+                       {REVIEW_SNAPSHOT} AS current,
                        i.id IS NOT NULL AS eligible
                 FROM organization_reanalysis_items item
                 LEFT JOIN images i ON i.id=item.image_id AND i.sha256=item.digest AND {PENDING_ART}
                 {org.REVIEW_JOIN}
-                WHERE item.run_id=? AND item.review_done=1 AND item.skipped=0 AND item.before_review IS NOT item.after_review""",
+                WHERE item.run_id=? AND item.review_done=1 AND item.skipped=0
+                    AND (item.before_review IS NOT item.after_review OR item.after_pixai IS NOT NULL)""",
             (run["id"],),
         ):
-            if not row["eligible"] or row["after_review"] != row["current"]:
+            image_id = row["image_id"]
+            target_review = row["before_review"]
+            if not row["eligible"]:
                 skipped += 1
                 continue
-            restore_review(conn, row["image_id"], row["digest"], row["before_review"])
+            if row["after_pixai"] is not None:
+                if row["after_pixai"] != pixai_snapshot(conn, image_id):
+                    skipped += 1
+                    continue
+                phase_review = json.loads(row["before_pixai"])["review"]
+                if phase_review != row["after_review"]:
+                    target_review = phase_review
+                _restore_pixai(conn, image_id, row["before_pixai"])
+            elif row["after_review"] != row["current"]:
+                skipped += 1
+                continue
+            restore_review(conn, image_id, row["digest"], target_review)
             changed += 1
         conn.execute("UPDATE organization_reanalysis SET undone_at=CURRENT_TIMESTAMP WHERE id=?", (run["id"],))
         return changed, skipped

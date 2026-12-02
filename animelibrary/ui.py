@@ -177,6 +177,7 @@ class MainWindow(QMainWindow):
         self.selection_tags.bind(self.organization.label_tools, self.organization.selected_entries,
                                  selected_ids=self.organization.grid.selected.keys)
         self.organization.analysis_requested.connect(self._analyze_organization_labels)
+        self.organization.pixai_reevaluation_requested.connect(self._reanalyze_organization)
         for pane in (self.library, self.organization):
             pane.availability_changed.connect(self._availability_changed)
             shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), pane)
@@ -343,6 +344,13 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentWidget(self.analysis)
             return True
         return False
+
+    def _reanalyze_organization(self, run_id):
+        if self.tags.reanalyze_organization(run_id):
+            self.analysis.specialist_toggle.setChecked(True)
+            self.tabs.setCurrentWidget(self.analysis)
+        else:
+            self.statusBar().showMessage("PixAI quedó pendiente. Puedes iniciarlo desde Herramientas de Organizar.", 9000)
 
     def _analyze_organization_labels(self, ids, filters):
         self.selection_tags.analyze(

@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -9,6 +10,8 @@ from unittest.mock import patch
 from PIL import Image
 
 from animelibrary import locations as storage, organization as org, organization_reanalysis as reevaluation
+from animelibrary.ai_model import AiOptions, Bundle, save_options
+from animelibrary.ai_ui import AiWorker
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
@@ -19,6 +22,7 @@ from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.siglip import ImageTypeDecision
 from animelibrary.type_jobs import save_type_result
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for, set_review
+from animelibrary.tagging import TagSuggestion
 from animelibrary.win_actions import rename_unique
 
 
@@ -389,6 +393,81 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(tuple(map(tuple, self.conn.execute("SELECT * FROM organization_review ORDER BY image_id"))), original)
         self.assertTrue(all(path.is_file() for path in paths.values()))
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_selective_pixai_uses_current_precision_resumes_and_undoes_only_automatic_labels(self):
+        paths = [self.image(self.source, f"pixai-{i}.png", (i, 0, 3)) for i in range(3)]
+        rows = self.index()
+        pending, later, ambiguous = (rows[path] for path in paths)
+        set_image_type(self.conn, tuple(row["id"] for row in rows.values()), DIGITAL_ART)
+        for row in (pending, later):
+            self.predict(row, (("prediccion_debil", .1),))
+            edit_label(self.conn, row["id"], "visual", "etiqueta_confirmada")
+        self.predict(ambiguous, (("naruto", .91), ("dragon_ball", .91)))
+        org.analyze(self.conn)
+        original = [reevaluation.pixai_snapshot(self.conn, row["id"]) for row in (pending, later, ambiguous)]
+        run = reevaluation.start(self.conn, reevaluation.preview(self.conn, ()))
+        reevaluation.evaluate(self.conn, run, ScanControl(), lambda *_: None)
+        self.assertEqual(reevaluation.pixai_counts(self.conn, run), (2, 1))
+        self.assertEqual(reevaluation.request_pixai(self.conn, run, True, False), 2)
+        self.assertEqual(reevaluation.request_pixai(self.conn, run, True, True), 0)
+        requested = []
+        seen = []
+        reports = []
+        messages = []
+        errors = []
+        bundle = Bundle(self.paths.data, "synthetic", PIXAI_SOURCE)
+
+        class Model:
+            device = "CUDA"
+
+            def __init__(self, _bundle, options):
+                requested.append(options.pixai_precision)
+                self.precision = self.last_precision = options.pixai_precision
+
+            def predict(self, path, expected):
+                seen.append(path.name)
+                return [TagSuggestion("anime", "naruto_shippuuden", PIXAI_SOURCE, .96),
+                        TagSuggestion("character", "uzumaki_naruto", PIXAI_SOURCE, .95)], False
+
+        def guarded_report(worker, progress):
+            reports.append(progress)
+            if progress.processed == 1 and progress.status == "running":
+                worker.control.cancel()
+
+        options = AiOptions(model=AI_SOURCE)
+        save_options(self.paths, replace(options, pixai_precision="fp16"))
+        with patch("animelibrary.ai_ui.installed_bundle", return_value=bundle), patch("animelibrary.ai_ui.open_model", Model):
+            worker = AiWorker(self.paths, False, None, organization_run=run)
+            worker.progress.connect(lambda progress: guarded_report(worker, progress))
+            worker.message.connect(messages.append)
+            worker.failed.connect(errors.append)
+            worker.run()
+            self.assertEqual(reports[-1].status, "cancelled")
+            self.assertEqual(reevaluation.pending_pixai(self.conn)[0], run)
+            self.assertEqual(len(seen), 1)
+            save_options(self.paths, replace(options, pixai_precision="fp32"))
+            resumed = AiWorker(self.paths, False, None, organization_run=run)
+            resumed.progress.connect(reports.append)
+            resumed.message.connect(messages.append)
+            resumed.failed.connect(errors.append)
+            resumed.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(requested, ["fp16", "fp32"])
+        self.assertEqual(reports[-1].status, "complete")
+        self.assertEqual(reports[-1].processed, 2)
+        self.assertEqual(seen, ["pixai-0.png", "pixai-1.png"])
+        self.assertTrue(any("FP16 mixto 1" in message for message in messages))
+        self.assertEqual(reevaluation.pixai_outcome(self.conn, run), (2, 2, 0, 0))
+        self.assertIsNone(reevaluation.pending_pixai(self.conn))
+        for row in (pending, later):
+            self.assertEqual({tag.name for tag in labels_for(self.conn, row["id"])},
+                             {"etiqueta_confirmada", "naruto_shippuuden", "uzumaki_naruto"})
+        self.assertEqual(reevaluation.pixai_snapshot(self.conn, ambiguous["id"]), original[2])
+        self.assertEqual(reevaluation.undo(self.conn), (2, 0))
+        self.assertEqual([reevaluation.pixai_snapshot(self.conn, row["id"]) for row in (pending, later, ambiguous)], original)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM analysis_label_runs").fetchone()[0], 4)
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertTrue(all(path.is_file() for path in paths))
 
     def test_incremental_proposals_keep_decisions_and_rollback_with_labels(self):
         paths = [self.image(self.source, f"{number}.png", (number, 20, 0)) for number in range(5)]
