@@ -81,6 +81,7 @@ class AnalysisProgress:
     model_times: tuple[tuple[str, float], ...] = ()
     timing: AnalysisReport | None = None
     emitted_ns: int = 0
+    specialist_precision: str | None = None
 
 
 class AnalysisJob:
@@ -327,7 +328,8 @@ class AnalysisJob:
             if update.status != "empty":
                 self._update(status="running" if update.status == "complete" else update.status,
                              phase_total=update.total, processed=update.processed,
-                             specialized=update.processed - update.errors, errors=initial_errors + update.errors)
+                             specialized=update.processed - update.errors, errors=initial_errors + update.errors,
+                             specialist_precision=update.precision)
 
         inference = InferenceJob(
             self.conn, self.options, self.bundle, self.control, report, self.log, self.make_specialist,

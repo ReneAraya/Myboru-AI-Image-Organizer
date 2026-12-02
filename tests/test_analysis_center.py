@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox, QTabWidget
 
-from animelibrary.ai_model import AiOptions, Bundle
+from animelibrary.ai_model import AiOptions, Bundle, load_options
 from animelibrary.analysis_plan import AnalysisPlan, run_plan
 from animelibrary.analysis_report import format_report
 from animelibrary.database import Catalog, connect
@@ -13,6 +13,7 @@ from animelibrary.face_review import confirm_faces
 from animelibrary.face_review_ui import FaceReviewDialog
 from animelibrary.face_store import faces_for_image
 from animelibrary.indexer import Indexer, ScanControl
+from animelibrary.image_types import DIGITAL_ART, set_image_type
 from animelibrary.locations import configure
 from animelibrary.organization import filtered_ids
 from animelibrary.people_strip import _portrait, cards
@@ -80,6 +81,54 @@ class AnalysisCenterTests(FaceFixture):
             make_siglip=open_visual, make_specialist=open_art, art_enabled=True, analyze_faces=faces,
         )
         return result, visual, open_art, previews, progress, messages
+
+    def test_precision_change_applies_to_next_worker_without_saving_other_settings(self):
+        app, conn = self.app(), self.catalog()
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close, app, window)
+        options, seen = window.ai_settings, []
+        self.assertEqual(options.pixai_precision.currentData(), "fp32")
+        bundle = Bundle(self.paths.models, "fixture", PIXAI_SOURCE)
+
+        class Model(Specialist):
+            device = "CUDA"
+
+            def __init__(self, precision):
+                self.precision = self.last_precision = precision
+
+        def factory(_, config):
+            seen.append(config.pixai_precision)
+            return Model(config.pixai_precision)
+
+        def run(name, value):
+            self.picture(self.source / name, value)
+            Indexer(Catalog(conn), self.paths.data, ScanControl()).run((self.source,))
+            image_id = conn.execute("SELECT id FROM images WHERE name=?", (name,)).fetchone()[0]
+            set_image_type(conn, (image_id,), DIGITAL_ART)
+            window.analysis._start_worker(AnalysisPlan(run_type=False))
+            self._wait(app, lambda: window.analysis.worker is None)
+            self.assertEqual(window.analysis.progress.status, "complete")
+            self.assertEqual(window.analysis.progress.specialized, 1)
+            return image_id
+
+        with patch("animelibrary.analysis_ui.model_bundle", return_value=bundle), patch(
+            "animelibrary.analysis_ui.open_model", side_effect=factory
+        ):
+            first = run("arte-fp32.png", 3)
+            history = tuple(conn.execute("SELECT * FROM analysis_label_runs WHERE image_id=?", (first,)).fetchone())
+            options.thresholds["general"].setValue(.75)
+            options.pixai_precision.setCurrentIndex(options.pixai_precision.findData("fp16"))
+            persisted = load_options(self.paths)
+            self.assertEqual(persisted.pixai_precision, "fp16")
+            self.assertEqual(persisted.pixai_general, AiOptions().pixai_general)
+            second = run("arte-fp16.png", 6)
+
+        self.assertEqual(seen, ["fp32", "fp16"])
+        self.assertEqual(window.analysis.progress.specialist_precision, "fp16")
+        self.assertEqual(tuple(conn.execute("SELECT * FROM analysis_label_runs WHERE image_id=?", (first,)).fetchone()),
+                         history)
+        self.assertEqual(conn.execute("SELECT device FROM analysis_label_runs WHERE image_id=?", (second,)).fetchone()[0],
+                         "CUDA · FP16 mixto")
 
     def test_source_action_discovers_registered_files_without_selection_and_reuses_results(self):
         conn = self.catalog()

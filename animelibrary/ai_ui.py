@@ -209,12 +209,30 @@ class AiSettingsPane(QWidget):
         self.primary.currentIndexChanged.connect(self._pick_primary)
         self.device.setCurrentIndex(self.device.findData(options.device))
         self.pixai_precision.setCurrentIndex(self.pixai_precision.findData(options.pixai_precision))
+        self.pixai_precision.currentIndexChanged.connect(self._save_precision)
         for category, value in options.pixai_thresholds.items():
             self.thresholds[category].setValue(value)
         self.general.setValue(options.general)
         self.character.setValue(options.character)
         self.batch.setCurrentIndex(self.batch.findData(options.batch))
         self.refresh_model_status()
+
+    def _save_precision(self):
+        precision = self.pixai_precision.currentData()
+        previous = self.saved_options
+        if precision == previous.pixai_precision:
+            return
+        options = replace(previous, pixai_precision=precision)
+        try:
+            save_options(self.paths, options)
+        except (OSError, ValueError) as error:
+            with QSignalBlocker(self.pixai_precision):
+                self.pixai_precision.setCurrentIndex(self.pixai_precision.findData(previous.pixai_precision))
+            self.notice.setText(f"No se pudo guardar la precisión de PixAI. {error}")
+            return
+        self.saved_options = options
+        self.notice.setText(f"El próximo análisis solicitará {PIXAI_PRECISIONS[precision]} para PixAI.")
+        self.changed.emit()
 
     def select_model(self, source):
         options = replace(self.saved_options, model=source)

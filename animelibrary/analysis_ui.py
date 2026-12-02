@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .ai_model import ModelUnavailable, load_options
+from .ai_model import ModelUnavailable, PIXAI_PRECISIONS, load_options
 from .analysis_jobs import AnalysisProgress
 from .analysis_plan import AnalysisPlan, initial_steps, run_plan
 from .analysis_report import ProgressMeasurements, format_report
@@ -400,6 +400,8 @@ class AnalysisPane(QWidget):
                      "specialist": "Etiquetado de Arte digital", "faces": "Detección y reconocimiento facial",
                      "save": "Guardando y finalizando resultados",
                      "index": f"Buscando en rutas de origen · {progress.indexed} imágenes indexadas"}[progress.phase]
+            if progress.phase == "specialist" and progress.specialist_precision in PIXAI_PRECISIONS:
+                phase += f" · PixAI {PIXAI_PRECISIONS[progress.specialist_precision]}"
             message = ("En pausa · " if progress.status == "paused" else "") + phase
             if self.worker is not None:
                 paused = progress.status == "paused"

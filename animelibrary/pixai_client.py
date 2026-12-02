@@ -58,6 +58,7 @@ class PixaiModel:
             }, 180)
             self.device = reply["device"]
             self.detail = reply["detail"]
+            self.precision = reply.get("precision", "fp32")
             self.precision_notice = reply.get("precision_notice", "")
             self.report_memory = timing
             if self.metrics is not None:
@@ -98,6 +99,7 @@ class PixaiModel:
         if metrics is not None and prediction:
             metrics.record(trace.clock() - start, timing, diagnostic, failed="error" in result)
         if prediction:
+            self.precision = result.get("precision", self.precision)
             self.precision_notice = result.get("precision_notice", self.precision_notice)
         if "error" in result:
             if metrics is not None:

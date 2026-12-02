@@ -56,6 +56,8 @@ COUNTS = {
     "attempted": "imágenes intentadas",
     "images": "imágenes procesadas",
     "calls": "llamadas de inferencia",
+    "fp16_calls": "inferencias FP16 mixto",
+    "fp32_calls": "inferencias FP32",
     "text_calls": "llamadas de codificación de texto",
     "loads": "cargas",
     "typed": "tipos guardados",

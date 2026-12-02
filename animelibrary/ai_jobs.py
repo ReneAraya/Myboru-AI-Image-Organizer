@@ -50,6 +50,7 @@ class InferenceProgress:
     errors: int
     device: str = ""
     pending_types: int = 0
+    precision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +120,7 @@ class InferenceJob:
         self.duplicate_hits = 0
         self.duplicate_results = OrderedDict()
         self.precision_notice = ""
+        self.precision = None
         self.pending_types = 0
 
     @timed("sqlite_write")
@@ -165,7 +167,7 @@ class InferenceJob:
             row = self.conn.execute("SELECT * FROM tag_sessions WHERE id = ?", (self.session_id,)).fetchone()
         self.report(InferenceProgress(
             row["id"], row["status"], row["total"], row["processed"], row["errors"],
-            self.device, self.pending_types,
+            self.device, self.pending_types, self.precision,
         ))
 
     @timed("sqlite_read")
@@ -215,6 +217,7 @@ class InferenceJob:
             return result
 
     def _announce_precision(self, model):
+        self.precision = getattr(model, "precision", None) or getattr(model, "last_precision", None)
         notice = getattr(model, "precision_notice", "")
         if notice and notice != self.precision_notice:
             self.precision_notice = notice

@@ -197,6 +197,7 @@ class LocalPixai:
         if diagnostic is not None:
             diagnostic["phase"] = "inference"
         count(PIXAI, "calls")
+        count(PIXAI, f"{self.precision}_calls")
         device_used(PIXAI, "CUDA" if self.cuda else "CPU")
         with cuda_interval(torch, self.device, PIXAI, "gpu_forward"):
             with autocast_fp16(self) if self.precision == "fp16" else nullcontext():
@@ -215,11 +216,17 @@ class LocalPixai:
         full_attention = self.attention.full_attention
         try:
             return self._evaluate(pixels, diagnostic)
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as error:
             if self.precision != "fp16":
                 raise
+            if isinstance(error, self.torch.OutOfMemoryError):
+                reason = "VRAM insuficiente"
+            elif isinstance(error, ValueError):
+                reason = "puntuaciones inválidas"
+            else:
+                reason = "fallo de ejecución CUDA"
         self.precision = "fp32"
-        self.precision_notice = "PixAI pasó a FP32 tras un fallo de FP16 mixto y seguirá en FP32 en esta sesión."
+        self.precision_notice = f"PixAI pasó a FP32 por {reason} en FP16 mixto y seguirá en FP32 en esta sesión."
         self.attention.full_attention = full_attention
         if diagnostic is not None:
             diagnostic["precision_fallback"] = True
@@ -299,7 +306,7 @@ def main():
             result = {"error": str(exc) or type(exc).__name__,
                       "fatal": fatal_on_error or isinstance(exc, ModelUnavailable)}
             if model is not None:
-                result["precision_notice"] = model.precision_notice
+                result.update(precision=model.precision, precision_notice=model.precision_notice)
             if diagnostic is not None:
                 category = diagnostic.get("phase", stage)
                 if isinstance(exc, (RasterLimitError, RasterDecodeError, PermissionError, FileNotFoundError, MemoryError)):

@@ -44,7 +44,7 @@ class PixaiTests(unittest.TestCase):
         model.precision = "fp16"
         model.attention = SimpleNamespace(full_attention=True)
         cache = Mock()
-        model.torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=cache))
+        model.torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=cache), OutOfMemoryError=MemoryError)
         modes = []
 
         def inference(pixels, diagnostic):
