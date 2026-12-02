@@ -191,6 +191,7 @@ La instalación de dependencias y la descarga manual del modelo pueden requerir 
 - La evaluación de lotes FP32 compara rendimiento, memoria y etiquetas de PixAI en CUDA. [Benchmark de PixAI 3.4.8](docs/lotes-pixai-3.4.8.md).
 - [Diagnóstico y benchmark de PixAI 3.4.9](docs/diagnostico-pixai-3.4.9.md).
 - [PixAI en RTX 2060, limitación de potencia y alternativas FP32/FP16](docs/diagnostico-pixai-3.4.10.md).
+- [Comparar FP32, FP16 e híbrido de PixAI con una carpeta de solo lectura](docs/comparar-precision-pixai-3.4.11.md).
 
 La lectura de dimensiones WebP se basa en la [especificación del contenedor](https://developers.google.com/speed/webp/docs/riff_container), la [especificación WebP sin pérdida](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification) y el [formato VP8](https://datatracker.ietf.org/doc/html/rfc6386).
 
