@@ -31,14 +31,20 @@ class FranchiseDialog(QDialog):
         form.addRow("Etiqueta de obra o personaje", self.member)
         form.addRow("Franquicia principal", self.franchise)
         layout.addLayout(form)
+        self.editing = None
         add = QPushButton("Guardar relación", clicked=self._save)
         layout.addWidget(add)
         self.relations = QListWidget()
         layout.addWidget(self.relations, 1)
+        actions = QHBoxLayout()
+        edit = QPushButton("Editar relación seleccionada", clicked=self._edit)
         remove = QPushButton("Quitar relación seleccionada", clicked=self._remove)
-        remove.setEnabled(False)
-        self.relations.currentItemChanged.connect(lambda item, _: remove.setEnabled(item is not None))
-        layout.addWidget(remove)
+        for action in (edit, remove):
+            action.setEnabled(False)
+            self.relations.currentItemChanged.connect(lambda item, _, button=action: button.setEnabled(item is not None))
+            actions.addWidget(action)
+        actions.addWidget(QPushButton("Deshacer relación", clicked=self._undo))
+        layout.addLayout(actions)
         self.notice = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         layout.addWidget(self.notice)
         closer = QPushButton("Cerrar", clicked=self.accept)
@@ -53,13 +59,37 @@ class FranchiseDialog(QDialog):
             kind = "Obra" if row["kind"] == "anime" else "Personaje"
             item = QListWidgetItem(f"{kind} · {row['member']} → {org.anime_name(row['franchise'])}")
             item.setData(USER, (row["member_id"], row["franchise_id"]))
+            item.setData(USER + 1, (row["kind"], row["member"], row["franchise"]))
             self.relations.addItem(item)
+
+    def _edit(self):
+        item = self.relations.currentItem()
+        if item is not None:
+            self.editing = item.data(USER)
+            kind, member, franchise = item.data(USER + 1)
+            self.kind.setCurrentIndex(self.kind.findData(kind))
+            self.member.setText(member)
+            self.franchise.setText(franchise)
+            self.notice.setText("Edita los campos y pulsa Guardar relación.")
+
+    def _undo(self):
+        try:
+            with closing(connect(self.database)) as conn:
+                changed = org.undo_franchise_change(conn)
+            self.changed |= changed
+            self.editing = None
+            self._refresh()
+            self.notice.setText("Último cambio revertido." if changed else "No hay cambios para deshacer.")
+        except (OSError, SqlError, ValueError) as error:
+            self.notice.setText(str(error))
 
     def _save(self):
         try:
             with closing(connect(self.database)) as conn:
-                org.save_franchise_relation(conn, self.kind.currentData(), self.member.text(), self.franchise.text())
-            self.changed = True
+                self.changed |= org.save_franchise_relation(
+                    conn, self.kind.currentData(), self.member.text(), self.franchise.text(), previous=self.editing,
+                )
+            self.editing = None
             self._refresh()
             self.notice.setText("Relación guardada.")
         except (OSError, SqlError, ValueError) as error:
@@ -73,6 +103,7 @@ class FranchiseDialog(QDialog):
             with closing(connect(self.database)) as conn:
                 org.remove_franchise_relation(conn, *item.data(USER))
             self.changed = True
+            self.editing = None
             self._refresh()
             self.notice.setText("Relación retirada.")
         except (OSError, SqlError, ValueError) as error:
@@ -99,6 +130,11 @@ class GroupsDialog(QDialog):
         self.folder.setMaxLength(100)
         line.addWidget(self.folder, 1)
         layout.addLayout(line)
+        self.franchise = QLineEdit(maxLength=240)
+        self.franchise.setPlaceholderText("Franquicia principal (opcional)")
+        self.franchise.setAccessibleName("Franquicia principal")
+        self.franchise.setToolTip("Si la indicas al guardar, cada serie queda vinculada globalmente a esta franquicia.")
+        layout.addWidget(self.franchise)
 
         columns = QHBoxLayout()
         catalog = QVBoxLayout()
@@ -168,6 +204,7 @@ class GroupsDialog(QDialog):
     def _load_group(self, *_):
         gid = self.groups.currentData()
         self.folder.setText(self.groups.currentText() if gid is not None else "")
+        self.franchise.clear()
         self.members.clear()
         self.delete.setEnabled(gid is not None)
         self.review_button.setEnabled(gid is not None)
@@ -200,14 +237,23 @@ class GroupsDialog(QDialog):
 
     def _save(self):
         ids = tuple(self.members.item(i).data(USER).id for i in range(self.members.count()))
+        franchise = self.franchise.text().strip()
+        if franchise and QMessageBox.question(
+            self, "Confirmar franquicia",
+            f"¿Vincular las series del grupo a «{franchise}» en todo el catálogo?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
         try:
-            gid = self._db(lambda conn: org.save_group(conn, self.folder.text(), ids, self.groups.currentData()))
-        except (ValueError, OSError) as error:
+            gid = self._db(lambda conn: org.save_group(
+                conn, self.folder.text(), ids, self.groups.currentData(), franchise=franchise,
+            ))
+        except (ValueError, OSError, SqlError) as error:
             self.notice.setText(str(error))
             return
         self.changed = True
         self._load_groups(gid)
-        self.notice.setText("Grupo guardado. Revisa las imágenes ordenadas para preparar una reorganización.")
+        self.notice.setText("Grupo y franquicia guardados." if franchise else "Grupo guardado.")
 
     def _delete(self):
         gid = self.groups.currentData()

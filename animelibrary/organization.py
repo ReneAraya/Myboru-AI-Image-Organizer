@@ -234,34 +234,70 @@ def franchise_relations(conn, franchise=""):
     ).fetchall()
 
 
-def save_franchise_relation(conn, kind, member, franchise):
+def _link_franchise(conn, kind, member_id, franchise_id):
+    if member_id == franchise_id:
+        raise ValueError("Una obra no puede pertenecer a sí misma.")
+    if conn.execute("""SELECT 1 FROM organization_franchise_links
+                       WHERE kind='anime' AND member_id=?""", (franchise_id,)).fetchone():
+        raise ValueError("El destino debe ser la franquicia principal de la obra.")
+    if kind == "anime":
+        if conn.execute("SELECT 1 FROM organization_franchise_links WHERE franchise_id=?", (member_id,)).fetchone():
+            raise ValueError("Una franquicia principal con relaciones no puede agregarse como obra.")
+        linked = conn.execute("SELECT franchise_id FROM organization_franchise_links WHERE member_id=?",
+                              (member_id,)).fetchone()
+        if linked is not None and linked[0] != franchise_id:
+            raise ValueError("La obra ya pertenece a una franquicia. Edita su relación existente.")
+    return conn.execute("INSERT OR IGNORE INTO organization_franchise_links VALUES (?,?,?)",
+                        (member_id, franchise_id, kind)).rowcount
+
+
+def _delete_franchise_link(conn, member_id, franchise_id):
+    row = conn.execute("DELETE FROM organization_franchise_links WHERE member_id=? AND franchise_id=? RETURNING kind",
+                       (member_id, franchise_id)).fetchone()
+    if row is None:
+        raise ValueError("La relación ya no está disponible.")
+    return (row["kind"], member_id, franchise_id)
+
+
+def _record_franchise_change(conn, removed, added):
+    if removed or added:
+        conn.execute("INSERT INTO organization_franchise_changes(changes) VALUES (?)",
+                     (json.dumps({"removed": removed, "added": added}),))
+
+
+def save_franchise_relation(conn, kind, member, franchise, *, previous=None):
     if kind not in ("anime", "character"):
         raise ValueError("Elige una obra o un personaje.")
     conn.execute("BEGIN IMMEDIATE")
     with conn:
-        member_id = ensure_tag(conn, kind, member)
-        franchise_id = ensure_tag(conn, "anime", franchise)
-        if member_id == franchise_id:
-            raise ValueError("Una obra no puede pertenecer a sí misma.")
-        if conn.execute("""SELECT 1 FROM organization_franchise_links
-                           WHERE kind='anime' AND member_id=?""", (franchise_id,)).fetchone():
-            raise ValueError("El destino debe ser la franquicia principal de la obra.")
-        if kind == "anime":
-            if conn.execute("SELECT 1 FROM organization_franchise_links WHERE franchise_id=?",
-                            (member_id,)).fetchone():
-                raise ValueError("Una franquicia principal con relaciones no puede agregarse como obra.")
-            linked = conn.execute("SELECT franchise_id FROM organization_franchise_links WHERE member_id=?",
-                                  (member_id,)).fetchone()
-            if linked is not None and linked[0] != franchise_id:
-                raise ValueError("La obra ya pertenece a una franquicia. Quita primero esa relación.")
-        conn.execute("INSERT OR IGNORE INTO organization_franchise_links VALUES (?,?,?)",
-                     (member_id, franchise_id, kind))
+        link = (kind, ensure_tag(conn, kind, member), ensure_tag(conn, "anime", franchise))
+        if previous == link[1:]:
+            return False
+        removed = [_delete_franchise_link(conn, *previous)] if previous else []
+        added = [link] if _link_franchise(conn, *link) else []
+        _record_franchise_change(conn, removed, added)
+        return bool(removed or added)
 
 
 def remove_franchise_relation(conn, member_id, franchise_id):
     with conn:
-        conn.execute("DELETE FROM organization_franchise_links WHERE member_id=? AND franchise_id=?",
-                     (member_id, franchise_id))
+        _record_franchise_change(conn, [_delete_franchise_link(conn, member_id, franchise_id)], [])
+
+
+def undo_franchise_change(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        row = conn.execute("""SELECT id,changes FROM organization_franchise_changes
+                              WHERE undone_at IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+        if row is None:
+            return False
+        change = json.loads(row["changes"])
+        for _, member, franchise in change["added"]:
+            _delete_franchise_link(conn, member, franchise)
+        for link in change["removed"]:
+            _link_franchise(conn, *link)
+        conn.execute("UPDATE organization_franchise_changes SET undone_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
+        return True
 
 
 def group_list(conn):
@@ -274,13 +310,17 @@ def group_members(conn, group_id):
     ))
 
 
-def save_group(conn, name, members, group_id=None):
+def save_group(conn, name, members, group_id=None, *, franchise=None):
     title = folder_name(name)
     key = path_key(Path(title))
     ids = set(members)
     if len(ids) < 2:
         raise ValueError("Selecciona al menos dos series distintas.")
+    conn.execute("BEGIN IMMEDIATE")
     with conn:
+        franchise_id = ensure_tag(conn, "anime", franchise) if franchise else None
+        if franchise_id is not None:
+            ids.add(franchise_id)
         used = conn.execute("SELECT id FROM anime_groups WHERE folder_key=?", (key,)).fetchone()
         if used and used["id"] != group_id:
             raise ValueError("Otro grupo usa esa carpeta.")
@@ -303,6 +343,13 @@ def save_group(conn, name, members, group_id=None):
                 raise ValueError("El grupo ya no existe.")
             conn.execute("DELETE FROM anime_group_members WHERE group_id=?", (group_id,))
         conn.executemany("INSERT INTO anime_group_members VALUES (?,?)", ((tag_id, group_id) for tag_id in sorted(ids)))
+        if franchise_id is not None:
+            added = []
+            for tag_id in sorted(ids - {franchise_id}):
+                link = ("anime", tag_id, franchise_id)
+                if _link_franchise(conn, *link):
+                    added.append(link)
+            _record_franchise_change(conn, [], added)
     return group_id
 
 

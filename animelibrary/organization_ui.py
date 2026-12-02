@@ -1229,7 +1229,7 @@ class OrganizationPane(QWidget):
             return
         dialog.exec()
         if dialog.changed:
-            self._analyze()
+            self.status.setText("Relaciones guardadas. Puedes reevaluar las propuestas de Organizar cuando lo decidas.")
 
     def _groups(self):
         if not self.can_edit():

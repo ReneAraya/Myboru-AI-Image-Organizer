@@ -295,6 +295,41 @@ class OrganizationTests(unittest.TestCase):
         org.remove_franchise_relation(self.conn, work["member_id"], work["franchise_id"])
         self.assertEqual(len(org.franchise_relations(self.conn, "franquicia local")), 1)
 
+    def test_group_confirms_global_franchise_and_relation_history(self):
+        other = self.source.parent / "another-source"
+        self.image(self.source, "fate-a.png", (0, 0, 1))
+        self.image(other, "fate-b.png", (0, 0, 2))
+        storage.configure(self.conn, "source", other, self.paths.data, adding_source=True)
+        Indexer(Catalog(self.conn), self.paths.data, ScanControl()).run((self.source, other))
+        rows = self.conn.execute("SELECT * FROM images ORDER BY id").fetchall()
+        for row in rows:
+            self.predict(row, (("fate/grand_order", .93), ("fate_(series)", .92)))
+        org.analyze(self.conn)
+        self.assertEqual({p.state for p in self.proposals().values()}, {org.REVIEW})
+        works = tuple(ensure_tag(self.conn, "anime", name) for name in ("fate/grand_order", "fate_(series)"))
+        self.conn.commit()
+        org.save_group(self.conn, "Destino Fate", works)
+        self.assertEqual(org.franchise_relations(self.conn, "fate"), [])
+        group = org.group_list(self.conn)[0]["id"]
+        org.save_group(self.conn, "Destino Fate", works, group, franchise="Fate")
+        self.assertEqual({p.state for p in self.proposals().values()}, {org.REVIEW})
+        with closing(connect(self.paths.database)) as reopened:
+            links = org.franchise_relations(reopened, "fate")
+            self.assertEqual({r["member"] for r in links}, {"fate/grand_order", "fate_(series)"})
+        org.analyze(self.conn)
+        self.assertEqual({(p.state, p.anime.name, p.anime.folder) for p in self.proposals().values()},
+                         {(org.IDENTIFIED, "Fate", "Destino Fate")})
+        old = next(link for link in links if link["member"] == "fate/grand_order")
+        self.assertFalse(org.save_franchise_relation(self.conn, "anime", old["member"], "Fate"))
+        org.save_franchise_relation(self.conn, "anime", old["member"], "Otra saga",
+                                    previous=(old["member_id"], old["franchise_id"]))
+        edited, = org.franchise_relations(self.conn, "otra saga")
+        org.remove_franchise_relation(self.conn, edited["member_id"], edited["franchise_id"])
+        self.assertTrue(org.undo_franchise_change(self.conn))
+        self.assertEqual(len(org.franchise_relations(self.conn, "otra saga")), 1)
+        self.assertTrue(org.undo_franchise_change(self.conn))
+        self.assertEqual(len(org.franchise_relations(self.conn, "fate")), 2)
+
     def test_incremental_proposals_keep_decisions_and_rollback_with_labels(self):
         paths = [self.image(self.source, f"{number}.png", (number, 20, 0)) for number in range(5)]
         indexed = self.index()
