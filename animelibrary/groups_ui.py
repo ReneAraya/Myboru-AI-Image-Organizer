@@ -1,17 +1,48 @@
 from contextlib import closing
 from sqlite3 import Error as SqlError
 
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QComboBox, QCompleter, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout,
 )
 
 from . import organization as org
 from .database import connect
+from .franchise_names import FranchiseSuggestions, display_name, resolve_name
 
 
 USER = Qt.ItemDataRole.UserRole
+
+
+class TagCompleter(QCompleter):
+    def __init__(self, field, suggest):
+        super().__init__(field)
+        self.items = QStandardItemModel(self)
+        self.setModel(self.items)
+        self.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self.setMaxVisibleItems(10)
+        self.suggest = suggest
+        field.setCompleter(self)
+        field.textEdited.connect(self.update_matches)
+
+    def pathFromIndex(self, index):
+        return index.data(USER) or ""
+
+    def update_matches(self, text):
+        matches = self.suggest(text)
+        self.items.clear()
+        for key in matches:
+            name = display_name(key)
+            item = QStandardItem(f"{name} · {key}" if name != key else key)
+            item.setData(key, USER)
+            self.items.appendRow(item)
+        if matches:
+            self.setCompletionPrefix("")
+            self.complete()
+        else:
+            self.popup().hide()
 
 
 class FranchiseDialog(QDialog):
@@ -27,6 +58,11 @@ class FranchiseDialog(QDialog):
         self.kind.addItem("Personaje", "character")
         self.member = QLineEdit(maxLength=240)
         self.franchise = QLineEdit(maxLength=240)
+        with closing(connect(self.database)) as conn:
+            self.suggestions = FranchiseSuggestions(conn)
+        self.member_completion = TagCompleter(self.member, lambda text: self.suggestions.find(self.kind.currentData(), text))
+        self.franchise_completion = TagCompleter(self.franchise, lambda text: self.suggestions.find("anime", text))
+        self.kind.currentIndexChanged.connect(lambda _: self.member_completion.popup().hide())
         form.addRow("Tipo de relación", self.kind)
         form.addRow("Etiqueta de obra o personaje", self.member)
         form.addRow("Franquicia principal", self.franchise)
@@ -57,7 +93,9 @@ class FranchiseDialog(QDialog):
             rows = org.franchise_relations(conn)
         for row in rows:
             kind = "Obra" if row["kind"] == "anime" else "Personaje"
-            item = QListWidgetItem(f"{kind} · {row['member']} → {org.anime_name(row['franchise'])}")
+            member, franchise = row["member"], row["franchise"]
+            item = QListWidgetItem(f"{kind} · {display_name(member)} → {display_name(franchise)}")
+            item.setToolTip(f"{member} → {franchise}")
             item.setData(USER, (row["member_id"], row["franchise_id"]))
             item.setData(USER + 1, (row["kind"], row["member"], row["franchise"]))
             self.relations.addItem(item)
@@ -85,15 +123,32 @@ class FranchiseDialog(QDialog):
 
     def _save(self):
         try:
+            kind = self.kind.currentData()
+            typed = (self.member.text().strip(), self.franchise.text().strip())
             with closing(connect(self.database)) as conn:
-                self.changed |= org.save_franchise_relation(
-                    conn, self.kind.currentData(), self.member.text(), self.franchise.text(), previous=self.editing,
-                )
+                keys = (resolve_name(conn, kind, typed[0]), resolve_name(conn, "anime", typed[1]))
+                if keys != typed and not self._confirm_keys(typed, keys):
+                    return
+                changed = org.save_franchise_relation(conn, kind, *keys, previous=self.editing)
+            self.changed |= changed
             self.editing = None
+            self.suggestions.add(kind, keys[0])
+            self.suggestions.add("anime", keys[1])
             self._refresh()
-            self.notice.setText("Relación guardada.")
+            self.notice.setText("Relación guardada." if changed else "La relación ya está guardada.")
         except (OSError, SqlError, ValueError) as error:
             self.notice.setText(str(error))
+
+    def _confirm_keys(self, typed, keys):
+        message = QMessageBox(self)
+        message.setWindowTitle("Confirmar relación")
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setText(f"{typed[0]} → {typed[1]}\n\nIdentificadores que se guardarán\n{keys[0]} → {keys[1]}")
+        message.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
+        message.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        message.button(QMessageBox.StandardButton.Save).setText("Guardar relación")
+        message.button(QMessageBox.StandardButton.Cancel).setText("Cancelar")
+        return message.exec() == QMessageBox.StandardButton.Save
 
     def _remove(self):
         item = self.relations.currentItem()
@@ -108,164 +163,3 @@ class FranchiseDialog(QDialog):
             self.notice.setText("Relación retirada.")
         except (OSError, SqlError, ValueError) as error:
             self.notice.setText(str(error))
-
-
-class GroupsDialog(QDialog):
-    def __init__(self, database, parent):
-        super().__init__(parent)
-        self.database = database
-        self.changed = False
-        self.review_group = None
-        self.setWindowTitle("Agrupar series en una carpeta")
-        self.resize(680, 460)
-        layout = QVBoxLayout(self)
-        line = QHBoxLayout()
-        self.groups = QComboBox()
-        self.groups.setToolTip("Elige el grupo de series que quieres editar.")
-        self.groups.setAccessibleName("Grupo de series")
-        self.groups.currentIndexChanged.connect(self._load_group)
-        line.addWidget(self.groups, 1)
-        self.folder = QLineEdit()
-        self.folder.setPlaceholderText("Nombre de la carpeta compartida")
-        self.folder.setMaxLength(100)
-        line.addWidget(self.folder, 1)
-        layout.addLayout(line)
-        self.franchise = QLineEdit(maxLength=240)
-        self.franchise.setPlaceholderText("Franquicia principal (opcional)")
-        self.franchise.setAccessibleName("Franquicia principal")
-        self.franchise.setToolTip("Si la indicas al guardar, cada serie queda vinculada globalmente a esta franquicia.")
-        layout.addWidget(self.franchise)
-
-        columns = QHBoxLayout()
-        catalog = QVBoxLayout()
-        catalog.addWidget(QLabel("Series del catálogo"))
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Buscar por nombre o alias")
-        self.search.setMaxLength(240)
-        catalog.addWidget(self.search)
-        self.found = QListWidget()
-        self.found.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.found.itemDoubleClicked.connect(lambda _: self._add())
-        catalog.addWidget(self.found, 1)
-        self._button("Añadir selección →", self._add, catalog).setToolTip("Incorpora las series seleccionadas al grupo.")
-        columns.addLayout(catalog, 1)
-
-        assigned = QVBoxLayout()
-        assigned.addWidget(QLabel("Series del grupo"))
-        self.members = QListWidget()
-        self.members.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        assigned.addWidget(self.members, 1)
-        self._button("Quitar selección", self._remove, assigned).setToolTip("Separa las series seleccionadas de este grupo.")
-        columns.addLayout(assigned, 1)
-        layout.addLayout(columns, 1)
-        self.notice = QLabel()
-        self.notice.setTextFormat(Qt.TextFormat.PlainText)
-        self.notice.setWordWrap(True)
-        layout.addWidget(self.notice)
-        row = QHBoxLayout()
-        self._button("Guardar grupo", self._save, row).setToolTip("Guarda la carpeta común y las series que la comparten.")
-        self.delete = self._button("Eliminar grupo…", self._delete, row)
-        self.delete.setToolTip("Quita la agrupación y conserva las series y sus imágenes.")
-        self.review_button = self._button("Revisar imágenes ordenadas", self._review, row)
-        self.review_button.setToolTip("Revisa las imágenes ya organizadas que podrían moverse al destino del grupo.")
-        row.addStretch()
-        self._button("Cerrar", self.reject, row).setToolTip("Vuelve a Organizar.")
-        layout.addLayout(row)
-
-        self.timer = QTimer(self)
-        self.timer.setInterval(140)
-        self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self._search)
-        self.search.textChanged.connect(lambda _: self.timer.start())
-        self._load_groups()
-        self._search()
-
-    @staticmethod
-    def _button(text, callback, layout):
-        button = QPushButton(text)
-        button.setAutoDefault(False)
-        button.clicked.connect(callback)
-        layout.addWidget(button)
-        return button
-
-    def _db(self, work):
-        with closing(connect(self.database)) as conn:
-            return work(conn)
-
-    def _load_groups(self, current=None):
-        with QSignalBlocker(self.groups):
-            self.groups.clear()
-            self.groups.addItem("Nuevo grupo", None)
-            for group in self._db(org.group_list):
-                self.groups.addItem(group["folder"], group["id"])
-            self.groups.setCurrentIndex(max(0, self.groups.findData(current)))
-        self._load_group()
-
-    def _load_group(self, *_):
-        gid = self.groups.currentData()
-        self.folder.setText(self.groups.currentText() if gid is not None else "")
-        self.franchise.clear()
-        self.members.clear()
-        self.delete.setEnabled(gid is not None)
-        self.review_button.setEnabled(gid is not None)
-        if gid is not None:
-            for series in self._db(lambda conn: org.group_members(conn, gid)):
-                self._item(self.members, series)
-
-    @staticmethod
-    def _item(widget, series):
-        item = QListWidgetItem(series.name)
-        item.setData(USER, series)
-        widget.addItem(item)
-
-    def _search(self):
-        self.found.clear()
-        for series in self._db(lambda conn: org.search_series(conn, self.search.text())):
-            self._item(self.found, series)
-
-    def _add(self):
-        known = {self.members.item(i).data(USER).id for i in range(self.members.count())}
-        for item in self.found.selectedItems():
-            series = item.data(USER)
-            if series.id not in known:
-                self._item(self.members, series)
-                known.add(series.id)
-
-    def _remove(self):
-        for item in self.members.selectedItems():
-            self.members.takeItem(self.members.row(item))
-
-    def _save(self):
-        ids = tuple(self.members.item(i).data(USER).id for i in range(self.members.count()))
-        franchise = self.franchise.text().strip()
-        if franchise and QMessageBox.question(
-            self, "Confirmar franquicia",
-            f"¿Vincular las series del grupo a «{franchise}» en todo el catálogo?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            gid = self._db(lambda conn: org.save_group(
-                conn, self.folder.text(), ids, self.groups.currentData(), franchise=franchise,
-            ))
-        except (ValueError, OSError, SqlError) as error:
-            self.notice.setText(str(error))
-            return
-        self.changed = True
-        self._load_groups(gid)
-        self.notice.setText("Grupo y franquicia guardados." if franchise else "Grupo guardado.")
-
-    def _delete(self):
-        gid = self.groups.currentData()
-        if gid is not None and QMessageBox.question(
-            self, "Eliminar grupo", "¿Restaurar el destino individual de las series de este grupo?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
-            self._db(lambda conn: org.remove_group(conn, gid))
-            self.changed = True
-            self._load_groups()
-            self.notice.setText("Asociaciones retiradas. Los archivos siguen en sus carpetas.")
-
-    def _review(self):
-        self.review_group = self.groups.currentData()
-        self.accept()

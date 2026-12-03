@@ -17,7 +17,7 @@ from . import organization_reanalysis as reevaluation
 from .background import TaskPool, submit
 from .database import connect
 from .face_review_ui import PersonFilter
-from .groups_ui import FranchiseDialog, GroupsDialog
+from .groups_ui import FranchiseDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanControl
 from .profiles import PROFILES
@@ -600,7 +600,6 @@ class OrganizationPane(QWidget):
         actions.addAction("Reanudar PixAI de Organizar…", self._resume_reevaluation_pixai)
         actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
         actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
-        actions.addAction("Agrupar series…", self._groups).setToolTip("Asocia varias series a una carpeta física compartida.")
         actions.addAction("Relaciones de franquicias…", self._franchises).setToolTip(
             "Configura las obras y los personajes que pertenecen a una franquicia principal."
         )
@@ -1382,18 +1381,6 @@ class OrganizationPane(QWidget):
         dialog.exec()
         if dialog.changed:
             self.status.setText("Relaciones guardadas. Puedes reevaluar las propuestas de Organizar cuando lo decidas.")
-
-    def _groups(self):
-        if not self.can_edit():
-            self._error("Espera a que termine la operación activa.")
-            return
-        dialog = GroupsDialog(self.paths.database, self)
-        dialog.exec()
-        if dialog.changed:
-            self.refresh()
-        if dialog.review_group is not None:
-            if root := self._selected_root():
-                self.actions.reorganize_group(root, dialog.review_group)
 
     def _load_drop_targets(self):
         if not self.drop_panel.isVisible() or self.closed:

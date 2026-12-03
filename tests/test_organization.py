@@ -15,13 +15,15 @@ from animelibrary.ai_ui import AiWorker
 from animelibrary.config import AppPaths
 from animelibrary.database import Catalog, connect, initialize
 from animelibrary.file_ops import FileOperations
+from animelibrary.files import path_key
+from animelibrary.franchise_names import FranchiseSuggestions, resolve_name
 from animelibrary.analysis_store import GENERAL_KEY, record_labels
 from animelibrary.general_labels import SOURCE as GENERAL_SOURCE
 from animelibrary.image_types import DIGITAL_ART, REAL_LIFE, UNCLASSIFIED, set_image_type
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.siglip import ImageTypeDecision
 from animelibrary.type_jobs import save_type_result
-from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for, set_review
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, add_aliases, edit_label, ensure_tag, labels_for, set_review
 from animelibrary.tagging import TagSuggestion
 from animelibrary.win_actions import rename_unique
 
@@ -128,7 +130,12 @@ class OrganizationTests(unittest.TestCase):
         entries = (origin, other)
         conflicts = org.label_assignment_conflicts(self.conn, entries, series)
         self.assertEqual({image for image, _ in conflicts}, {id1})
-        org.save_group(self.conn, "Grupo de prueba", (series.id, conflicts[0][1]))
+        org.analyze(self.conn)
+        with self.conn:
+            group = self.conn.execute("INSERT INTO anime_groups(folder,folder_key) VALUES (?,?)",
+                                      ("Grupo de prueba", path_key(Path("Grupo de prueba")))).lastrowid
+            self.conn.executemany("INSERT INTO anime_group_members VALUES (?,?)",
+                                  ((identifier, group) for identifier in (series.id, conflicts[0][1])))
         with self.assertRaisesRegex(ValueError, "confirmaciones cambiaron"):
             org.assign(self.conn, entries, series, label_origin=(origin, anime_id))
         originals = {path: path.read_bytes() for path in files}
@@ -299,7 +306,7 @@ class OrganizationTests(unittest.TestCase):
         org.remove_franchise_relation(self.conn, work["member_id"], work["franchise_id"])
         self.assertEqual(len(org.franchise_relations(self.conn, "franquicia local")), 1)
 
-    def test_group_confirms_global_franchise_and_relation_history(self):
+    def test_global_franchise_persists_across_locations_and_can_be_undone(self):
         other = self.source.parent / "another-source"
         self.image(self.source, "fate-a.png", (0, 0, 1))
         self.image(other, "fate-b.png", (0, 0, 2))
@@ -310,21 +317,18 @@ class OrganizationTests(unittest.TestCase):
             self.predict(row, (("fate/grand_order", .93), ("fate_(series)", .92)))
         org.analyze(self.conn)
         self.assertEqual({p.state for p in self.proposals().values()}, {org.REVIEW})
-        works = tuple(ensure_tag(self.conn, "anime", name) for name in ("fate/grand_order", "fate_(series)"))
-        self.conn.commit()
-        org.save_group(self.conn, "Destino Fate", works)
         self.assertEqual(org.franchise_relations(self.conn, "fate"), [])
-        group = org.group_list(self.conn)[0]["id"]
-        org.save_group(self.conn, "Destino Fate", works, group, franchise="Fate")
+        org.save_franchise_relation(self.conn, "anime", "Fate/Grand Order", "Fate (Series)")
         self.assertEqual({p.state for p in self.proposals().values()}, {org.REVIEW})
         with closing(connect(self.paths.database)) as reopened:
             links = org.franchise_relations(reopened, "fate")
-            self.assertEqual({r["member"] for r in links}, {"fate/grand_order", "fate_(series)"})
+            self.assertEqual({(r["member"], r["franchise"]) for r in links},
+                             {("fate/grand_order", "fate_(series)")})
         org.analyze(self.conn)
-        self.assertEqual({(p.state, p.anime.name, p.anime.folder) for p in self.proposals().values()},
-                         {(org.IDENTIFIED, "Fate", "Destino Fate")})
+        self.assertEqual({(p.state, p.anime.name) for p in self.proposals().values()},
+                         {(org.IDENTIFIED, "Fate (series)")})
         old = next(link for link in links if link["member"] == "fate/grand_order")
-        self.assertFalse(org.save_franchise_relation(self.conn, "anime", old["member"], "Fate"))
+        self.assertFalse(org.save_franchise_relation(self.conn, "anime", old["member"], "Fate (SERIES)"))
         org.save_franchise_relation(self.conn, "anime", old["member"], "Otra saga",
                                     previous=(old["member_id"], old["franchise_id"]))
         edited, = org.franchise_relations(self.conn, "otra saga")
@@ -332,7 +336,38 @@ class OrganizationTests(unittest.TestCase):
         self.assertTrue(org.undo_franchise_change(self.conn))
         self.assertEqual(len(org.franchise_relations(self.conn, "otra saga")), 1)
         self.assertTrue(org.undo_franchise_change(self.conn))
-        self.assertEqual(len(org.franchise_relations(self.conn, "fate")), 2)
+        self.assertEqual(len(org.franchise_relations(self.conn, "fate")), 1)
+
+    def test_franchise_names_only_resolve_verified_spellings_and_aliases(self):
+        self.assertEqual(resolve_name(self.conn, "anime", "Fate / Grand Order"), "fate/grand_order")
+        self.assertEqual(resolve_name(self.conn, "anime", "Pokémon Black and White"), "pokemon_black_and_white")
+        self.assertEqual(resolve_name(self.conn, "anime", "Pokémon"), "pokemon")
+        self.assertEqual(resolve_name(self.conn, "character", "SON GOKU"), "son_goku")
+
+        add_aliases(self.conn, "anime", "dragon_ball_z", ("DBZ explícito",))
+        with self.conn:
+            alias_target = ensure_tag(self.conn, "anime", "naruto_shippuuden")
+            self.conn.execute("INSERT INTO anime_aliases VALUES (?,?)", ("shippuden_verificado", alias_target))
+            # Existing accented custom identifiers take precedence and survive an upgrade.
+            ensure_tag(self.conn, "anime", "Pokémon")
+        self.assertEqual(resolve_name(self.conn, "anime", "DBZ Explícito"), "dragon_ball_z")
+        self.assertEqual(resolve_name(self.conn, "anime", "Shippuden Verificado"), "naruto_shippuuden")
+        self.assertEqual(resolve_name(self.conn, "anime", "Pokémon"), "pokémon")
+        index = FranchiseSuggestions(self.conn)
+        self.assertIn("fate/grand_order", index.find("anime", "FATE-GRAND O"))
+        self.assertIn("pokemon_black_and_white", index.find("anime", "POKÉMON / BLACK"))
+        self.assertEqual(index.find("anime", "DBZ explícito"), ("dragon_ball_z",))
+        self.assertNotIn("son_goku", index.find("anime", "Son Goku"))
+        self.assertIn("son_goku", index.find("character", "GOKU"))
+        self.assertEqual(resolve_name(self.conn, "anime", "Fate Grand Order"), "fate_grand_order")
+        self.assertFalse(org.save_franchise_relation(self.conn, "anime", "DBZ Explícito", "Dragon Ball"))
+        self.assertFalse(org.save_franchise_relation(self.conn, "anime", "Shippuden Verificado", "Naruto"))
+        with self.assertRaisesRegex(ValueError, "ya pertenece"):
+            org.save_franchise_relation(self.conn, "anime", "DBZ Explícito", "Naruto")
+        add_aliases(self.conn, "character", "personaje_a", ("alias ambiguo",))
+        add_aliases(self.conn, "character", "personaje_b", ("alias ambiguo",))
+        with self.assertRaisesRegex(ValueError, "varias etiquetas"):
+            resolve_name(self.conn, "character", "Alias ambiguo")
 
     def test_reevaluation_uses_saved_evidence_and_resumes_exact_scope(self):
         samples = {
@@ -361,8 +396,7 @@ class OrganizationTests(unittest.TestCase):
         org.analyze(self.conn)
         original = tuple(map(tuple, self.conn.execute("SELECT * FROM organization_review ORDER BY image_id")))
         for member, franchise in (("Fate/Grand Order", "Fate"), ("Fate (series)", "Fate"),
-                                  ("pokemon", "Pokémon"), ("Pokémon Black and White", "Pokémon"),
-                                  ("pokemon_black_and_white", "Pokémon"), ("Overwatch 1", "Overwatch")):
+                                  ("Pokémon Black and White", "Pokémon"), ("Overwatch 1", "Overwatch")):
             org.save_franchise_relation(self.conn, "anime", member, franchise)
         requested = tuple(row["id"] for row in rows.values())
         scope = reevaluation.preview(self.conn, requested, content_tag="prueba_franchise", view_states=True)
@@ -383,7 +417,7 @@ class OrganizationTests(unittest.TestCase):
             current = self.conn.execute("SELECT * FROM organization_review WHERE image_id=?", (identifier,)).fetchone()
             self.assertEqual(tuple(current), before_tail[identifier])
         proposals = self.proposals()
-        for name, expected in (("fate", "Fate"), ("pokemon", "Pokémon"), ("overwatch", "Overwatch"), ("multiple", "Fate")):
+        for name, expected in (("fate", "Fate"), ("pokemon", "Pokemon"), ("overwatch", "Overwatch"), ("multiple", "Fate")):
             self.assertEqual((proposals[name + ".png"].state, proposals[name + ".png"].anime.name),
                              (org.IDENTIFIED, expected))
         self.assertEqual(proposals["crossover.png"].state, org.REVIEW)

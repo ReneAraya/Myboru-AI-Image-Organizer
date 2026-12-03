@@ -2054,12 +2054,54 @@ class GuiTests(unittest.TestCase):
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica")[0]["member"], "obra_sintetica")
         item = next(dialog.relations.item(index) for index in range(dialog.relations.count())
-                    if "obra_sintetica" in dialog.relations.item(index).text())
+                    if dialog.relations.item(index).toolTip().startswith("obra_sintetica →"))
         dialog.relations.setCurrentItem(item)
         buttons["Quitar relación seleccionada"].click()
         self.assertEqual(dialog.relations.count(), original)
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica"), [])
+
+    def test_franchise_completion_accepts_keyboard_mouse_and_previews_internal_names(self):
+        dialog = FranchiseDialog(self.paths.database, None)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.activateWindow()
+        self.app.processEvents()
+        dialog.member.setFocus()
+        QTest.keyClicks(dialog.member, "FATE-GRAND ORDER")
+        member_popup = dialog.member_completion.popup()
+        self.wait_for(member_popup.isVisible, "No aparecieron las sugerencias de obra")
+        model = member_popup.model()
+        self.assertEqual(model.index(0, 0).data(Qt.ItemDataRole.UserRole), "fate/grand_order")
+        QTest.keyClick(member_popup, Qt.Key.Key_Down)
+        self.app.processEvents()
+        QTest.keyClick(member_popup, Qt.Key.Key_Return)
+        self.assertFalse(member_popup.isVisible())
+        self.assertEqual(dialog.member.text(), "fate/grand_order")
+
+        dialog.franchise.setFocus()
+        QTest.keyClicks(dialog.franchise, "Fate / Series")
+        franchise_popup = dialog.franchise_completion.popup()
+        self.wait_for(franchise_popup.isVisible, "No aparecieron las sugerencias de franquicia")
+        index = franchise_popup.model().index(0, 0)
+        self.assertEqual(index.data(Qt.ItemDataRole.UserRole), "fate_(series)")
+        QTest.mouseClick(franchise_popup.viewport(), Qt.MouseButton.LeftButton, pos=franchise_popup.visualRect(index).center())
+        self.assertEqual(dialog.franchise.text(), "fate_(series)")
+
+        dialog.member.setText("Fate / Grand Order")
+        dialog.franchise.setText("Fate (series)")
+        confirm = []
+        def approve():
+            box = QApplication.activeModalWidget()
+            confirm.append(box.text())
+            box.button(QMessageBox.StandardButton.Save).click()
+        button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Guardar relación")
+        QTimer.singleShot(0, approve)
+        button.click()
+        self.assertIn("fate/grand_order → fate_(series)", confirm[0])
+        with closing(connect(self.paths.database)) as conn:
+            links = org.franchise_relations(conn, "fate")
+            self.assertEqual([(row["member"], row["franchise"]) for row in links], [("fate/grand_order", "fate_(series)")])
 
     def test_organizer_pixai_preview_requires_opt_in_for_ambiguous_images(self):
         window = MainWindow(self.paths, None)
@@ -2706,7 +2748,8 @@ class GuiTests(unittest.TestCase):
         self.assertIn("4 pendientes de mover", organizer.summary.text())
         tools, = (item for item in organizer.findChildren(QPushButton) if item.text() == "Herramientas")
         self.assertEqual([action.text() for action in tools.menu().actions()], [
-            "Aprobar identificadas del filtro…", "Animes y carpetas…", "Agrupar series…",
+            "Reanalizar selección o resultados del filtro…", "Reanudar reevaluación…", "Reanudar PixAI de Organizar…",
+            "Aprobar identificadas del filtro…", "Animes y carpetas…", "Relaciones de franquicias…",
             "Umbrales de identificación…", "Historial de movimientos…",
         ])
         self.assertFalse(organizer.approve.isEnabled())

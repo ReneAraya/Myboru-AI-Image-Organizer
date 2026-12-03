@@ -8,6 +8,7 @@ from pathlib import Path, PureWindowsPath
 
 from .face_store import people_for_images
 from .files import native_path, path_key, require_plain_directory
+from .franchise_names import resolve_name
 from .library import ImageEntry, location_filter
 from .locations import ACTIVE_IMAGES, STATUS, memberships, verify_entries
 from .analysis_store import GENERAL_LABEL_COUNT, VISUAL_REVIEW_NEEDED
@@ -286,7 +287,9 @@ def save_franchise_relation(conn, kind, member, franchise, *, previous=None):
         raise ValueError("Elige una obra o un personaje.")
     conn.execute("BEGIN IMMEDIATE")
     with conn:
-        link = (kind, ensure_tag(conn, kind, member), ensure_tag(conn, "anime", franchise))
+        member_key = resolve_name(conn, kind, member)
+        franchise_key = resolve_name(conn, "anime", franchise)
+        link = (kind, ensure_tag(conn, kind, member_key), ensure_tag(conn, "anime", franchise_key))
         if previous == link[1:]:
             return False
         removed = [_delete_franchise_link(conn, *previous)] if previous else []
@@ -314,64 +317,6 @@ def undo_franchise_change(conn):
             _link_franchise(conn, *link)
         conn.execute("UPDATE organization_franchise_changes SET undone_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
         return True
-
-
-def group_list(conn):
-    return conn.execute("SELECT id,folder FROM anime_groups ORDER BY folder_key").fetchall()
-
-
-def group_members(conn, group_id):
-    return tuple(series_by_id(conn, row[0]) for row in conn.execute(
-        "SELECT tag_id FROM anime_group_members WHERE group_id=? ORDER BY tag_id", (group_id,),
-    ))
-
-
-def save_group(conn, name, members, group_id=None, *, franchise=None):
-    title = folder_name(name)
-    key = path_key(Path(title))
-    ids = set(members)
-    if len(ids) < 2:
-        raise ValueError("Selecciona al menos dos series distintas.")
-    conn.execute("BEGIN IMMEDIATE")
-    with conn:
-        franchise_id = ensure_tag(conn, "anime", franchise) if franchise else None
-        if franchise_id is not None:
-            ids.add(franchise_id)
-        used = conn.execute("SELECT id FROM anime_groups WHERE folder_key=?", (key,)).fetchone()
-        if used and used["id"] != group_id:
-            raise ValueError("Otro grupo usa esa carpeta.")
-        for tag_id in ids:
-            series = conn.execute("SELECT name FROM tags WHERE kind='anime' AND id=?", (tag_id,)).fetchone()
-            if not series:
-                raise ValueError("Una de las series ya no está disponible.")
-            owner = conn.execute("SELECT group_id FROM anime_group_members WHERE tag_id=?", (tag_id,)).fetchone()
-            if owner and owner["group_id"] != group_id:
-                raise ValueError(f"{anime_name(series['name'])} ya pertenece a otro grupo. Quítala de ese grupo primero.")
-            _ensure_folder(conn, tag_id, series["name"])
-        existing = conn.execute("SELECT tag_id FROM anime_folders WHERE folder_key=?", (key,)).fetchone()
-        if existing and existing["tag_id"] not in ids:
-            raise ValueError("La carpeta coincide con el destino individual de una serie fuera del grupo.")
-        if group_id is None:
-            group_id = conn.execute("INSERT INTO anime_groups(folder,folder_key) VALUES (?,?)", (title, key)).lastrowid
-        else:
-            if not conn.execute("UPDATE anime_groups SET folder=?,folder_key=? WHERE id=?",
-                                (title, key, group_id)).rowcount:
-                raise ValueError("El grupo ya no existe.")
-            conn.execute("DELETE FROM anime_group_members WHERE group_id=?", (group_id,))
-        conn.executemany("INSERT INTO anime_group_members VALUES (?,?)", ((tag_id, group_id) for tag_id in sorted(ids)))
-        if franchise_id is not None:
-            added = []
-            for tag_id in sorted(ids - {franchise_id}):
-                link = ("anime", tag_id, franchise_id)
-                if _link_franchise(conn, *link):
-                    added.append(link)
-            _record_franchise_change(conn, [], added)
-    return group_id
-
-
-def remove_group(conn, group_id):
-    with conn:
-        conn.execute("DELETE FROM anime_groups WHERE id=?", (group_id,))
 
 
 ANALYZE = """
@@ -1027,19 +972,3 @@ def approved_targets(conn, root, limit):
         + current_location + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
         (*SOURCE_ARGS, *types, limit),
     )
-
-
-def group_reorganization_targets(conn, root, group_id, limit):
-    scope, args = location_filter("destination")
-    kind, types = type_filter(ANIME_TYPES)
-    return conn.execute(
-        f"""SELECT r.image_id,r.digest,f.folder FROM organization_review r
-            JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
-            JOIN anime_group_members m ON m.tag_id=r.tag_id
-            JOIN effective_anime_folders f ON f.tag_id=r.tag_id
-            WHERE m.group_id=? AND r.state=0 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {scope} AND {kind}"""
-        + _exclude_current_location(conn, root) + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
-        (group_id, *args, *types, limit),
-    )
-
-

@@ -13,7 +13,7 @@ from .background import TaskPool, submit
 from .database import connect
 from .file_ops import MOVEMENT_LIMIT, FileOperations, FileProgress, FileResult, move_destination
 from .indexer import ScanControl
-from .organization import approved_targets, assign, group_reorganization_targets, series_for_image_label
+from .organization import approved_targets, assign, series_for_image_label
 from .win_actions import require_recycle_bin
 
 
@@ -418,15 +418,6 @@ class FileActions(QObject):
                 approved(proposal)
 
         submit(self.pool, lambda: self._work((), save), saved, self._error)
-
-    def reorganize_group(self, root, group_id):
-        def plan(service):
-            targets = tuple(group_reorganization_targets(service.conn, root, group_id, MOVEMENT_LIMIT))
-            if not targets:
-                raise ValueError("No hay imágenes disponibles de este grupo por reorganizar en el destino.")
-            return service.plan_organization(targets, root)
-
-        self._prepare(plan)
 
     def history(self):
         if not self._available():

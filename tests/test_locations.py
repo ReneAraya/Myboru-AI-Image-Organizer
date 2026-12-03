@@ -211,7 +211,7 @@ class LocationTests(unittest.TestCase):
         self.assertTrue(archived.is_file())
 
     @unittest.skipUnless(os.name == "nt", "Movimiento nativo de Windows")
-    def test_group_preview_existing_destination_conflict_and_undo_updates_views(self):
+    def test_legacy_group_destination_conflict_and_undo_updates_views(self):
         origin = self.photo(self.source / "a.png", "red")
         placed = self.photo(self.destination / "Naruto" / "a.png", "green")
         conflict = self.photo(self.destination / "Naruto y Boruto" / "a.png", "blue")
@@ -224,8 +224,11 @@ class LocationTests(unittest.TestCase):
             edit_label(conn, ids[path], "anime", name)
         org.analyze(conn)
         members = [org.search_series(conn, name, exact=True)[0].id for name in ("naruto", "boruto")]
-        group = org.save_group(conn, "Naruto y Boruto", members)
-        self.assertEqual({s.name for s in org.group_members(conn, group)}, {"Naruto", "Boruto"})
+        with conn:
+            group = conn.execute("INSERT INTO anime_groups(folder,folder_key) VALUES (?,?)",
+                                 ("Naruto y Boruto", path_key(Path("Naruto y Boruto")))).lastrowid
+            conn.executemany("INSERT INTO anime_group_members VALUES (?,?)", ((identifier, group) for identifier in members))
+        self.assertEqual(org.search_series(conn, "boruto", exact=True)[0].folder, "Naruto y Boruto")
         self.assertTrue(origin.is_file() and placed.is_file())
         self.assertEqual(category_counts(conn), {"source": 1, "destination": 2, "unassigned": 0})
         review, _, _ = org.page(conn, 0, self.destination, location="destination")
@@ -239,28 +242,17 @@ class LocationTests(unittest.TestCase):
         result = ops.run(plan, True, lambda: False)
         self.assertTrue(all(row["state"] == "complete" for row in result.rows))
         self.assertTrue(placed.exists())
-        group_plan = ops.plan_organization(
-            org.group_reorganization_targets(conn, self.destination, group, 500), self.destination,
-        )
-        self.assertEqual([(step.image_id, step.destination.name) for step in group_plan.steps],
-                         [(ids[placed], "a (2).png")])
-        self.assertTrue(all(row["state"] == "complete" for row in ops.run(group_plan, True, lambda: False).rows))
-        self.assertEqual(category_counts(conn)["destination"], 3)
-        self.assertEqual(category_counts(conn)["source"], 0)
+        self.assertEqual(category_counts(conn), {"source": 0, "destination": 3, "unassigned": 0})
         self.assertEqual(labels_for(conn, ids[origin])[0].name, "boruto")
         self.assertEqual(labels_for(conn, ids[placed])[0].name, "naruto")
-        org.save_group(conn, "La saga", members, group)
-        self.assertFalse((self.destination / "La saga").exists())
-        org.remove_group(conn, group)
-        self.assertEqual(org.search_series(conn, "boruto", exact=True)[0].folder, "Boruto")
+        self.assertEqual(conn.execute("SELECT count(*) FROM anime_group_members").fetchone()[0], 2)
         linked = self.paths.project_root / "origen reconectado"
         self.source.rename(linked)
         source = next(item for item in storage.configured(conn) if item.role == "source")
         rebind = storage.prepare_relink(conn, source, linked, self.paths.data)
         storage.apply_relink(conn, rebind, self.paths.data)
-        for _ in range(2):
-            undo = ops.run(ops.plan_undo(), True, lambda: False)
-            self.assertTrue(all(row["state"] == "complete" for row in undo.rows))
+        undo = ops.run(ops.plan_undo(), True, lambda: False)
+        self.assertTrue(all(row["state"] == "complete" for row in undo.rows))
         self.assertTrue((linked / origin.name).is_file() and placed.is_file())
         self.assertIn(str(origin), {row["origin"] for row in result.rows})
         self.assertEqual(category_counts(conn), {"source": 1, "destination": 2, "unassigned": 0})
