@@ -143,6 +143,11 @@ def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
     last = key + chr(0x10FFFF)
     where = "name_key = :key" if exact else "name_key >= :key AND name_key < :last"
     target = "m.franchise_id" if tagged else "coalesce(alias.tag_id,m.canonical_id)"
+    exact_link = """LEFT JOIN tags exact ON exact.kind='anime' AND exact.name=n.name_key AND (
+                EXISTS (SELECT 1 FROM organization_franchise_links l WHERE l.franchise_id=exact.id)
+                OR EXISTS (SELECT 1 FROM organization_franchise_links l WHERE l.member_id=exact.id AND l.kind='anime')
+            )""" if tagged else ""
+    source = "coalesce(exact.id,alias.tag_id,n.tag_id)" if tagged else "coalesce(alias.tag_id,n.tag_id)"
     used = f"""WHERE t.id IN (
         SELECT m.franchise_id FROM organization_franchise_map m
         WHERE EXISTS (
@@ -158,7 +163,8 @@ def search_series(conn, text="", *, exact=False, limit=60, tagged=False):
         ), resolved AS (
             SELECT DISTINCT {target} AS id FROM matches n
             LEFT JOIN anime_aliases alias ON alias.name_key=n.name_key
-            JOIN organization_franchise_map m ON m.source_id=coalesce(alias.tag_id,n.tag_id)
+            {exact_link}
+            JOIN organization_franchise_map m ON m.source_id={source}
         )
         SELECT t.id,t.name,f.folder FROM resolved JOIN tags t USING(id)
         LEFT JOIN effective_anime_folders f ON f.tag_id=t.id {used} ORDER BY t.name LIMIT :limit""",

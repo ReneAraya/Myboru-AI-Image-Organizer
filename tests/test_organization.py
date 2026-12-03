@@ -259,6 +259,61 @@ class OrganizationTests(unittest.TestCase):
                                   (row["id"], row["sha256"], tag_id, approved))
         return rows, files
 
+    def test_root_takes_precedence_over_legacy_alias_during_scoped_reevaluation(self):
+        # Reproduce an existing v22 catalog where an exact root is also a legacy alias.
+        old_schema = (Path(org.__file__).with_name("schema_v19.sql")).read_text(encoding="utf-8")
+        old_view = old_schema[old_schema.index("CREATE VIEW"):old_schema.index("CREATE TEMP TABLE")]
+        self.conn.executescript("DROP VIEW organization_franchise_map;" + old_view + "PRAGMA user_version=22;")
+        scenarios = {
+            "root.png": ((("naruto", .99),), False),
+            "related.png": ((("naruto", .98), ("naruto_shippuuden", .95)), False),
+            "alias.png": ((("alias_franchise_a", .98), ("naruto_shippuuden", .95)), False),
+            "ambiguous.png": ((("naruto", .98), ("dragon_ball_super", .96)), False),
+            "weak.png": ((("naruto", .45),), False),
+            "uncertain.png": ((("naruto", .98),), True),
+            "manual.png": ((("naruto", .98),), False),
+        }
+        paths = {self.image(self.source, name, (i, 6, 0)): name for i, name in enumerate(scenarios)}
+        indexed = self.index()
+        set_image_type(self.conn, tuple(row["id"] for row in indexed.values()), DIGITAL_ART)
+        with self.conn:
+            naruto = ensure_tag(self.conn, "anime", "naruto")
+            dragon_ball = ensure_tag(self.conn, "anime", "dragon_ball")
+            ensure_tag(self.conn, "anime", "alias_franchise_a")
+            self.conn.executemany("INSERT INTO anime_aliases VALUES (?,?)",
+                                  (("naruto", dragon_ball), ("alias_franchise_a", naruto)))
+        ids = {}
+        for path, name in paths.items():
+            row = indexed[path]
+            ids[name] = row["id"]
+            works, uncertain = scenarios[name]
+            self.predict(row, works, uncertain=uncertain)
+            if name == "manual.png":
+                edit_label(self.conn, row["id"], "anime", "dragon_ball")
+                with self.conn:
+                    self.conn.execute("INSERT INTO organization_assignments VALUES (?,?,?)",
+                                      (row["id"], row["sha256"], dragon_ball))
+        org.analyze(self.conn)
+        self.assertEqual(self.proposals()["related.png"].state, org.REVIEW)
+        self.assertEqual(self.proposals()["root.png"].anime.id, dragon_ball)
+        before = tuple(map(tuple, self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3")))
+        initialize(self.paths.database)
+        run = reevaluation.start(self.conn, reevaluation.preview(self.conn, ()))
+        reevaluation.evaluate(self.conn, run, ScanControl(), lambda *_: None)
+        proposals = self.proposals()
+        for name in ("root.png", "related.png", "alias.png"):
+            self.assertEqual((proposals[name].state, proposals[name].anime.id), (org.IDENTIFIED, naruto))
+        for name in ("ambiguous.png", "weak.png", "uncertain.png"):
+            self.assertEqual(proposals[name].state, org.REVIEW)
+        self.assertEqual((proposals["manual.png"].state, proposals["manual.png"].anime.id),
+                         (org.IDENTIFIED, dragon_ball))
+        self.assertEqual([series.id for series in org.search_series(self.conn, "Naruto", exact=True, tagged=True)], [naruto])
+        self.assertEqual(tuple(map(tuple, self.conn.execute("SELECT * FROM image_tags ORDER BY 1,2,3"))), before)
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM organization_franchise_links WHERE member_id=franchise_id").fetchone())
+        self.assertEqual(reevaluation.undo(self.conn)[1], 0)
+        self.assertEqual(self.proposals()["related.png"].state, org.REVIEW)
+        self.assertTrue(all(path.exists() for path in paths))
+
     def test_franchises_reduce_redundant_confirmations_and_preserve_artifacts(self):
         rows, files = self.franchise_fixture()
         original = {name: path.read_bytes() for name, path in files.items()}
