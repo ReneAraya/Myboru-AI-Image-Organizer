@@ -2,7 +2,7 @@ from PySide6.QtCore import QEvent, QItemSelectionModel, QMimeData, QModelIndex, 
 from PySide6.QtGui import QColor, QDrag, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
-    QLayout, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QWidget,
+    QLayout, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QToolButton, QWidget,
 )
 
 from .background import TaskPool, submit
@@ -143,7 +143,7 @@ class ImageLabelBar(QScrollArea):
         self.content = QWidget()
         self.content.setObjectName("imageLabelContent")
         self.row = QHBoxLayout(self.content)
-        self.row.setContentsMargins(3, 2, 3, 2)
+        self.row.setContentsMargins(3, 1 if reserve_space else 2, 3, 1 if reserve_space else 2)
         self.row.setSpacing(6)
         self.setWidget(self.content)
         self.anime_assignment = anime_assignment
@@ -336,13 +336,14 @@ class ThumbnailSizeControl(QFrame):
         self.sizes = sizes
         self.setObjectName("thumbnailSize")
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 3, 4, 3)
+        row.setContentsMargins(6, 1, 4, 1)
         row.setSpacing(4)
-        row.addWidget(QLabel("Miniatura"))
-        self.smaller = QPushButton("−")
+        self.caption = QLabel("Miniatura")
+        row.addWidget(self.caption)
+        self.smaller = QToolButton(text="−")
         self.smaller.setAccessibleName("Disminuir tamaño de miniaturas")
         self.smaller.setToolTip("Disminuye el tamaño de las miniaturas un nivel.")
-        self.larger = QPushButton("+")
+        self.larger = QToolButton(text="+")
         self.larger.setAccessibleName("Aumentar tamaño de miniaturas")
         self.larger.setToolTip("Aumenta el tamaño de las miniaturas un nivel.")
         self.level = QLabel()
@@ -355,6 +356,26 @@ class ThumbnailSizeControl(QFrame):
         self.larger.clicked.connect(lambda: self._step(1))
         sizes.changed.connect(self._sync)
         self._sync(sizes.index)
+        self._fit_buttons()
+
+    def footprint(self):
+        row = self.layout()
+        margins = row.contentsMargins()
+        controls = self.smaller.width() + self.level.sizeHint().width() + self.larger.width()
+        compact = controls + margins.left() + margins.right() + 2 * (row.spacing() + self.frameWidth())
+        return compact, compact + self.caption.sizeHint().width() + row.spacing()
+
+    def _fit_buttons(self):
+        for button in (self.smaller, self.larger):
+            button.ensurePolished()
+            metrics = button.fontMetrics()
+            side = max(24, metrics.height() + 7, metrics.horizontalAdvance(button.text()) + 16)
+            button.setFixedSize(side, side)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if hasattr(self, "larger") and event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._fit_buttons()
 
     def _step(self, delta):
         try:
@@ -459,18 +480,81 @@ class PageNavigator(QWidget):
             button.show()
 
 
-def grid_footer(thumbnail_size, paginator):
-    row = QGridLayout()
-    row.setHorizontalSpacing(0)
-    thumbnail_size.ensurePolished()
-    side_width = thumbnail_size.sizeHint().width()
-    for column in (0, 2):
-        row.setColumnMinimumWidth(column, side_width)
-        row.setColumnStretch(column, 1)
-    row.setColumnStretch(1, 10)
-    row.addWidget(thumbnail_size, 0, 0, Qt.AlignmentFlag.AlignLeft)
-    row.addWidget(paginator, 0, 1)
-    return row
+class GridFooter(QWidget):
+    """Keep the paginator centered and wrap only when all controls would not fit."""
+
+    def __init__(self, thumbnail_size, paginator, select_filter=None):
+        super().__init__()
+        self.setObjectName("gridFooter")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.thumbnail_size, self.paginator, self.select_filter = thumbnail_size, paginator, select_filter
+        self.row = QGridLayout(self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setHorizontalSpacing(0)
+        self.row.setVerticalSpacing(3)
+        self.row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        for column, stretch in enumerate((0, 1, 0)):
+            self.row.setColumnStretch(column, stretch)
+        self._mode = None
+        self._reflow()
+
+    def minimumSizeHint(self):
+        width = self.paginator.minimumSizeHint().width()
+        left, _ = self.thumbnail_size.footprint()
+        right = self.select_filter.minimumSizeHint().width() if self.select_filter else 0
+        return QSize(max(width, left, right), self.sizeHint().height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow()
+
+    def event(self, event):
+        result = super().event(event)
+        if hasattr(self, "_mode") and event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._reflow()
+        return result
+
+    def _reflow(self):
+        for control in (self.thumbnail_size, self.paginator, self.select_filter):
+            if control is not None:
+                control.ensurePolished()
+        compact, full = self.thumbnail_size.footprint()
+        right = self.select_filter.sizeHint().width() if self.select_filter else 0
+        gap = 3
+        page = self.paginator.minimumSizeHint().width() + 2 * gap
+        wide = self.width() >= page + 2 * max(full, right)
+        if self.thumbnail_size.caption.isHidden() == wide:
+            self.thumbnail_size.caption.setVisible(wide)
+            self.thumbnail_size.layout().activate()
+        left = full if wide else compact
+        side = max(left, right)
+        if self.width() >= page + 2 * side:
+            mode = 0
+        elif self.width() >= page + 2 * left:
+            mode = 1
+        elif self.width() >= left + right + gap:
+            mode = 2
+        else:
+            mode = 3
+        if self._mode != mode:
+            self._mode = mode
+            for control in (self.thumbnail_size, self.paginator, self.select_filter):
+                if control is not None:
+                    self.row.removeWidget(control)
+            self.row.addWidget(self.thumbnail_size, int(mode >= 2), 0, Qt.AlignmentFlag.AlignLeft)
+            if mode >= 2:
+                self.row.addWidget(self.paginator, 0, 0, 1, 3)
+            else:
+                self.row.addWidget(self.paginator, 0, 1)
+            if self.select_filter is not None:
+                if mode in (1, 3):
+                    self.row.addWidget(self.select_filter, 1 if mode == 1 else 2, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+                else:
+                    self.row.addWidget(self.select_filter, int(mode == 2), 2, Qt.AlignmentFlag.AlignRight)
+        minimum = (side + gap, left + gap, 0, 0)[mode]
+        for column in (0, 2):
+            if self.row.columnMinimumWidth(column) != minimum:
+                self.row.setColumnMinimumWidth(column, minimum)
 
 
 class TileDelegate(QStyledItemDelegate):

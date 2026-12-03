@@ -635,8 +635,9 @@ class FileActions(QObject):
         if remaining or result.state == "cancelled":
             title = "Operación cancelada" if result.state == "cancelled" else "Operación de archivos parcial"
             errors = sum(row["state"] in ("failed", "attention") for row in result.rows)
+            error_label = "error" if errors == 1 else "errores"
             self.window.banners.problem(
-                "files", title, f"{done} / {len(result.rows)} completadas · {errors} errores"
+                "files", title, f"{done} / {len(result.rows)} completadas · {errors} {error_label}"
                 f" · {remaining - errors} pendientes u omitidas.",
                 details=lambda: self._result_details(result),
             )

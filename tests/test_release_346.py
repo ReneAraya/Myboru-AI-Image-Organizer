@@ -156,7 +156,8 @@ class Release346Tests(FaceFixture):
             with patch.object(ResultDialog, "show") as details:
                 window.banners.details.click()
                 details.assert_called_once()
-        self.assertIn("1 pendiente", window.banners.message.text())
+        self.assertIn("1 error", window.banners.message.text())
+        self.assertIn("0 pendientes u omitidas", window.banners.message.text())
 
     def test_analysis_steps_omit_unrequested_stages_and_use_real_states(self):
         self.app()

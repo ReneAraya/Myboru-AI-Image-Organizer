@@ -45,7 +45,7 @@ from animelibrary.siglip import ImageTypeDecision, METHOD, PRIOR_METHODS
 from animelibrary.type_jobs import save_type_result
 from animelibrary.indexer import Indexer, ScanControl
 from animelibrary.library import ImageEntry, MAX_SEARCH_TAGS, search_tokens
-from animelibrary.library_widgets import AnimeLabelButton, ImageLabelBar, PageNavigator, SELECTED_ROLE
+from animelibrary.library_widgets import AnimeLabelButton, GridFooter, ImageLabelBar, PageNavigator, SELECTED_ROLE, ThumbnailSizes
 from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
 from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, add_aliases, edit_label, ensure_tag, labels_for
@@ -1937,8 +1937,13 @@ class GuiTests(unittest.TestCase):
         def assert_centered(pane):
             pager = pane.page_label.parentWidget()
             self.assertAlmostEqual(center_x(pager), center_x(pane.grid), delta=1)
-            self.assertLessEqual(pane.thumbnail_size.mapTo(window, QPoint()).x() + pane.thumbnail_size.width(),
-                                 pager.mapTo(window, QPoint()).x())
+            thumb = pane.thumbnail_size.geometry()
+            navigation = pager.geometry()
+            self.assertFalse(thumb.intersects(navigation))
+            if thumb.top() <= navigation.bottom():
+                self.assertLessEqual(thumb.right(), navigation.left())
+            else:
+                self.assertTrue(pane.thumbnail_size.isVisible() and pager.isVisible())
 
         assert_centered(library)
         window.resize(1330, 930)
@@ -2026,6 +2031,47 @@ class GuiTests(unittest.TestCase):
                 jump(19)
                 self.wait_for(lambda: ready(1), "No se corrigió la página activa")
                 self.assertFalse(pane.last_page.isEnabled())
+
+    def test_grid_footer_wraps_without_clipping_or_disabling_controls(self):
+        sizes = ThumbnailSizes(self.paths)
+        size = sizes.controls()
+        ends = [QPushButton(text) for text in ("«", "‹", "›", "»")]
+        for button in ends:
+            button.setProperty("compact", True)
+        pager = PageNavigator(ends[0], ends[1], QLabel(), ends[2], ends[3])
+        checkbox = QCheckBox("Todo el filtro")
+        footer = GridFooter(size, pager, checkbox)
+        self.addCleanup(footer.close)
+        footer.show()
+        pager.update_pages(10, 56)
+        requested = []
+        pager.requested.connect(requested.append)
+        for width in (670, 250, 670):
+            footer.setFixedWidth(width)
+            self.app.processEvents()
+            footer.setFixedHeight(footer.sizeHint().height())
+            self.app.processEvents()
+            rectangles = [control.geometry() for control in (size, pager, checkbox)]
+            self.assertTrue(all(footer.rect().contains(rect) for rect in rectangles))
+            self.assertFalse(rectangles[0].intersects(rectangles[1]))
+            self.assertFalse(rectangles[1].intersects(rectangles[2]))
+            self.assertTrue(all(button.isVisible() for button in ends))
+            self.assertTrue(all(pager.rect().contains(button.geometry()) for button in ends))
+            self.assertTrue(size.larger.isVisible() and checkbox.isVisible())
+            self.assertGreaterEqual(checkbox.width(), checkbox.sizeHint().width())
+            self.assertGreaterEqual(size.level.width(), size.level.sizeHint().width())
+            if width == 670:
+                self.assertTrue(rectangles[0].top() < rectangles[1].bottom())
+                direct = next(button for button in pager._numbers if button.isVisible() and button.isEnabled())
+                destination = int(direct.text()) - 1
+                direct.click()
+                self.assertEqual(requested[-1], destination)
+            else:
+                self.assertGreater(rectangles[0].top(), rectangles[1].bottom())
+        checkbox.click()
+        self.assertTrue(checkbox.isChecked())
+        size.larger.click()
+        self.assertEqual(size.level.text(), "3 / 6")
 
     def test_paginator_keeps_navigation_at_narrow_width(self):
         ends = [QPushButton(text) for text in ("«", "‹", "›", "»")]

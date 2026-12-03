@@ -21,7 +21,7 @@ from .groups_ui import FranchiseDialog
 from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanControl
 from .profiles import PROFILES
-from .library_widgets import ImageLabelBar, PageNavigator, TileGrid, grid_footer
+from .library_widgets import GridFooter, ImageLabelBar, PageNavigator, TileGrid
 from .file_ops import MOVEMENT_LIMIT
 from .people_strip import PeopleStrip
 from .viewer import Viewer
@@ -43,6 +43,15 @@ def plain_label(text=""):
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
+
+
+class ContextLabel(QLabel):
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+    def clear(self):
+        self.setText("")
 
 
 class OrganizationActions(QWidget):
@@ -480,7 +489,19 @@ class OrganizationPane(QWidget):
         outer.addWidget(self.profile_note)
         self.summary = plain_label()
         self.summary.setWordWrap(True)
-        outer.addWidget(self.summary)
+        self.activity = plain_label()
+        self.activity.ensurePolished()
+        self.activity.setMinimumWidth(self.activity.fontMetrics().horizontalAdvance("Consultando etiquetas...") + 4)
+        activity_policy = self.activity.sizePolicy()
+        activity_policy.setRetainSizeWhenHidden(True)
+        self.activity.setSizePolicy(activity_policy)
+        self.activity.hide()
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(6)
+        summary_row.addWidget(self.summary, 1)
+        summary_row.addWidget(self.activity, alignment=Qt.AlignmentFlag.AlignRight)
+        outer.addLayout(summary_row)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._grid_page())
@@ -502,15 +523,9 @@ class OrganizationPane(QWidget):
         self.viewer.context_at.connect(self._menu)
         self.stack.addWidget(self.viewer)
         outer.addWidget(self.stack, 1)
-        self.status = plain_label()
-        self.status.setWordWrap(True)
-        self.activity = plain_label()
-        self.activity.setMinimumWidth(155)
-        self.activity.hide()
-        status_row = QHBoxLayout()
-        status_row.addWidget(self.status, 1)
-        status_row.addWidget(self.activity)
-        outer.addLayout(status_row)
+        self.status = ContextLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.status.hide()
+        outer.addWidget(self.status)
         self._profile_controls()
 
     @property
@@ -691,14 +706,13 @@ class OrganizationPane(QWidget):
             control.setProperty("compact", True)
         self.pager = PageNavigator(self.first_page, self.prev_page, self.page_label, self.next_page, self.last_page)
         self.pager.requested.connect(lambda page: self.refresh(page, reuse_counts=True))
-        self.select_filter = FilterSelectionCheckBox("Seleccionar todos los resultados del filtro",
-                                                     objectName="filterSelectAll", tristate=True)
+        self.select_filter = FilterSelectionCheckBox("Todo el filtro", objectName="filterSelectAll", tristate=True)
+        self.select_filter.setAccessibleName("Seleccionar todos los resultados del filtro")
         self.select_filter.setToolTip("Incluye todas las páginas. Al cambiar el filtro o perfil se limpia esta selección.")
         self.select_filter.setEnabled(False)
         self.select_filter.clicked.connect(self._toggle_filter_selection)
-        footer = grid_footer(self.thumbnail_size, self.pager)
-        footer.addWidget(self.select_filter, 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
-        grid_column.addLayout(footer)
+        self.footer = GridFooter(self.thumbnail_size, self.pager, self.select_filter)
+        grid_column.addWidget(self.footer)
         gallery.addLayout(grid_column, 1)
         self.drop_panel = QWidget()
         drop = QVBoxLayout(self.drop_panel)

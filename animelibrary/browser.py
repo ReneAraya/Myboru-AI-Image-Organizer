@@ -20,7 +20,7 @@ from .library import (
     MAX_SEARCH_TAGS, PAGE_SIZE, Page, Query, image_in_query, neighbor, ordered_count, page, popular_labels,
     search_key, search_tokens, suggestions,
 )
-from .library_widgets import ImageLabelBar, PageNavigator, SearchChips, ThumbnailSizes, TileGrid, grid_footer, tag_button
+from .library_widgets import GridFooter, ImageLabelBar, PageNavigator, SearchChips, ThumbnailSizes, TileGrid, tag_button
 from .locations import checked_neighbor, checked_page, verify_entries, visible_selection
 from .people_strip import PeopleStrip
 from .profiles import PROFILES
@@ -219,6 +219,7 @@ class LibraryPane(QWidget):
         columns.addWidget(filters)
 
         results = QVBoxLayout()
+        results.setSpacing(3)
         self.count = QLabel()
         self.count.setProperty("muted", True)
         self.catalog_count = QLabel("0 organizadas")
@@ -277,7 +278,8 @@ class LibraryPane(QWidget):
             control.setProperty("compact", True)
         self.pager = PageNavigator(self.first_page, self.prior, self.page_label, self.following, self.last_page)
         self.pager.requested.connect(self.load_page)
-        results.addLayout(grid_footer(self.thumbnail_size, self.pager))
+        self.footer = GridFooter(self.thumbnail_size, self.pager)
+        results.addWidget(self.footer)
         columns.addLayout(results, 1)
         layout.addLayout(columns, 1)
         return widget

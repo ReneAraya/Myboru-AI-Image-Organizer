@@ -50,12 +50,12 @@ QFrame#thumbnailSize {
     background: #222a3c; border: 1px solid #39445b; border-radius: 7px;
 }
 QFrame#thumbnailSize QLabel { background: transparent; }
-QFrame#thumbnailSize QPushButton {
-    background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 7px;
+QFrame#thumbnailSize QToolButton {
+    background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 1px 7px;
 }
-QFrame#thumbnailSize QPushButton:hover:enabled { background: #2e3850; }
-QFrame#thumbnailSize QPushButton:pressed:enabled { background: #1a2030; }
-QFrame#thumbnailSize QPushButton:focus { border-color: #aa95ef; }
+QFrame#thumbnailSize QToolButton:hover:enabled { background: #2e3850; }
+QFrame#thumbnailSize QToolButton:pressed:enabled { background: #1a2030; }
+QFrame#thumbnailSize QToolButton:focus { border-color: #aa95ef; }
 QToolButton { border: 1px solid #39445b; border-radius: 5px; padding: 4px; background: #222a3c; }
 QToolButton:hover { border-color: #a88aea; }
 QScrollArea#searchChips, QScrollArea#imageLabelBar { border: none; background: #101420; }
