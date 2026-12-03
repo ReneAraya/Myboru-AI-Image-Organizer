@@ -346,6 +346,35 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual({name: path.read_bytes() for name, path in files.items()}, original)
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_franchise_batches_validate_preview_and_undo_atomically(self):
+        members = (("anime", "Final Fantasy VII"), ("anime", "final_fantasy_vii"), ("character", "heroe_sintetico"))
+        original = tuple(map(tuple, org.franchise_relations(self.conn)))
+        self.assertEqual(len(org.update_franchise_relations(self.conn, members, "Final Fantasy", preview=True).added), 2)
+        self.assertEqual(tuple(map(tuple, org.franchise_relations(self.conn))), original)
+        self.assertFalse(self.conn.execute("SELECT 1 FROM tags WHERE name='heroe_sintetico'").fetchone())
+        result = org.update_franchise_relations(self.conn, members, "Final Fantasy")
+        self.assertEqual(len(result.added), 2)
+        rows = org.franchise_relations(self.conn, "Final Fantasy")
+        previous = tuple((r["member_id"], r["franchise_id"]) for r in rows)
+        with self.assertRaisesRegex(ValueError, "ya pertenece"):
+            org.update_franchise_relations(self.conn, (("anime", "obra_transitoria"), members[0]), "Otra franquicia")
+        self.assertFalse(self.conn.execute("SELECT 1 FROM tags WHERE name='obra_transitoria'").fetchone())
+        with self.assertRaisesRegex(ValueError, "pertenecer a sí misma|principal"):
+            org.update_franchise_relations(self.conn, (("anime", "Naruto"),), "Naruto")
+        move = org.update_franchise_relations(self.conn, (members[0], members[2]), "Saga alternativa", previous=previous)
+        self.assertEqual((len(move.added), len(move.removed)), (2, 2))
+        moved = org.franchise_relations(self.conn, "Saga alternativa")
+        self.assertEqual(len(moved), 2)
+        result = org.update_franchise_relations(self.conn, previous=tuple((r["member_id"], r["franchise_id"]) for r in moved))
+        self.assertEqual(len(result.removed), 2)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM organization_franchise_changes").fetchone()[0], 3)
+        self.assertTrue(org.undo_franchise_change(self.conn))
+        self.assertEqual(len(org.franchise_relations(self.conn, "Saga alternativa")), 2)
+        self.assertTrue(org.undo_franchise_change(self.conn))
+        self.assertEqual(tuple(map(tuple, org.franchise_relations(self.conn, "Final Fantasy"))), tuple(map(tuple, rows)))
+        self.assertTrue(org.undo_franchise_change(self.conn))
+        self.assertEqual(tuple(map(tuple, org.franchise_relations(self.conn))), original)
+
     def test_franchise_configuration_is_explicit_and_rejects_chains(self):
         org.save_franchise_relation(self.conn, "anime", "Obra local A", "Franquicia local")
         org.save_franchise_relation(self.conn, "character", "Personaje local", "Franquicia local")

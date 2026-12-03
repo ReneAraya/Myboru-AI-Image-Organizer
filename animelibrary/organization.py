@@ -313,25 +313,67 @@ def specific_work(conn, proposal):
     return anime_name(work[0]["name"]) if len(work) == 1 else None
 
 
-def save_franchise_relation(conn, kind, member, franchise, *, previous=None):
-    if kind not in ("anime", "character"):
-        raise ValueError("Elige una obra o un personaje.")
+@dataclass(frozen=True, slots=True)
+class FranchiseBatch:
+    added: tuple
+    removed: tuple
+
+    @property
+    def affected(self):
+        return frozenset(franchise for _, _, franchise in self.added + self.removed)
+
+
+def update_franchise_relations(conn, members=(), franchise=None, *, previous=(), preview=False):
+    """Prepare or apply one confirmed batch and retain one reversible journal entry."""
     conn.execute("BEGIN IMMEDIATE")
     with conn:
-        member_key = resolve_name(conn, kind, member)
-        franchise_key = resolve_name(conn, "anime", franchise)
-        link = (kind, ensure_tag(conn, kind, member_key), ensure_tag(conn, "anime", franchise_key))
-        if previous == link[1:]:
-            return False
-        removed = [_delete_franchise_link(conn, *previous)] if previous else []
-        added = [link] if _link_franchise(conn, *link) else []
-        _record_franchise_change(conn, removed, added)
-        return bool(removed or added)
+        desired = {}
+        if members:
+            target = ensure_tag(conn, "anime", resolve_name(conn, "anime", franchise))
+            for kind, member in members:
+                key = resolve_name(conn, kind, member)
+                member_id = ensure_tag(conn, kind, key)
+                desired[(member_id, target)] = (kind, key)
+
+        removed = []
+        for pair in dict.fromkeys(previous):
+            if pair in desired:
+                if not conn.execute(
+                    "SELECT 1 FROM organization_franchise_links WHERE member_id=? AND franchise_id=?", pair,
+                ).fetchone():
+                    raise ValueError("Una de las relaciones seleccionadas ya no está disponible.")
+                del desired[pair]
+            else:
+                removed.append(_delete_franchise_link(conn, *pair))
+
+        added, conflicts = [], []
+        for (member_id, target), (kind, key) in desired.items():
+            link = (kind, member_id, target)
+            try:
+                if _link_franchise(conn, *link):
+                    added.append(link)
+            except ValueError as error:
+                conflicts.append(f"{anime_name(key)} · {error}")
+        if conflicts:
+            summary = "\n".join(conflicts[:6])
+            if len(conflicts) > 6:
+                summary += f"\nY {len(conflicts) - 6} conflictos más."
+            raise ValueError(summary)
+
+        if preview:
+            conn.rollback()
+        else:
+            _record_franchise_change(conn, removed, added)
+        return FranchiseBatch(tuple(added), tuple(removed))
+
+
+def save_franchise_relation(conn, kind, member, franchise, *, previous=None):
+    result = update_franchise_relations(conn, ((kind, member),), franchise, previous=(previous,) if previous else ())
+    return bool(result.affected)
 
 
 def remove_franchise_relation(conn, member_id, franchise_id):
-    with conn:
-        _record_franchise_change(conn, [_delete_franchise_link(conn, member_id, franchise_id)], [])
+    update_franchise_relations(conn, previous=((member_id, franchise_id),))
 
 
 def undo_franchise_change(conn):

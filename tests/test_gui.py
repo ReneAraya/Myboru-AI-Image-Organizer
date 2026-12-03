@@ -2178,6 +2178,64 @@ class GuiTests(unittest.TestCase):
                              {"fate/grand_order", "obra_corregida"})
         self.assertEqual(original_path.read_bytes(), original)
 
+    def test_franchise_form_and_tree_handle_multiple_relations(self):
+        dialog = FranchiseDialog(self.paths.database, None)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        form = RelationForm(self.paths.database, dialog.suggestions, dialog, franchise="final_fantasy")
+        self.addCleanup(form.close)
+        form.member.setText("Final Fantasy")
+        items = [form.matches.item(i) for i in range(form.matches.count())]
+        keys = {"final_fantasy_vii", "final_fantasy_xiv", "final_fantasy_ix"}
+        for item in items:
+            item.setSelected(item.toolTip() in keys)
+        form._add_selection()
+        self.assertEqual(form.selected.count(), 3)
+        next(form.selected.item(i) for i in range(form.selected.count())
+             if form.selected.item(i).toolTip() == "final_fantasy_ix").setSelected(True)
+        form._remove_selection()
+        with patch.object(form, "_confirm_keys", return_value=True) as confirm:
+            form._save()
+        self.assertTrue(confirm.called)
+        self.assertTrue(form.affected)
+        dialog._refresh(form.affected)
+        source_id, = form.affected
+        root = dialog.groups[source_id]
+        root.setExpanded(True)
+        self.app.processEvents()
+        items = tuple(dialog.children[source_id].values())
+        for i, item in enumerate(items):
+            QTest.mouseClick(dialog.tree.viewport(), Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.ControlModifier if i else Qt.KeyboardModifier.NoModifier,
+                            dialog.tree.visualItemRect(item).center())
+        self.assertEqual(len(dialog.tree.selectedItems()), 2)
+        dialog._context_menu(dialog.tree.visualItemRect(items[0]).center())
+        menu = next(item for item in dialog.findChildren(QMenu) if item.isVisible())
+        change = next(action for action in menu.actions() if action.text() == "Cambiar franquicia de 2 relaciones…")
+
+        def move(bulk):
+            self.assertEqual(bulk.selected.count(), 2)
+            bulk.franchise.setText("ff_destino_sintetico")
+            with patch.object(bulk, "_confirm_keys", return_value=True):
+                bulk._save()
+            return bulk.result()
+
+        menu.hide()
+        with patch.object(RelationForm, "exec", move):
+            change.trigger()
+        self.assertNotIn(source_id, dialog.groups)
+        destination_id, destination = next((key, root) for key, root in dialog.groups.items()
+                                           if root.toolTip(0) == "ff_destino_sintetico")
+        self.assertEqual(destination.text(1), "2 relaciones")
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes) as confirm_delete:
+            dialog._remove(tuple(item.data(0, Qt.ItemDataRole.UserRole) for item in dialog.children[destination_id].values()))
+        confirm_delete.assert_called_once()
+        self.assertNotIn(destination_id, dialog.groups)
+        dialog._undo()
+        self.assertIn(destination_id, dialog.groups)
+        dialog._undo()
+        self.assertEqual(dialog.groups[source_id].text(1), "2 relaciones")
+
     def test_franchise_completion_accepts_keyboard_mouse_and_previews_internal_names(self):
         manager = FranchiseDialog(self.paths.database, None)
         self.addCleanup(manager.close)
