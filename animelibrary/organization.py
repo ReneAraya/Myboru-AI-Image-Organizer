@@ -226,13 +226,38 @@ def candidate_series(conn, key):
     return matches[0] if len(matches) == 1 else None
 
 
-def franchise_relations(conn, franchise=""):
+def franchise_relations(conn, franchise="", *, franchise_ids=None):
+    where, names = "instr(f.name,?) > 0", (normalized_tag(franchise),)
+    if franchise_ids is not None:
+        where += " AND r.franchise_id IN (SELECT value FROM json_each(?))"
+        names += (json.dumps(tuple(franchise_ids)),)
     return conn.execute(
-        """SELECT r.member_id,r.franchise_id,r.kind,m.name AS member,f.name AS franchise
-           FROM organization_franchise_links r JOIN tags m ON m.id=r.member_id JOIN tags f ON f.id=r.franchise_id
-           WHERE instr(f.name,?) > 0 ORDER BY f.name,r.kind,m.name""",
-        (normalized_tag(franchise),),
+        f"""SELECT r.member_id,r.franchise_id,r.kind,m.name AS member,f.name AS franchise
+            FROM organization_franchise_links r JOIN tags m ON m.id=r.member_id JOIN tags f ON f.id=r.franchise_id
+            WHERE {where} ORDER BY f.name,r.kind,m.name""", names,
     ).fetchall()
+
+
+def confirmed_franchise_links(conn, franchise_ids=None):
+    # Undone changes do not establish provenance. The last active event for a pair wins.
+    scope, values = "", ()
+    if franchise_ids is not None:
+        scope = "AND franchise_id IN (SELECT value FROM json_each(?))"
+        values = (json.dumps(tuple(franchise_ids)),)
+    return {tuple(row) for row in conn.execute(
+        f"""WITH events AS (
+                SELECT change.id, events.key='added' AS added,
+                       json_extract(link.value,'$[1]') AS member_id,
+                       json_extract(link.value,'$[2]') AS franchise_id
+                FROM organization_franchise_changes change, json_each(change.changes) events, json_each(events.value) link
+                WHERE change.undone_at IS NULL AND events.key IN ('added','removed')
+            ), latest AS (
+                SELECT member_id,franchise_id,added,
+                       row_number() OVER (PARTITION BY member_id,franchise_id ORDER BY id DESC,added DESC) AS position
+                FROM events WHERE 1 {scope}
+            )
+            SELECT member_id,franchise_id FROM latest WHERE position=1 AND added""", values,
+    )}
 
 
 def _link_franchise(conn, kind, member_id, franchise_id):
@@ -309,14 +334,14 @@ def undo_franchise_change(conn):
         row = conn.execute("""SELECT id,changes FROM organization_franchise_changes
                               WHERE undone_at IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
         if row is None:
-            return False
+            return frozenset()
         change = json.loads(row["changes"])
         for _, member, franchise in change["added"]:
             _delete_franchise_link(conn, member, franchise)
         for link in change["removed"]:
             _link_franchise(conn, *link)
         conn.execute("UPDATE organization_franchise_changes SET undone_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
-        return True
+        return frozenset(franchise for _, _, franchise in change["added"] + change["removed"])
 
 
 ANALYZE = """

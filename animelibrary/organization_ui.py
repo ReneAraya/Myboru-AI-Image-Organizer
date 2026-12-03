@@ -385,6 +385,7 @@ class OrganizationPane(QWidget):
         self.current = None
         self._analyzing = self._querying = False
         self._reevaluation_control = self._reevaluation_dialog = None
+        self._expanded_franchises = set()
         self.reevaluation_progress.connect(self._update_reevaluation_progress)
         self._filter_total = 0
         self._filter_key = self._selection_request = None
@@ -1374,13 +1375,16 @@ class OrganizationPane(QWidget):
             self._error("Espera a que termine la operación activa.")
             return
         try:
-            dialog = FranchiseDialog(self.paths.database, self)
+            dialog = FranchiseDialog(self.paths.database, self, expanded=self._expanded_franchises)
         except (OSError, SqlError, ValueError) as error:
             self._error(str(error))
             return
-        dialog.exec()
-        if dialog.changed:
-            self.status.setText("Relaciones guardadas. Puedes reevaluar las propuestas de Organizar cuando lo decidas.")
+        try:
+            dialog.exec()
+            if dialog.changed:
+                self.status.setText("Relaciones guardadas. Puedes reevaluar las propuestas de Organizar cuando lo decidas.")
+        finally:
+            dialog.deleteLater()
 
     def _load_drop_targets(self):
         if not self.drop_panel.isVisible() or self.closed:

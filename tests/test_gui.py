@@ -35,7 +35,8 @@ from animelibrary.database import Catalog, connect, initialize
 from animelibrary.files import read_image
 from animelibrary.file_ops import FileOperations
 from animelibrary.file_ui import PreviewDialog
-from animelibrary.groups_ui import FranchiseDialog
+from animelibrary.franchise_names import PREDEFINED, search_text
+from animelibrary.groups_ui import FranchiseDialog, RelationForm
 from animelibrary.operation_banners import OperationBanners
 from animelibrary.organization_ui import DescriptiveTagDialog, OrganizationActions
 from animelibrary.selection_tags_ui import REMOVE, RESTORE, RETAG
@@ -47,7 +48,7 @@ from animelibrary.library import ImageEntry, MAX_SEARCH_TAGS, search_tokens
 from animelibrary.library_widgets import AnimeLabelButton, ImageLabelBar, PageNavigator, SELECTED_ROLE
 from animelibrary.profiles import ART, REAL, Preferences
 from animelibrary.profiles_ui import WelcomeDialog
-from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, edit_label, ensure_tag, labels_for
+from animelibrary.tag_store import AI_SOURCE, PIXAI_SOURCE, add_aliases, edit_label, ensure_tag, labels_for
 from animelibrary.style import DARK, apply_theme
 from animelibrary.tagging import TagSuggestion
 from animelibrary.ui import MainWindow
@@ -2040,29 +2041,147 @@ class GuiTests(unittest.TestCase):
         self.assertEqual([button.text() for button in pager._numbers if button.isVisible()], ["12"])
         self.assertTrue(all(control.isVisible() and control.isEnabled() for control in ends))
 
-    def test_franchise_dialog_saves_and_removes_explicit_links(self):
-        dialog = FranchiseDialog(self.paths.database, None)
+    def test_franchise_tree_filters_collapsed_groups_and_remembers_expansion(self):
+        with closing(connect(self.paths.database)) as conn:
+            defaults = {(r["kind"], r["franchise"], r["member"]) for r in org.franchise_relations(conn)}
+            self.assertEqual(defaults, {(kind, franchise, member)
+                                        for (kind, franchise), names in PREDEFINED.items() for member in names})
+            org.save_franchise_relation(conn, "anime", "fate/grand_order", "fate_(series)")
+            add_aliases(conn, "anime", "fate/grand_order", ("alias FGO",))
+            with conn:
+                target = conn.execute("SELECT id FROM tags WHERE name='fate_(series)' AND kind='anime'").fetchone()[0]
+                old_character = ensure_tag(conn, "character", "personaje_antiguo")
+                conn.execute("INSERT INTO organization_franchise_links VALUES (?,?,'character')", (old_character, target))
+
+        expanded = set()
+        dialog = FranchiseDialog(self.paths.database, None, expanded=expanded)
         self.addCleanup(dialog.close)
-        original = dialog.relations.count()
-        self.assertGreater(original, 0)
-        dialog.member.setText("obra_sintetica")
-        dialog.franchise.setText("franquicia_sintetica")
-        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
-        buttons["Guardar relación"].click()
-        self.assertTrue(dialog.changed)
-        self.assertEqual(dialog.relations.count(), original + 1)
+        dialog.show()
+        groups = {item.toolTip(0): (key, item) for key, item in dialog.groups.items()}
+        self.assertTrue(all(not group.isExpanded() for _, group in groups.values()))
+        fate_id, fate = groups["fate_(series)"]
+        naruto_id, naruto = groups["naruto"]
+        _, dragon_ball = groups["dragon_ball"]
+        self.assertEqual(fate.text(1), "2 relaciones")
+        fate_children = {item.text(0): item for item in dialog.children[fate_id].values()}
+        self.assertEqual(fate_children["Fate/Grand Order"].text(2), "Confirmada")
+        self.assertEqual(fate_children["Personaje Antiguo"].text(2), "")
+        self.assertTrue(all(dragon_ball.child(i).text(2) == "Predefinida"
+                            for i in range(dragon_ball.childCount()) if dragon_ball.child(i).text(1)))
+        naruto.setExpanded(True)
+        dragon_ball.setExpanded(True)
+        remembered = set(expanded)
+        self.assertIn(naruto_id, remembered)
+        self.assertEqual(len(remembered), 2)
+        with patch("animelibrary.groups_ui.connect", side_effect=AssertionError("La búsqueda debe ser local")):
+            for query in ("Grand Order", "ALIAS FGO", "fate/grand_order"):
+                dialog.search.setText(query)
+                self.wait_for(lambda: dialog.query == search_text(query) and fate.isExpanded() and naruto.isHidden(),
+                              "La búsqueda no expandió el grupo cerrado")
+                self.assertFalse(fate_children["Fate/Grand Order"].isHidden())
+                self.assertTrue(fate_children["Personaje Antiguo"].isHidden())
+                self.assertNotEqual(fate_children["Fate/Grand Order"].background(0).style(), Qt.BrushStyle.NoBrush)
+            self.assertEqual(expanded, remembered)
+            dialog.search.clear()
+            self.wait_for(lambda: naruto.isExpanded() and dragon_ball.isExpanded() and not fate.isExpanded(),
+                          "La búsqueda no restauró las expansiones anteriores")
+            self.assertTrue(all(not group.isHidden() for _, group in groups.values()))
+        dialog.close()
+        reopened = FranchiseDialog(self.paths.database, None, expanded=expanded)
+        self.addCleanup(reopened.close)
+        self.assertEqual({key for key, item in reopened.groups.items() if item.isExpanded()}, remembered)
+
+    def test_franchise_dialog_edits_removes_and_undoes_from_group_and_context(self):
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        pane = window.organization
+        original_path = self.source / "temporal.png"
+        Image.new("RGB", (16, 12), "blue").save(original_path)
+        original = original_path.read_bytes()
         with closing(connect(self.paths.database)) as conn:
-            self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica")[0]["member"], "obra_sintetica")
-        item = next(dialog.relations.item(index) for index in range(dialog.relations.count())
-                    if dialog.relations.item(index).toolTip().startswith("obra_sintetica →"))
-        dialog.relations.setCurrentItem(item)
-        buttons["Quitar relación seleccionada"].click()
-        self.assertEqual(dialog.relations.count(), original)
+            storage.configure(conn, "source", self.source, self.paths.data)
+            self._index_art(conn, (self.source,))
+            org.analyze(conn)
+            proposals = list(map(tuple, conn.execute("SELECT * FROM organization_review")))
+            org.save_franchise_relation(conn, "anime", "fate/grand_order", "fate_(series)")
+
+        def fill_form(form, expected_franchise, member):
+            self.assertEqual(form.franchise.text(), expected_franchise)
+            form.member.setText(member)
+            form.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+            return form.result()
+
+        def run_action(dialog, point, label):
+            dialog._context_menu(point)
+            menu = next(item for item in dialog.findChildren(QMenu) if item.isVisible())
+            action = next(item for item in menu.actions() if item.text() == label)
+            menu.hide()
+            action.trigger()
+
+        def exercise():
+            dialog = QApplication.activeModalWidget()
+            self.assertIsInstance(dialog, FranchiseDialog)
+            try:
+                fate_id, fate = next((key, group) for key, group in dialog.groups.items()
+                                     if group.toolTip(0) == "fate_(series)")
+                fate.setExpanded(True)
+                untouched = next(group for group in dialog.groups.values() if group.toolTip(0) == "naruto")
+                add = next(fate.child(i) for i in range(fate.childCount()) if fate.child(i).text(0) == "+ Añadir relación")
+                self.app.processEvents()
+                with patch.object(RelationForm, "exec", lambda form: fill_form(form, "fate_(series)", "obra_sintetica")):
+                    QTest.mouseClick(dialog.tree.viewport(), Qt.MouseButton.LeftButton,
+                                    pos=dialog.tree.visualItemRect(add).center())
+                self.assertEqual(fate.text(1), "2 relaciones")
+                before = next(item for item in dialog.children[fate_id].values() if item.text(0) == "Fate/Grand Order")
+                addition = next(item for item in dialog.children[fate_id].values() if item.text(0) == "Obra Sintetica")
+                self.app.processEvents()
+                with patch.object(RelationForm, "exec", lambda form: fill_form(form, "fate_(series)", "obra_corregida")):
+                    point = dialog.tree.visualItemRect(addition).center()
+                    self.assertIs(dialog.tree.itemAt(point), addition)
+                    run_action(dialog, point, "Editar relación…")
+                edited = next(item for item in dialog.children[fate_id].values() if item.text(0) == "Obra Corregida")
+                self.app.processEvents()
+
+                def remove_answer(message, answer):
+                    self.assertEqual(message.defaultButton().text(), "Cancelar")
+                    self.assertIn("Obra Corregida", message.text())
+                    return answer
+
+                point = dialog.tree.visualItemRect(edited).center()
+                with patch.object(QMessageBox, "exec", lambda box: remove_answer(box, QMessageBox.StandardButton.No)):
+                    run_action(dialog, point, "Quitar relación…")
+                self.assertEqual(fate.text(1), "2 relaciones")
+                with patch.object(QMessageBox, "exec", lambda box: remove_answer(box, QMessageBox.StandardButton.Yes)):
+                    run_action(dialog, point, "Quitar relación…")
+                self.assertEqual(fate.text(1), "1 relación")
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "Deshacer relación").click()
+                self.assertEqual(fate.text(1), "2 relaciones")
+                self.assertIn(before, dialog.children[fate_id].values())
+                self.assertIn(untouched, dialog.groups.values())
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                dialog.close()
+
+        failures = []
+        with patch.object(org, "rebuild_reviews", side_effect=AssertionError("Reanálisis automático")), patch.object(
+            FileOperations, "run", side_effect=AssertionError("Movimiento automático")
+        ):
+            QTimer.singleShot(0, exercise)
+            pane._franchises()
+        if failures:
+            raise failures[0]
+        self.assertIn("Relaciones guardadas", pane.status.text())
         with closing(connect(self.paths.database)) as conn:
-            self.assertEqual(org.franchise_relations(conn, "franquicia_sintetica"), [])
+            self.assertEqual(list(map(tuple, conn.execute("SELECT * FROM organization_review"))), proposals)
+            self.assertEqual({r["member"] for r in org.franchise_relations(conn, "fate")},
+                             {"fate/grand_order", "obra_corregida"})
+        self.assertEqual(original_path.read_bytes(), original)
 
     def test_franchise_completion_accepts_keyboard_mouse_and_previews_internal_names(self):
-        dialog = FranchiseDialog(self.paths.database, None)
+        manager = FranchiseDialog(self.paths.database, None)
+        self.addCleanup(manager.close)
+        dialog = RelationForm(self.paths.database, manager.suggestions, None)
         self.addCleanup(dialog.close)
         dialog.show()
         dialog.activateWindow()
@@ -2095,7 +2214,7 @@ class GuiTests(unittest.TestCase):
             box = QApplication.activeModalWidget()
             confirm.append(box.text())
             box.button(QMessageBox.StandardButton.Save).click()
-        button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Guardar relación")
+        button = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
         QTimer.singleShot(0, approve)
         button.click()
         self.assertIn("fate/grand_order → fate_(series)", confirm[0])

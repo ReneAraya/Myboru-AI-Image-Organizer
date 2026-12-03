@@ -66,9 +66,26 @@ def resolve_name(conn, kind, text):
     return key
 
 
+# These exact pairs ship in schema_v19.sql. A later recorded addition takes precedence.
+PREDEFINED = {
+    ("anime", "naruto"): frozenset(("naruto_(series)", "naruto_(classic)", "naruto_shippuden",
+                                   "naruto_shippuuden", "boruto", "boruto_(series)",
+                                   "boruto:_naruto_next_generations", "boruto:_two_blue_vortex")),
+    ("anime", "dragon_ball"): frozenset(("dragon_ball_(classic)", "dragon_ball_z", "dragon_ball_super")),
+    ("character", "naruto"): frozenset(("uzumaki_naruto", "naruto_uzumaki", "uzumaki_boruto",
+                                       "uchiha_sasuke", "haruno_sakura")),
+    ("character", "dragon_ball"): frozenset(("son_goku", "vegeta")),
+    ("character", "one_piece"): frozenset(("monkey_d._luffy",)),
+}
+
+
 def _search_words(text):
     folded = unicodedata.normalize("NFKD", text.casefold())
     return WORDS.findall("".join(char for char in folded if not unicodedata.combining(char)))
+
+
+def search_text(text):
+    return " ".join(_search_words(text))
 
 
 class FranchiseSuggestions:
@@ -88,10 +105,13 @@ class FranchiseSuggestions:
             if row["alias"] != row["name"]:
                 aliases[row["kind"]].add((row["alias"], row["name"]))
 
-        self.keys = {}
+        self.keys = keys
         self.index = {}
+        self.aliases = {}
+        for kind, pairs in aliases.items():
+            for alias, name in pairs:
+                self.aliases.setdefault((kind, name), []).append(alias)
         for kind, names in keys.items():
-            self.keys[kind] = names
             entries = {entry for name in names for entry in self._entries(name, name)}
             entries.update(entry for alias, name in aliases[kind] for entry in self._entries(alias, name))
             self.index[kind] = sorted(entries)
@@ -100,6 +120,9 @@ class FranchiseSuggestions:
     def _entries(spelling, name):
         words = _search_words(spelling)
         return {(" ".join(words[i:]), int(i != 0), name) for i in range(len(words))}
+
+    def search_terms(self, kind, name):
+        return tuple(filter(None, map(search_text, (name, display_name(name), *self.aliases.get((kind, name), ())))))
 
     def add(self, kind, name):
         if name in self.keys[kind]:
@@ -110,10 +133,9 @@ class FranchiseSuggestions:
             entries.insert(bisect_left(entries, entry), entry)
 
     def find(self, kind, text, limit=15):
-        words = _search_words(text.strip())
-        if not words:
+        query = search_text(text)
+        if not query:
             return ()
-        query = " ".join(words)
         entries = self.index[kind]
         index = bisect_left(entries, (query,))
         matches = {}
