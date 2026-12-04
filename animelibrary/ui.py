@@ -30,6 +30,7 @@ from .models import CollectionStats, ScanProgress
 from .navigation_icons import navigation_icon
 from .operation_banners import OperationBanners, show_details
 from .threshold_ui import ThresholdPane
+from .model_admin_ui import ModelAdminPane
 from .organization_ui import OrganizationPane
 from .profiles import ART, Preferences
 from .profiles_ui import ProfilePane
@@ -197,6 +198,7 @@ class MainWindow(QMainWindow):
         self.tags.can_start = lambda: not (
             self._maintenance_active or self.type_classification.busy() or self.analysis.worker or self.file_actions.active
             or self.faces.busy() or self.ai_settings.testing or self.locations.editing or self.organization.writing
+            or (getattr(self, "model_admin", None) and self.model_admin.busy)
         )
         self.ai_settings.can_test = lambda: not (
             self._closing or self._maintenance_active or self._analysis_busy() or self.file_actions.active
@@ -216,8 +218,12 @@ class MainWindow(QMainWindow):
         self.thresholds.changed.connect(self._show_threshold_profile)
         self._show_threshold_profile(self.thresholds.active_name)
         self.organization.thresholds_requested.connect(self._open_threshold_profiles)
+        self.model_admin = ModelAdminPane(paths, self._can_change_analysis)
+        self.model_admin.changed.connect(self._profile_tools)
+        self.model_admin.idle.connect(self._close_when_idle)
+        self.ai_settings.changed.connect(self.model_admin.refresh)
         self.local_models = self._local_model_settings()
-        self.settings_tabs.addTab(self.local_models, "Modelos locales")
+        self.settings_tabs.addTab(self.local_models, "Modelos de IA")
         self.catalog_data = CatalogDataPane(
             paths, self._can_maintain, self._maintenance_selection, self._reanalyze_selection,
             lambda: self.tags.open_catalog(self),
@@ -249,7 +255,7 @@ class MainWindow(QMainWindow):
 
     def _local_model_settings(self):
         scroll = QScrollArea(widgetResizable=True)
-        scroll.setAccessibleName("Modelos locales")
+        scroll.setAccessibleName("Modelos de IA")
         content = QWidget()
         layout = QVBoxLayout(content)
 
@@ -262,6 +268,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(group)
             return group
 
+        section("Administración de modelos", self.model_admin)
         self.siglip_model_section = section(
             "Tipo visual y Vida real · SigLIP 2", self.type_classification,
             "SigLIP 2 identifica el tipo visual de las imágenes y permite distinguir Arte digital, "
@@ -312,7 +319,9 @@ class MainWindow(QMainWindow):
         self.analysis.refresh_models()
 
     def _analysis_busy(self):
-        return bool(self.analysis.worker or self.tags.worker or self.type_classification.busy() or self.faces.busy())
+        admin = getattr(self, "model_admin", None)
+        return bool(self.analysis.worker or self.tags.worker or self.type_classification.busy() or self.faces.busy()
+                    or (admin and admin.busy))
 
     def _can_classify_types(self):
         return not (self._closing or self._maintenance_active or self.scan_worker or self._analysis_busy()
@@ -908,6 +917,7 @@ class MainWindow(QMainWindow):
             self.library.stop()
             self.locations.stop()
             self.tags.stop()
+            self.model_admin.stop()
             self.analysis.stop()
             self.faces.stop()
             self.type_classification.stop()

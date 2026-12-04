@@ -31,7 +31,7 @@ El repositorio incluye el código, las pruebas, el icono, las migraciones SQLite
 
 Elige **Arte digital**, **Vida real** o **Ambos** en el desplegable **Perfil** de Biblioteca o en **Configuración → Perfil**. Ambas vistas comparten y guardan la misma selección. El perfil aplica su tema y configura las imágenes y herramientas visibles. Arte digital conserva el tema de AnimeLibrary. Vida real usa negro y gris plomo. Ambos usa grafito, azul petróleo e índigo. Las instalaciones que usaban Arte siguen en Arte digital y conservan su configuración de modelos.
 
-En **Configuración → Modelos locales**, SigLIP 2 aparece en todos los perfiles. Arte digital muestra PixAI y WD SwinV2. Elige el modelo principal y consulta el alternativo, sus estados, importación, pruebas y ajustes. Vida real muestra también YuNet y SFace. Ambos reúne las tres secciones según su función.
+En **Configuración → Modelos de IA**, SigLIP 2 aparece en todos los perfiles. Arte digital muestra PixAI y WD SwinV2. Elige el modelo principal y consulta el alternativo, sus estados, importación, pruebas y ajustes. Vida real muestra también YuNet y SFace. Ambos reúne las tres secciones según su función.
 
 En **Filtros** de Biblioteca, **Solo este perfil** muestra los tipos clasificados del perfil elegido. **Ver todos los tipos** incluye los pendientes y los demás tipos. **Ver imágenes sin clasificar** muestra solo los pendientes. Las tres vistas están disponibles en cada perfil y conservan su tema y preferencia guardada. El filtro se combina con la búsqueda y SFW/NSFW y se aplica también en el visor y la paginación. Biblioteca sigue mostrando las imágenes en ubicaciones de destino disponibles.
 
@@ -49,7 +49,7 @@ El vocabulario piloto de Vida real incluye personas, animales, vehículos, objet
 
 ## Modelos locales y clasificación de tipo
 
-En **Configuración → Modelos locales → SigLIP 2**, instala **Google SigLIP 2 Base · 224 px** mediante el botón de descarga. Los archivos oficiales (~1,54 GB) se guardan y verifican en `data/models/siglip2-base-patch16-224`. El modelo usa la licencia Apache 2.0. [Ficha de Google SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224).
+En **Configuración → Modelos de IA → SigLIP 2**, instala **Google SigLIP 2 Base · 224 px** mediante el botón de descarga. Los archivos oficiales (~1,54 GB) se guardan y verifican en `data/models/siglip2-base-patch16-224`. El modelo usa la licencia Apache 2.0. [Ficha de Google SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224).
 
 Si ya usas las dependencias de PixAI de este proyecto, SigLIP 2 reutiliza PyTorch 2.10, torchvision 0.25 y Transformers 4.57.6. Para una instalación nueva con NVIDIA, instala primero las ruedas CUDA del bloque de PixAI y después el extra `.[siglip2]`. Para instalar solo el clasificador en CPU, usa las ruedas de PyTorch para CPU. [Instalación oficial de PyTorch](https://pytorch.org/get-started/previous-versions/).
 
@@ -138,9 +138,9 @@ Para completar las clasificaciones faltantes, usa **Análisis → Herramientas d
 
 ## PixAI local
 
-PixAI v1.0 es el modelo inicial. El modelo principal se cambia en **Configuración → Modelos locales**, sección **Arte digital**. Allí puedes ajustar el dispositivo y los umbrales, guardar los ajustes o usar **Probar una imagen…**. La acción principal **Analizar rutas de origen** guarda las etiquetas de las imágenes pendientes. Las sesiones anteriores de etiquetado se reanudan desde **Análisis → Herramientas de etiquetado**.
+PixAI v1.0 es el modelo inicial. El modelo principal se cambia en **Configuración → Modelos de IA**, sección **Arte digital**. Allí puedes ajustar el dispositivo y los umbrales, guardar los ajustes o usar **Probar una imagen…**. La acción principal **Analizar rutas de origen** guarda las etiquetas de las imágenes pendientes. Las sesiones anteriores de etiquetado se reanudan desde **Análisis → Herramientas de etiquetado**.
 
-Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos locales → Importar modelo local…**, elige **PixAI v1.0**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
+Para instalar PixAI, descarga manualmente el archivo oficial `model.safetensors` de 1,95 GB. En **Configuración → Modelos de IA → Importar modelo local…**, elige **PixAI v1.0**. Myboru comprueba el SHA-256 oficial y usa los archivos de configuración y el preprocesado de la revisión incluida. [Revisión oficial de PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0/tree/9fe10addf9326e292da8a85a98ea74cd91b41771).
 
 Si hace falta preparar el entorno de PixAI para Windows, instala primero PyTorch desde su índice CUDA. [Paquetes oficiales de PyTorch](https://pytorch.org/get-started/previous-versions/).
 
@@ -160,7 +160,7 @@ El etiquetado y el escaneo iniciado en **Ubicaciones** reproducen una notificaci
 ## WD SwinV2 v3 como alternativa
 
 1. Descarga manualmente `model.onnx` (467 MB) y `selected_tags.csv` y guárdalos juntos. [Archivos oficiales de WD SwinV2 Tagger v3](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/main).
-2. En **Configuración → Modelos locales → Importar modelo local…**, elige **WD SwinV2 v3** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. Para usar WD en futuros etiquetados, elígelo como principal en **Configuración → Modelos locales**.
+2. En **Configuración → Modelos de IA → Importar modelo local…**, elige **WD SwinV2 v3** y selecciona esa carpeta. La aplicación copia los dos archivos en `data/models`. Para usar WD en futuros etiquetados, elígelo como principal en **Configuración → Modelos de IA**.
 3. En **Etiquetas**, pulsa **Analizar imágenes**. El progreso muestra el dispositivo utilizado. **Automático** usa CUDA cuando se inicializa correctamente y continúa en CPU cuando es necesario. **Solo CPU** permite forzar esa opción.
 4. Usa **Pausar**, **Cancelar** o **Reanudar**. Con el mismo modelo y umbrales se reutiliza el etiquetado de archivos sin cambios. Puedes revisar las predicciones inciertas con **Pendientes de revisión** en Biblioteca.
 
@@ -198,6 +198,8 @@ La lectura de dimensiones WebP se basa en la [especificación del contenedor](ht
 ## Icono de Windows
 
 El recurso `animelibrary/assets/AnimeLibrary.ico` contiene tamaños de 16 a 256 píxeles y se incluye con el paquete. El futuro ejecutable de Windows debe usar este mismo archivo como icono del ejecutable e incluirlo también como recurso de la aplicación.
+
+En **Configuración → Modelos de IA**, **Verificar instalación** comprueba los archivos locales y las dependencias. WD puede consultar la revisión oficial fijada, instalarla previa confirmación y restaurar una instalación anterior verificada. Para PixAI, SigLIP 2, YuNet y SFace se muestran la procedencia y el estado local. Sus adaptadores siguen vinculados a las versiones integradas.
 
 ## Organizar por anime
 

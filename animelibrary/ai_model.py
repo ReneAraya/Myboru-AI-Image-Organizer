@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import os
+import re
 import stat
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
@@ -20,6 +21,8 @@ from .tagging import TagSuggestion
 
 MODEL_NAME = "wd-swinv2-tagger-v3"
 MODEL_FILES = ("model.onnx", "selected_tags.csv")
+WD_SELECTION = f"{MODEL_NAME}.active.json"
+WD_VERSIONS = f"{MODEL_NAME}-versions"
 CATEGORIES = {0: "visual", 4: "character"}
 MAX_PIXELS = 32_000_000
 PIXAI_THRESHOLDS = {
@@ -69,10 +72,12 @@ class Bundle:
     path: Path
     fingerprint: str
     source: str = AI_SOURCE
+    revision: str | None = None
 
     def key(self, options: AiOptions) -> str:
         if self.source == AI_SOURCE:
-            return f"{MODEL_NAME}:1:{self.fingerprint}:{options.general:.3f}:{options.character:.3f}"
+            model = f"{MODEL_NAME}@{self.revision}" if self.revision else MODEL_NAME
+            return f"{model}:1:{self.fingerprint}:{options.general:.3f}:{options.character:.3f}"
         thresholds = ":".join(f"{value:.3f}" for value in options.pixai_thresholds.values())
         return f"{PIXAI_SOURCE}:1:{self.fingerprint}:{thresholds}"
 
@@ -121,8 +126,28 @@ def _regular(path: Path) -> os.stat_result:
     return info
 
 
+def wd_selection(paths):
+    pointer = paths.models / WD_SELECTION
+    if not pointer.exists():
+        return {"active": None}
+    _regular(pointer)
+    data = json.loads(pointer.read_text(encoding="utf-8"))
+    if set(data) != {"active", "previous"} or any(
+        value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}", value))
+        for value in data.values()
+    ):
+        raise ValueError("El registro de versiones de WD no es válido.")
+    return data
+
+
 def load_bundle(paths: AppPaths) -> Bundle | None:
-    folder = paths.models / MODEL_NAME
+    return load_wd_version(paths, wd_selection(paths)["active"])
+
+
+def load_wd_version(paths, revision):
+    if revision is not None:
+        require_plain_directory(paths.models / WD_VERSIONS)
+    folder = paths.models / MODEL_NAME if revision is None else paths.models / WD_VERSIONS / revision
     if not folder.exists():
         return None
     require_plain_directory(folder)
@@ -132,7 +157,7 @@ def load_bundle(paths: AppPaths) -> Bundle | None:
         info = _regular(folder / filename)
         if info.st_size != data["sizes"][filename] or info.st_mtime_ns != data["times"][filename]:
             raise ValueError("Los archivos del modelo cambiaron después de importarse.")
-    return Bundle(folder, data["fingerprint"])
+    return Bundle(folder, data["fingerprint"], revision=revision)
 
 
 def _read_labels(path: Path) -> tuple[tuple[str, int], ...]:

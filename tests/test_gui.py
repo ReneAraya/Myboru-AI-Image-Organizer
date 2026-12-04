@@ -120,6 +120,25 @@ class GuiTests(unittest.TestCase):
         menu.hide()
         action.trigger()
 
+    def test_model_admin_discovers_only_on_request_and_requires_confirmation(self):
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        pane = window.model_admin
+        self.assertEqual(pane.choice.count(), 5)
+        self.assertEqual(pane.details["Actualización"].text(), "Fuente no configurada")
+        self.assertFalse(pane.search.isEnabled())
+        with patch("animelibrary.model_admin.discover_wd", return_value={"modelo": 250}) as discover, patch(
+            "animelibrary.model_admin.install_wd", side_effect=AssertionError("Descarga sin autorización")
+        ) as install:
+            pane.choice.setCurrentIndex(pane.choice.findData(AI_SOURCE))
+            discover.assert_not_called()
+            pane.search.click()
+            self.wait_for(lambda: not pane.busy and pane.update.isEnabled(), pane.notice.text)
+            discover.assert_called_once()
+            with patch.object(pane, "_confirm", return_value=False):
+                pane.update.click()
+            install.assert_not_called()
+
     def test_threshold_profile_help_and_active_analysis_state(self):
         from animelibrary.ai_model import load_options
         window = MainWindow(self.paths, None)
@@ -304,7 +323,7 @@ class GuiTests(unittest.TestCase):
             self.addCleanup(self._close_test_window, window)
             models, profile = window.ai_settings, window.profile_settings
             siglip = window.type_classification
-            self.assertEqual(window.settings_tabs.tabText(1), "Modelos locales")
+            self.assertEqual(window.settings_tabs.tabText(window.settings_tabs.indexOf(window.local_models)), "Modelos de IA")
             self.assertIn("criterio v5", siglip.model.text())
             self.assertIn("instalado", siglip.installed_status.text())
             self.assertEqual(models.primary.currentData(), PIXAI_SOURCE)
