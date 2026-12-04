@@ -109,7 +109,7 @@ class AiSettingsPane(QWidget):
     idle = Signal()
     model_status_changed = Signal()
 
-    def __init__(self, paths, *, art_enabled=True):
+    def __init__(self, paths, *, art_enabled=True, managed_thresholds=False):
         super().__init__()
         self.paths = paths
         self.art_enabled = art_enabled
@@ -177,6 +177,7 @@ class AiSettingsPane(QWidget):
         precision_info.setWordWrap(True)
         self.pixai_precision.setToolTip(precision_info.text())
         layout.addWidget(precision_info)
+        self.managed_thresholds = managed_thresholds
         self.wd_fields = QWidget()
         wd_form = QFormLayout(self.wd_fields)
         wd_form.setContentsMargins(0, 0, 0, 0)
@@ -184,6 +185,8 @@ class AiSettingsPane(QWidget):
         self.character = self._threshold()
         wd_form.addRow("Umbral general", self.general)
         wd_form.addRow("Umbral de personajes", self.character)
+        wd_form.setRowVisible(self.general, not managed_thresholds)
+        wd_form.setRowVisible(self.character, not managed_thresholds)
         self.batch = QComboBox()
         self.batch.setToolTip("Ajusta el tamaño de los lotes del modelo que admite este control.")
         for count in (1, 2, 4):
@@ -208,7 +211,7 @@ class AiSettingsPane(QWidget):
 
         save_row = QHBoxLayout()
         save = QPushButton("Guardar ajustes")
-        save.setToolTip("Conserva el dispositivo y los umbrales elegidos.")
+        save.setToolTip("Conserva el dispositivo y los ajustes del modelo." if managed_thresholds else "Conserva el dispositivo y los umbrales elegidos.")
         save.clicked.connect(self._save)
         save_row.addWidget(save)
         save_row.addStretch()
@@ -309,7 +312,7 @@ class AiSettingsPane(QWidget):
         self.alternate.setText(MODEL_NAMES[AI_SOURCE if source == PIXAI_SOURCE else PIXAI_SOURCE])
         pixai = source == PIXAI_SOURCE
         self.wd_fields.setVisible(not pixai)
-        self.pixai_fields.setVisible(pixai)
+        self.pixai_fields.setVisible(pixai and not self.managed_thresholds)
         self.hint.setText(
             "PixAI procesa una imagen por vez en FP32. Importa model.safetensors o verifica el archivo local."
             if pixai else "Importa la carpeta con model.onnx y selected_tags.csv de WD."
@@ -363,6 +366,9 @@ class AiSettingsPane(QWidget):
         self.idle.emit()
 
     def _options(self):
+        if self.managed_thresholds:
+            return replace(load_options(self.paths), device=self.device.currentData(), batch=self.batch.currentData(),
+                           model=self.active_source, pixai_precision=self.pixai_precision.currentData())
         return AiOptions(
             device=self.device.currentData(), general=self.general.value(), character=self.character.value(),
             batch=self.batch.currentData(), model=self.active_source, pixai_precision=self.pixai_precision.currentData(),

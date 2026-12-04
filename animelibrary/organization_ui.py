@@ -5,7 +5,7 @@ from sqlite3 import Error as SqlError
 
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
     QSizePolicy, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
@@ -354,6 +354,7 @@ class FilterSelectionCheckBox(QCheckBox):
 
 class OrganizationPane(QWidget):
     profile_requested = Signal(str)
+    thresholds_requested = Signal()
     analysis_requested = Signal(object, object)
     reevaluation_progress = Signal(int, int)
     pixai_reevaluation_requested = Signal(int)
@@ -614,7 +615,7 @@ class OrganizationPane(QWidget):
         actions.addAction("Relaciones de franquicias…", self._franchises).setToolTip(
             "Configura las obras y los personajes que pertenecen a una franquicia principal."
         )
-        actions.addAction("Umbrales de identificación…", self._edit_thresholds).setToolTip("Ajusta la confianza mínima para las propuestas y candidatas.")
+        actions.addAction("Umbrales de identificación…", self.thresholds_requested.emit).setToolTip("Abre Configuración para ajustar los umbrales del próximo análisis.")
         self._anime_actions = actions.actions()
         actions.addAction("Historial de movimientos…", self.actions.history).setToolTip("Consulta las operaciones registradas y el resultado de cada archivo.")
         tools.setMenu(actions)
@@ -902,34 +903,6 @@ class OrganizationPane(QWidget):
         if visible and self.anime_enabled:
             self._load_drop_targets()
 
-    def _edit_thresholds(self):
-        if not self.can_edit():
-            self._error("Espera a que termine la operación activa.")
-            return
-        config = self._db(org.settings)
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Umbrales de identificación")
-        form = QFormLayout(dialog)
-        fields = []
-        for label, column in (("Confianza para identificar", "confidence"),
-                              ("Confianza mínima para sugerir", "candidate")):
-            spin = QDoubleSpinBox()
-            spin.setRange(0, 100)
-            spin.setSuffix(" %")
-            spin.setValue(config[column] * 100)
-            form.addRow(label, spin)
-            fields.append(spin)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        save = buttons.button(QDialogButtonBox.StandardButton.Save)
-        save.setText("Guardar y analizar")
-        save.setToolTip("Guarda los umbrales y recalcula las propuestas con las etiquetas existentes.")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec() == ACCEPTED:
-            self._analyze(tuple(field.value() / 100 for field in fields))
-
     def _animate_activity(self):
         base = "Analizando etiquetas" if self._analyzing else "Consultando etiquetas"
         self._dots = self._dots % 3 + 1
@@ -1082,11 +1055,7 @@ class OrganizationPane(QWidget):
         else:
             self.analysis_requested.emit(tuple(self.grid.selected), self._filters())
 
-    def _analyze(self, thresholds=None):
-        def work(conn):
-            if thresholds:
-                org.save_thresholds(conn, *thresholds)
-            return org.analyze(conn)
+    def _analyze(self):
 
         def ready(_):
             self._analyzing = False
@@ -1098,7 +1067,7 @@ class OrganizationPane(QWidget):
             self._sync_activity()
             self._error(f"No se pudieron analizar las etiquetas. {message}")
 
-        if self._write(work, ready, failed=failed):
+        if self._write(org.analyze, ready, failed=failed):
             self._analyzing = True
             self._sync_activity()
 

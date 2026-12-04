@@ -120,6 +120,29 @@ class GuiTests(unittest.TestCase):
         menu.hide()
         action.trigger()
 
+    def test_threshold_profile_help_and_active_analysis_state(self):
+        from animelibrary.ai_model import load_options
+        window = MainWindow(self.paths, None)
+        self.addCleanup(self._close_test_window, window)
+        thresholds = window.thresholds
+        self.assertEqual(thresholds.choice.currentText(), "Predeterminado")
+        self.assertFalse(thresholds.save.isEnabled())
+        character = thresholds.controls["pixai_character"]
+        self.assertIn("Rango 0.01–0.99. Actual 0.27. Predeterminado 0.27", character.toolTip())
+        self.assertEqual(character.toolTip(), character.accessibleDescription())
+        with patch("animelibrary.threshold_ui.QInputDialog.getText", return_value=("Prueba Qt", True)):
+            thresholds._duplicate(thresholds.identifier)
+        self.assertTrue(character.isEnabled())
+        character.setValue(.33)
+        thresholds.save.click()
+        self.assertIn("Actual 0.33", character.toolTip())
+        self.assertEqual(load_options(self.paths).pixai_character, .33)
+        self.assertIn("Prueba Qt", window.analysis.threshold_profile.text())
+        thresholds.resets["pixai_character"].click()
+        self.assertEqual(character.value(), .27)
+        self.assertEqual(load_options(self.paths).pixai_character, .33)
+        self.assertIsNone(window.analysis.worker)
+
     def test_image_label_bar_unifies_proposals_and_scrolls_without_clipping(self):
         entry = ImageEntry(1, self.source / "demo.png", "demo.png", 4, 4, "PNG", b"1", 1,
                            image_type=DIGITAL_ART).with_people(((2, "Lucía"),)).with_labels(

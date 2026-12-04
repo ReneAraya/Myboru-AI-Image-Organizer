@@ -3,7 +3,8 @@ import json
 import math
 import os
 import stat
-from dataclasses import asdict, dataclass
+from contextlib import closing
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -76,7 +77,7 @@ class Bundle:
         return f"{PIXAI_SOURCE}:1:{self.fingerprint}:{thresholds}"
 
 
-def load_options(paths: AppPaths) -> AiOptions:
+def read_options(paths: AppPaths) -> AiOptions:
     try:
         payload = json.loads(paths.ai_settings.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -85,6 +86,20 @@ def load_options(paths: AppPaths) -> AiOptions:
     if not isinstance(model, str) or model not in MODEL_NAMES:
         payload["model"] = PIXAI_SOURCE
     return AiOptions(**payload)
+
+
+def load_options(paths: AppPaths) -> AiOptions:
+    options = read_options(paths)
+    if not paths.database.is_file():
+        return options
+    from .database import connect
+    from .threshold_profiles import AI_FIELDS, active, values_for
+    with closing(connect(paths.database)) as conn:
+        current = active(conn)
+        if current is None:
+            return options
+        values = values_for(conn, current["id"])
+    return replace(options, **{key: values[key] for key in AI_FIELDS})
 
 
 def save_options(paths: AppPaths, options: AiOptions) -> None:

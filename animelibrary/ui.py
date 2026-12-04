@@ -29,6 +29,7 @@ from .locations_ui import LocationsPane
 from .models import CollectionStats, ScanProgress
 from .navigation_icons import navigation_icon
 from .operation_banners import OperationBanners, show_details
+from .threshold_ui import ThresholdPane
 from .organization_ui import OrganizationPane
 from .profiles import ART, Preferences
 from .profiles_ui import ProfilePane
@@ -118,7 +119,7 @@ class MainWindow(QMainWindow):
         self.library = LibraryPane(paths, open_locations=self._open_locations, profile=self.preferences.profile)
         self.library.can_classify = lambda: self._can_edit_locations() and not self.locations.editing
         self.library.image_types_changed.connect(self._image_types_changed)
-        self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART))
+        self.ai_settings = AiSettingsPane(paths, art_enabled=self.preferences.can_run(ART), managed_thresholds=True)
         self.tags = TagsPane(paths, self.ai_settings, banners=self.banners)
         self.type_classification = TypePane(
             paths, self._can_classify_types, self._maintenance_selection, self.ai_settings.notify_completion,
@@ -210,6 +211,11 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._stats_tab(), "Estadísticas")
         self.settings_tabs = QTabWidget()
         self.settings_tabs.addTab(self.profile_settings, "Perfil")
+        self.thresholds = ThresholdPane(paths, self._can_change_analysis)
+        self.settings_tabs.addTab(self.thresholds, "Umbrales")
+        self.thresholds.changed.connect(self._show_threshold_profile)
+        self._show_threshold_profile(self.thresholds.active_name)
+        self.organization.thresholds_requested.connect(self._open_threshold_profiles)
         self.local_models = self._local_model_settings()
         self.settings_tabs.addTab(self.local_models, "Modelos locales")
         self.catalog_data = CatalogDataPane(
@@ -266,6 +272,14 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         scroll.setWidget(content)
         return scroll
+
+    def _show_threshold_profile(self, name):
+        self.analysis.threshold_profile.setText(f"Perfil de umbrales · {name}")
+        self.analysis.threshold_profile.show()
+
+    def _open_threshold_profiles(self):
+        self.tabs.setCurrentWidget(self.settings_tabs)
+        self.settings_tabs.setCurrentWidget(self.thresholds)
 
     def _can_change_analysis(self):
         return not (self._analysis_busy() or self.ai_settings.testing or self.ai_settings.importing)
