@@ -168,12 +168,12 @@ class SeriesList(QListWidget):
 
 
 class SeriesDialog(QDialog):
-    def __init__(self, database, parent, *, initial="", manage=False, filter_only=False):
+    def __init__(self, database, parent, *, initial="", filter_only=False):
         super().__init__(parent)
-        self.database, self.manage = database, manage
+        self.database = database
         self.filter_only = filter_only
         self.series = None
-        title = "Etiqueta activa" if filter_only else "Administrar animes y carpetas" if manage else "Elegir anime"
+        title = "Etiqueta activa" if filter_only else "Elegir anime"
         self.setWindowTitle(title)
         self.resize(530, 390)
         layout = QVBoxLayout(self)
@@ -198,10 +198,10 @@ class SeriesDialog(QDialog):
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         actions = QHBoxLayout()
-        take_label = "Aplicar filtro" if filter_only else "Guardar carpeta y alias" if manage else "Elegir anime"
+        take_label = "Aplicar filtro" if filter_only else "Elegir anime"
         self.take = button(take_label, self._take, actions)
         self.take.setToolTip("Filtra las propuestas por la etiqueta elegida." if filter_only else
-                             "Guarda la selección de anime o los cambios del catálogo.")
+                             "Usa el anime seleccionado para preparar la asignación.")
         self.take.setAutoDefault(False)
         if not filter_only:
             self.create = button("Crear anime", self._create, actions)
@@ -276,19 +276,16 @@ class SeriesDialog(QDialog):
         if item is None:
             return
         series = item.data(USER)
-        if self.manage:
-            self._store(series.name, series.id)
-        else:
-            self.series = series
-            self.accept()
+        self.series = series
+        self.accept()
 
     def _create(self):
-        self._store(self.input.text(), None)
+        self._store(self.input.text())
 
-    def _store(self, name, tag_id):
+    def _store(self, name):
         aliases = tuple(word.strip() for word in self.aliases.text().split(",") if word.strip())
         try:
-            self.series = self._db(lambda conn: org.save_series(conn, name, self.folder.text(), aliases, tag_id))
+            self.series = self._db(lambda conn: org.save_series(conn, name, self.folder.text(), aliases))
         except (ValueError, OSError) as error:
             self.message.setText(str(error))
             return
@@ -614,7 +611,6 @@ class OrganizationPane(QWidget):
         actions.addAction("Reanudar reevaluación…", self._resume_reevaluation)
         actions.addAction("Reanudar PixAI de Organizar…", self._resume_reevaluation_pixai)
         actions.addAction("Aprobar identificadas del filtro…", self._approve_filter).setToolTip("Prepara las imágenes identificadas del filtro para una revisión conjunta.")
-        actions.addAction("Animes y carpetas…", self._manage).setToolTip("Edita nombres, alias y carpetas de destino por anime.")
         actions.addAction("Relaciones de franquicias…", self._franchises).setToolTip(
             "Configura las obras y los personajes que pertenecen a una franquicia principal."
         )
@@ -1372,16 +1368,12 @@ class OrganizationPane(QWidget):
         if series:
             self._assign(series=series, from_candidate=True)
 
-    def _choose(self, initial="", *, manage=False):
+    def _choose(self, initial=""):
         if not self.can_edit():
             self._error("Espera a que termine la operación activa.")
             return None
-        dialog = SeriesDialog(self.paths.database, self, initial=initial, manage=manage)
+        dialog = SeriesDialog(self.paths.database, self, initial=initial)
         return dialog.series if dialog.exec() == ACCEPTED else None
-
-    def _manage(self):
-        if self._choose(manage=True):
-            self._analyze()
 
     def _franchises(self):
         if self.writing or not self.can_edit():

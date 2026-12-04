@@ -213,7 +213,7 @@ En **Herramientas → Relaciones de franquicias…**, registra una obra o un per
 
 En un cruce, una franquicia queda identificada si tiene una etiqueta de obra que alcanza el umbral de identificación y más personajes exclusivos por encima de ese umbral que cada rival. Si otra franquicia también tiene una obra candidata, si hay empate, si la predicción es incierta o si faltan evidencias, la propuesta pasa a revisión. Los umbrales de Organizar se aplican a puntuaciones del modelo.
 
-En **Herramientas → Animes y carpetas…** puedes editar el destino individual y los alias de cada anime. Los destinos de grupos históricos se conservan.
+Organizar sigue utilizando los destinos y alias que ya figuran en el catálogo. **Relaciones de franquicias…** administra las relaciones entre etiquetas.
 
 En **Organizar**, el filtro **Sin identificar** muestra las imágenes de origen que aún carecen de una identificación. Abre una miniatura y usa las flechas para recorrer ese filtro. Selecciona una o varias imágenes y pulsa **Asignar anime…** para buscar o crear un anime. También puedes abrir **Clasificar por arrastre** y arrastrar la selección sobre un anime de la lista. La asignación confirmada queda guardada como etiqueta manual y prepara esas imágenes para la vista previa de Organizar.
 

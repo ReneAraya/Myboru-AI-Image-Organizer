@@ -2971,7 +2971,7 @@ class GuiTests(unittest.TestCase):
         tools, = (item for item in organizer.findChildren(QPushButton) if item.text() == "Herramientas")
         self.assertEqual([action.text() for action in tools.menu().actions()], [
             "Reanalizar selección o resultados del filtro…", "Reanudar reevaluación…", "Reanudar PixAI de Organizar…",
-            "Aprobar identificadas del filtro…", "Animes y carpetas…", "Relaciones de franquicias…",
+            "Aprobar identificadas del filtro…", "Relaciones de franquicias…",
             "Umbrales de identificación…", "Historial de movimientos…",
         ])
         self.assertFalse(organizer.approve.isEnabled())
