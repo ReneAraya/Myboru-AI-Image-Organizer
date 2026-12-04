@@ -4,6 +4,7 @@ import sqlite3
 import shutil
 from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -26,7 +27,7 @@ if os.name == "nt":
     from .winfiles import copy_file_times, delete_locked, rename_locked
 
 
-MOVEMENT_LIMIT = 2000
+JOURNAL_BATCH = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,10 +147,8 @@ class FileOperations:
         ids = tuple(dict.fromkeys(image_ids))
         if not ids:
             raise ValueError("Selecciona al menos una imagen.")
-        if kind == "move" and len(ids) > MOVEMENT_LIMIT:
-            raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
         steps = []
-        reserved = set()
+        reserved, next_suffix = set(), {}
         for image_id in ids:
             row = self._image(image_id)
             if row is None:
@@ -158,7 +157,7 @@ class FileOperations:
             output = destination / path.name if destination is not None else None
             if destination is not None and path_key(path.parent) != path_key(destination):
                 try:
-                    output = self._unique_destination(output, reserved)
+                    output = self._unique_destination(output, reserved, next_suffix)
                 except (ValueError, OSError) as error:
                     steps.append(FileStep(image_id, path, output, row["sha256"], None, str(error)))
                     continue
@@ -184,10 +183,8 @@ class FileOperations:
         if configured is not None and configured.path == root:
             require_online(configured, allow_create=True)
         steps = []
-        reserved = set()
-        for index, target in enumerate(targets, 1):
-            if index > MOVEMENT_LIMIT:
-                raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
+        reserved, next_suffix = set(), {}
+        for target in targets:
             row = self._image(target["image_id"])
             if row is None or row["sha256"] != target["digest"]:
                 raise ValueError("Una propuesta cambió desde el análisis.")
@@ -200,7 +197,7 @@ class FileOperations:
             if path_key(folder) != path_key(origin.parent):
                 try:
                     _validate_target_directory(folder)
-                    destination = self._unique_destination(destination, reserved)
+                    destination = self._unique_destination(destination, reserved, next_suffix)
                 except (ValueError, OSError) as error:
                     steps.append(FileStep(row["id"], origin, destination, row["sha256"], None, str(error)))
                     continue
@@ -212,28 +209,34 @@ class FileOperations:
             raise ValueError("No hay imágenes aprobadas disponibles para mover.")
         return replace(self._finalize_plan("move", steps), organization_root=root)
 
-    def _unique_destination(self, destination, reserved):
+    def _unique_destination(self, destination, reserved, next_suffix):
         name, suffix = destination.stem, destination.suffix
-        for index in range(10000):
+        basename = path_key(destination)
+        for index in count(next_suffix.get(basename, 0)):
             current = destination if not index else destination.with_name(f"{name[:100]} ({index}){suffix}")
             key = path_key(current)
             if key not in reserved and not _exists(current) and not self.conn.execute(
                 "SELECT 1 FROM images WHERE path_key=?", (key,)
             ).fetchone():
+                next_suffix[basename] = index + 1
                 return current
-        raise ValueError("No se encontró un nombre libre en la carpeta de destino.")
 
     def plan_resume(self, operation_id):
         job = self.conn.execute(
-            """SELECT j.root FROM organization_jobs j JOIN file_operations o ON o.id=j.operation_id
-               WHERE o.id=? AND o.state IN ('interrupted','cancelled')""", (operation_id,),
+            """SELECT j.root, d.location_id FROM file_operations o
+               LEFT JOIN organization_jobs j ON j.operation_id=o.id
+               LEFT JOIN file_real_destinations d ON d.operation_id=o.id
+               WHERE o.id=? AND o.kind='move' AND o.state IN ('interrupted','cancelled')
+               AND NOT EXISTS (SELECT 1 FROM file_operation_preparations p WHERE p.operation_id=o.id)""",
+            (operation_id,),
         ).fetchone()
         if not job:
             raise ValueError("La operación ya no se puede reanudar.")
-        root = organization_root(Path(job["root"]), self.excluded)
-        target = configured_destination(self.conn)
-        if target is not None and path_key(root) != path_key(target):
-            raise ValueError("El lote corresponde al destino anterior. Revisa las rutas antes de preparar otro movimiento.")
+        root = organization_root(Path(job["root"]), self.excluded) if job["root"] else None
+        if root:
+            target = configured_destination(self.conn)
+            if target is not None and path_key(root) != path_key(target):
+                raise ValueError("El lote corresponde al destino anterior. Revisa las rutas antes de preparar otro movimiento.")
         rows = self.conn.execute(
             """SELECT * FROM file_operation_items WHERE operation_id=? AND state='planned' ORDER BY image_id""",
             (operation_id,),
@@ -242,15 +245,16 @@ class FileOperations:
         for row in rows:
             step = _item_step(row)
             try:
-                if not step.destination or path_key(step.destination.parent.parent) != path_key(root):
+                if not step.destination or (root and path_key(step.destination.parent.parent) != path_key(root)):
                     raise ValueError("La ruta se aparta de la carpeta raíz confirmada.")
-                self._check(step, self._image(step.image_id), allow_missing=True)
+                self._check(step, self._image(step.image_id), allow_missing=bool(root))
             except (ValueError, OSError) as error:
                 step = replace(step, problem=str(error))
             steps.append(step)
         if not steps:
             raise ValueError("No quedan imágenes que se puedan reanudar.")
-        return replace(self._finalize_plan("move", steps), organization_root=root, resume_id=operation_id)
+        return replace(self._finalize_plan("move", steps), organization_root=root, resume_id=operation_id,
+                       real_location_id=job["location_id"])
 
     def plan_undo(self, *, include_recycle=False):
         kinds = ("move", "recycle") if include_recycle else ("move", "move")
@@ -385,8 +389,6 @@ class FileOperations:
 
     def run(self, plan: FilePlan, outside_confirmed: bool, cancelled, progress=lambda *_: None,
             *, checkpoint=lambda: None, report_files=None) -> FileResult:
-        if plan.kind == "move" and plan.resume_id is None and len(plan.steps) > MOVEMENT_LIMIT:
-            raise ValueError(f"Elige hasta {MOVEMENT_LIMIT} imágenes por movimiento.")
         if plan.outside and not outside_confirmed:
             raise ValueError("Confirma expresamente el destino fuera de las raíces seleccionadas.")
         if not plan.eligible and plan.kind != "recycle":
@@ -456,34 +458,61 @@ class FileOperations:
         return FileResult(job, status, tuple(rows))
 
     def _start(self, plan):
-        with self.conn:
-            if plan.resume_id is not None:
+        if plan.resume_id is not None:
+            with self.conn:
                 changed = self.conn.execute(
                     """UPDATE file_operations SET state='running',finished_at=NULL
                        WHERE id=? AND state IN ('cancelled','interrupted')""", (plan.resume_id,),
                 ).rowcount
                 if changed != 1:
                     raise ValueError("La operación cambió antes de reanudar.")
-                for step in plan.steps:
-                    if step.problem:
-                        self._set_item(plan.resume_id, step.image_id, "skipped", step.problem)
-                return plan.resume_id
+            for start in range(0, len(plan.steps), JOURNAL_BATCH):
+                with self.conn:
+                    for step in plan.steps[start:start + JOURNAL_BATCH]:
+                        if step.problem:
+                            self._set_item(plan.resume_id, step.image_id, "skipped", step.problem)
+            return plan.resume_id
+        with self.conn:
             job = self.conn.execute(
                 """INSERT INTO file_operations(kind, related_id, state, verified_copy_required)
                    VALUES (?,?,'running',1)""",
                 (plan.kind, plan.related_id),
             ).lastrowid
-            self.conn.executemany(
-                """INSERT INTO file_operation_items VALUES (?,?,?,?,?,?,?,?)""",
-                ((job, step.image_id, str(step.origin), str(step.destination) if step.destination else None,
-                  step.digest, json.dumps(step.identity), "skipped" if step.problem else "planned", step.problem)
-                 for step in plan.steps),
-            )
+            self.conn.execute("INSERT INTO file_operation_preparations VALUES (?)", (job,))
             if plan.organization_root:
                 self.conn.execute("INSERT INTO organization_jobs VALUES (?,?)", (job, str(plan.organization_root)))
-                self.conn.executemany("UPDATE organization_review SET approved=0 WHERE image_id=? AND digest=?",
-                                      ((step.image_id, step.digest) for step in plan.steps))
-            return job
+            if plan.real_location_id is not None:
+                self.conn.execute("INSERT INTO file_real_destinations VALUES (?,?)", (job, plan.real_location_id))
+        try:
+            for start in range(0, len(plan.steps), JOURNAL_BATCH):
+                with self.conn:
+                    self.conn.executemany(
+                        "INSERT INTO file_operation_items VALUES (?,?,?,?,?,?,?,?)",
+                        ((job, step.image_id, str(step.origin), str(step.destination) if step.destination else None,
+                          step.digest, json.dumps(step.identity), "skipped" if step.problem else "planned", step.problem)
+                         for step in plan.steps[start:start + JOURNAL_BATCH]),
+                    )
+            with self.conn:
+                self.conn.execute("DELETE FROM file_operation_preparations WHERE operation_id=?", (job,))
+        except Exception:
+            self._discard_preparation(job)
+            raise
+        return job
+
+    def _discard_preparation(self, job):
+        # No files can change before the full confirmed plan has been journaled.
+        while True:
+            with self.conn:
+                removed = self.conn.execute(
+                    """DELETE FROM file_operation_items WHERE operation_id=? AND image_id IN (
+                       SELECT image_id FROM file_operation_items WHERE operation_id=? LIMIT ?)""",
+                    (job, job, JOURNAL_BATCH),
+                ).rowcount
+            if not removed:
+                break
+        with self.conn:
+            self.conn.execute("DELETE FROM organization_jobs WHERE operation_id=?", (job,))
+            self.conn.execute("DELETE FROM file_operations WHERE id=?", (job,))
 
     def _perform(self, job, step, root=None):
         started = False
@@ -675,7 +704,7 @@ class FileOperations:
             target_exists = step.destination is not None and _exists(step.destination)
             if source_exists:
                 if recovering and not target_exists and step.destination and self.conn.execute(
-                    "SELECT 1 FROM organization_jobs WHERE operation_id=?", (job,),
+                    "SELECT 1 FROM file_operations WHERE id=? AND kind='move'", (job,),
                 ).fetchone() and signature(quick_record(step.origin)) == step.identity:
                     self._mark(job, step.image_id, "planned")
                     return
@@ -696,6 +725,8 @@ class FileOperations:
 
     def recover(self):
         affected = set()
+        for row in self.conn.execute("SELECT operation_id FROM file_operation_preparations").fetchall():
+            self._discard_preparation(row[0])
         jobs = self.conn.execute(
             """SELECT o.id, (o.kind='undo' AND p.kind='recycle') AS restore
                FROM file_operations o LEFT JOIN file_operations p ON p.id=o.related_id
@@ -731,12 +762,18 @@ class FileOperations:
             self._set_item(job, image_id, state, detail)
 
     def _finish(self, job, status):
+        while True:
+            with self.conn:
+                skipped = self.conn.execute(
+                    """UPDATE file_operation_items SET state='skipped', detail='Operación detenida antes de este archivo.'
+                       WHERE operation_id=? AND image_id IN (
+                           SELECT image_id FROM file_operation_items WHERE operation_id=? AND state='planned'
+                           AND NOT EXISTS (SELECT 1 FROM file_operations WHERE id=? AND kind='move') LIMIT ?)""",
+                    (job, job, job, JOURNAL_BATCH),
+                ).rowcount
+            if not skipped:
+                break
         with self.conn:
-            self.conn.execute(
-                """UPDATE file_operation_items SET state='skipped', detail='Operación detenida antes de este archivo.'
-                   WHERE operation_id=? AND state='planned'
-                     AND NOT EXISTS (SELECT 1 FROM organization_jobs WHERE operation_id=?)""", (job, job),
-            )
             self.conn.execute(
                 "UPDATE file_operations SET state=?,finished_at=CURRENT_TIMESTAMP WHERE id=?", (status, job)
             )

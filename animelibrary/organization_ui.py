@@ -22,7 +22,6 @@ from .image_types import PROFILE_TYPES, REAL_LIFE, UNCLASSIFIED
 from .indexer import ScanControl
 from .profiles import PROFILES
 from .library_widgets import GridFooter, ImageLabelBar, PageNavigator, TileGrid
-from .file_ops import MOVEMENT_LIMIT
 from .people_strip import PeopleStrip
 from .viewer import Viewer
 
@@ -1552,12 +1551,8 @@ class OrganizationPane(QWidget):
         ids = self._selected_ids()
         if not ids:
             return
-        if len(ids) > MOVEMENT_LIMIT:
-            self._error(f"Hay {len(ids)} imágenes seleccionadas. Elige hasta {MOVEMENT_LIMIT} por movimiento.")
-            return
         try:
-            proposals = self._proposals()
-            if all(proposal.entry.image_type == REAL_LIFE for proposal in proposals):
+            if len(self._db(lambda conn: storage.visible_selection(conn, ids, "source", image_types=(REAL_LIFE,)))) == len(ids):
                 target = self._db(lambda conn: storage.destination_location(conn, REAL_LIFE))
                 if target is not None and target.status == "available":
                     self.actions.move(ids, preferred=target.path)
@@ -1586,7 +1581,6 @@ class OrganizationPane(QWidget):
             if proposal is not None:
                 self.actions.organize(root, proposal=proposal, approved=self._assignment_approved)
             else:
-                self.status.setText(f"La vista previa admite hasta {MOVEMENT_LIMIT} imágenes aprobadas por lote.")
                 self.actions.organize(root)
 
     def _open(self, proposal):

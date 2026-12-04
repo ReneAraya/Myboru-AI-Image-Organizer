@@ -2,6 +2,7 @@ from contextlib import closing
 from os import scandir
 from pathlib import Path
 from threading import Event
+from time import monotonic
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
 from PySide6.QtWidgets import (
@@ -11,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from .background import TaskPool, submit
 from .database import connect
-from .file_ops import MOVEMENT_LIMIT, FileOperations, FileProgress, FileResult, move_destination
+from .file_ops import FileOperations, FileProgress, FileResult, move_destination
 from .indexer import ScanControl
 from .organization import approved_targets, assign, series_for_image_label
 from .win_actions import require_recycle_bin
@@ -25,9 +26,9 @@ STATES = {
 
 
 class OperationTable(QAbstractTableModel):
-    def __init__(self, rows, parent):
+    def __init__(self, rows, parent, display=None):
         super().__init__(parent)
-        self.rows = rows
+        self.rows, self.display = rows, display
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -37,7 +38,8 @@ class OperationTable(QAbstractTableModel):
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
-            return self.rows[index.row()][index.column()]
+            row = self.rows[index.row()]
+            return (self.display(row) if self.display else row)[index.column()]
         return None
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
@@ -46,9 +48,9 @@ class OperationTable(QAbstractTableModel):
         return None
 
 
-def _table(rows, parent):
+def _table(rows, parent, display=None):
     table = QTableView()
-    table.setModel(OperationTable(rows, table))
+    table.setModel(OperationTable(rows, table, display))
     table.verticalHeader().hide()
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
     table.setWordWrap(False)
@@ -142,13 +144,12 @@ class PreviewDialog(QDialog):
             root.setTextFormat(Qt.TextFormat.PlainText)
             root.setWordWrap(True)
             layout.addWidget(root)
-        rows = [
-            (str(step.origin), str(step.destination or "Papelera de reciclaje"),
-             step.problem or ("Nombre alternativo por conflicto"
-                              if plan.organization_root and step.destination.name != step.origin.name else "Lista"))
-            for step in plan.steps
-        ]
-        layout.addWidget(_table(rows, self))
+        def preview_row(step):
+            status = step.problem or ("Nombre alternativo por conflicto"
+                                      if step.destination and step.destination.name != step.origin.name else "Lista")
+            return str(step.origin), str(step.destination or "Papelera de reciclaje"), status
+
+        layout.addWidget(_table(plan.steps, self, preview_row))
         self.authorize = QCheckBox("Autorizo mover las imágenes a las carpetas fuera de las raíces seleccionadas.")
         self.authorize.setToolTip("Autoriza las rutas fuera de los orígenes que aparecen en la revisión.")
         if proposal is not None and proposal.conflicts:
@@ -188,13 +189,13 @@ class ResultDialog(QDialog):
         done = sum(row["state"] == "complete" for row in result.rows)
         note = {"cancelled": " · Cancelada", "interrupted": " · Interrumpida", "running": " · En curso"}.get(result.state, "")
         layout.addWidget(QLabel(f"{done} de {len(result.rows)} imágenes procesadas · Registro {result.operation_id}{note}"))
-        rows = []
-        for row in result.rows:
+        def result_row(row):
             detail = STATES[row["state"]]
             if row["detail"]:
                 detail += f" · {row['detail']}"
-            rows.append((row["origin"], row["destination"] or "Papelera de reciclaje", detail))
-        layout.addWidget(_table(rows, self))
+            return row["origin"], row["destination"] or "Papelera de reciclaje", detail
+
+        layout.addWidget(_table(result.rows, self, result_row))
         close = QPushButton("Cerrar")
         close.setToolTip("Cierra el informe de la operación.")
         close.clicked.connect(self.accept)
@@ -242,6 +243,7 @@ class HistoryDialog(QDialog):
                 """SELECT o.*, j.root, EXISTS (SELECT 1 FROM file_operation_items i
                     WHERE i.operation_id=o.id AND i.state='planned') AS remaining
                     FROM file_operations o LEFT JOIN organization_jobs j ON j.operation_id=o.id
+                    WHERE NOT EXISTS (SELECT 1 FROM file_operation_preparations p WHERE p.operation_id=o.id)
                     ORDER BY o.id DESC LIMIT 61 OFFSET ?""", (index * 60,),
             ).fetchall()
         self.records = records[:60]
@@ -268,7 +270,7 @@ class HistoryDialog(QDialog):
     def _selection(self):
         job = self._current()
         self.details.setEnabled(job is not None)
-        self.resume.setEnabled(bool(job and job["root"] and job["remaining"]
+        self.resume.setEnabled(bool(job and job["kind"] == "move" and job["remaining"]
                                     and job["state"] in ("cancelled", "interrupted")))
 
     def _details(self):
@@ -317,11 +319,6 @@ class FileActions(QObject):
         if not self._available():
             return
         ids = tuple(dict.fromkeys(ids))
-        if len(ids) > MOVEMENT_LIMIT:
-            self.window.statusBar().showMessage(
-                f"Hay {len(ids)} imágenes seleccionadas. Elige hasta {MOVEMENT_LIMIT} por movimiento.", 10000,
-            )
-            return
         dialog = DestinationDialog(self.window, preferred or self._manual_start(),
                                    self.paths.load_manual_destinations(), self.paths.data)
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -385,7 +382,7 @@ class FileActions(QObject):
     def organize(self, root, *, proposal=None, approved=None):
         if proposal is None:
             self._prepare(lambda service: service.plan_organization(
-                approved_targets(service.conn, root, MOVEMENT_LIMIT), root
+                approved_targets(service.conn, root), root
             ))
             return
 
@@ -585,10 +582,19 @@ class FileActions(QObject):
         self._movement = title, FileProgress(0, total, omitted=len(plan.steps) - plan.eligible)
         self.window.banners.resolve("files")
         self._movement_progress()
+        last = float("-inf")
+
+        def progress(update):
+            nonlocal last
+            now = monotonic()
+            if now - last >= .05 or update.completed + update.errors + update.omitted == update.total:
+                last = now
+                self.progress.emit(update)
+
         submit(self.pool, lambda: self._work(
             (), lambda service: service.run(plan, authorized, self.cancelled.is_set,
                                              checkpoint=lambda: self.control.checkpoint(lambda: None),
-                                             report_files=self.progress.emit)
+                                             report_files=progress)
         ), ready or self._result, failed or self._error)
 
     def _pause(self):

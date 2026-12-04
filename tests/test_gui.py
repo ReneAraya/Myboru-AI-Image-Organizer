@@ -1001,7 +1001,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM organization_assignments").fetchone()[0], 0)
         self.assertEqual({path: path.read_bytes() for path in self.source.iterdir()}, before)
 
-    def test_organizer_selects_filter_across_pages_and_rejects_oversized_moves(self):
+    def test_organizer_selects_filter_across_pages_and_passes_unlimited_scope(self):
         destination = self.paths.project_root / "destino"
         destination.mkdir()
         names = ("known-a", "known-b", "known-other", "review", "unknown", "photo")
@@ -1098,12 +1098,11 @@ class GuiTests(unittest.TestCase):
         pane.grid.select_ids(range(1, 2002))
         with patch.object(window.file_actions, "move") as move:
             pane._move_selected()
-            move.assert_not_called()
-        self.assertIn("2000", pane.status.text())
+            self.assertEqual(len(move.call_args.args[0]), 2001)
         self.assertEqual(len(pane.grid.selected), 2001)
         with patch("animelibrary.file_ui.DestinationDialog") as dialog:
             window.file_actions.move(tuple(pane.grid.selected))
-            dialog.assert_not_called()
+            dialog.assert_called_once()
         with closing(connect(self.paths.database)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM file_operations").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM classification_actions").fetchone()[0], 0)

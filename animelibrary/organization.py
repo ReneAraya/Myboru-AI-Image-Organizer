@@ -1034,7 +1034,7 @@ def bulk_approval(conn, root, *, apply=False, state=None, active_tag=None, conte
         return conn.execute(f"UPDATE organization_review SET approved=1 WHERE image_id IN ({candidates})", args).rowcount
 
 
-def approved_targets(conn, root, limit):
+def approved_targets(conn, root, limit=None):
     current_location = _exclude_current_location(conn, root)
     kind, types = type_filter(ANIME_TYPES)
     return conn.execute(
@@ -1042,6 +1042,6 @@ def approved_targets(conn, root, limit):
             JOIN images i ON i.id=r.image_id AND i.sha256=r.digest
             JOIN effective_anime_folders f ON f.tag_id=r.tag_id
             WHERE r.approved=1 AND r.excluded=0 AND {ACTIVE_IMAGES} AND {SOURCE_SCOPE} AND {kind}"""
-        + current_location + NO_PENDING_JOB + " ORDER BY r.image_id LIMIT ?",
-        (*SOURCE_ARGS, *types, limit),
+        + current_location + NO_PENDING_JOB + " ORDER BY r.image_id" + (" LIMIT ?" if limit is not None else ""),
+        (*SOURCE_ARGS, *types, *((limit,) if limit is not None else ())),
     )
